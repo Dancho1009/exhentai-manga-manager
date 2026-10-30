@@ -273,36 +273,50 @@ class AiOAuthManager extends EventEmitter {
     return this.startingLogin
   }
 
-  async beginLogin({ newAccount = false } = {}) {
+  async beginLogin({ newAccount = false, redirectUri: requestedRedirectUri = '' } = {}) {
     if (this.closed) throw cancelled()
     const saved = newAccount ? null : await this.read('chatgpt-account')
     const previous = saved?.kind === 'codex' ? saved : null
+    let redirectUri = string(requestedRedirectUri)
+    if (redirectUri) {
+      try {
+        const parsed = new URL(redirectUri)
+        if (!['http:', 'https:'].includes(parsed.protocol) || parsed.search || parsed.hash) throw new Error('invalid redirect')
+        redirectUri = parsed.toString()
+      } catch { throw fail('AI_OAUTH_REDIRECT_INVALID', '网页登录回调地址无效。') }
+    }
     const attempt = { status: 'waiting', state: randomBytes(32).toString('base64url'), nonce: randomBytes(32).toString('base64url'), verifier: randomBytes(48).toString('base64url'),
       clientId: CODEX_CLIENT_ID, subject: previous?.subject || '', accountId: previous?.accountId || '', controller: new AbortController(), revision: this.revisions['chatgpt-account'] }
-    const server = http.createServer((req, res) => { void this.handleCallback(attempt, req, res).catch(() => { if (!res.writableEnded) res.end('Sign-in failed. Return to the app.'); void this.finishLogin(attempt, 'AI_OAUTH_LOGIN_FAILED') }) })
-    server.requestTimeout = 10000
-    server.headersTimeout = 10000
+    const server = redirectUri ? null : http.createServer((req, res) => { void this.handleCallback(attempt, req, res).catch(() => { if (!res.writableEnded) res.end('Sign-in failed. Return to the app.'); void this.finishLogin(attempt, 'AI_OAUTH_LOGIN_FAILED') }) })
+    if (server) {
+      server.requestTimeout = 10000
+      server.headersTimeout = 10000
+    }
     attempt.server = server
     try {
-      // These two loopback ports are registered by the Codex public OAuth client.
-      // Source: openai/codex, login/src/server.rs (DEFAULT_PORT/FALLBACK_PORT).
-      let bound = false
-      for (const port of this.callbackPorts) {
-        try {
-          await new Promise((resolve, reject) => {
-            const onError = error => { server.removeListener('listening', onListening); reject(error) }
-            const onListening = () => { server.removeListener('error', onError); resolve() }
-            server.once('error', onError)
-            server.once('listening', onListening)
-            server.listen(port, '127.0.0.1')
-          })
-          bound = true
-          break
-        } catch (error) { if (error.code !== 'EADDRINUSE') throw error }
+      if (server) {
+        // These two loopback ports are registered by the Codex public OAuth client.
+        // Source: openai/codex, login/src/server.rs (DEFAULT_PORT/FALLBACK_PORT).
+        let bound = false
+        for (const port of this.callbackPorts) {
+          try {
+            await new Promise((resolve, reject) => {
+              const onError = error => { server.removeListener('listening', onListening); reject(error) }
+              const onListening = () => { server.removeListener('error', onError); resolve() }
+              server.once('error', onError)
+              server.once('listening', onListening)
+              server.listen(port, '127.0.0.1')
+            })
+            bound = true
+            break
+          } catch (error) { if (error.code !== 'EADDRINUSE') throw error }
+        }
+        if (!bound) throw fail('AI_OAUTH_CALLBACK_BUSY', 'ChatGPT 登录回调端口正被其他程序占用，请完成或取消其他登录后重试。')
+        attempt.redirectUri = `http://127.0.0.1:${server.address().port}/auth/callback`
+      } else {
+        attempt.redirectUri = redirectUri
       }
-      if (!bound) throw fail('AI_OAUTH_CALLBACK_BUSY', 'ChatGPT 登录回调端口正被其他程序占用，请完成或取消其他登录后重试。')
       if (this.closed || attempt.revision !== this.revisions['chatgpt-account']) throw cancelled()
-      attempt.redirectUri = `http://127.0.0.1:${server.address().port}/auth/callback`
       const url = new URL(CODEX_AUTHORIZE_URL)
       const params = { client_id: CODEX_CLIENT_ID, response_type: 'code', redirect_uri: attempt.redirectUri,
         scope: 'openid profile email offline_access', state: attempt.state, nonce: attempt.nonce,
@@ -320,7 +334,7 @@ class AiOAuthManager extends EventEmitter {
       return this.publish('chatgpt-account')
     } catch (error) {
       if (this.pendingLogin === attempt) await this.finishLogin(attempt, error.code || 'AI_OAUTH_LOGIN_FAILED')
-      else server.close()
+      else server?.close()
       if (error.code?.startsWith('AI_')) throw error
       throw fail('AI_OAUTH_LOGIN_FAILED', '无法启动 ChatGPT 网页登录，请重试。')
     }
@@ -332,7 +346,7 @@ class AiOAuthManager extends EventEmitter {
     res.setHeader('X-Content-Type-Options', 'nosniff')
     let url
     try { url = new URL(req.url, attempt.redirectUri) } catch { res.writeHead(400).end('Invalid callback.'); return }
-    if (req.method !== 'GET' || url.pathname !== '/auth/callback') { res.writeHead(404).end('Not found.'); return }
+    if (req.method !== 'GET' || url.pathname !== new URL(attempt.redirectUri).pathname) { res.writeHead(404).end('Not found.'); return }
     if (this.pendingLogin !== attempt || attempt.status !== 'waiting' || !sameSecret(url.searchParams.get('state') || '', attempt.state)) { res.writeHead(400).end('Invalid sign-in state. Return to the app.'); return }
     const clientId = string(url.searchParams.get('client_id')) || attempt.clientId
     if (url.searchParams.has('error')) {
@@ -377,8 +391,8 @@ class AiOAuthManager extends EventEmitter {
     this.pendingLogin = null
     clearTimeout(attempt.timer)
     attempt.controller.abort()
-    attempt.server.close()
-    attempt.server.closeIdleConnections?.()
+    attempt.server?.close()
+    attempt.server?.closeIdleConnections?.()
     if (error && error !== 'AI_CANCELLED') this.failures.set('chatgpt-account', error)
     return this.publish('chatgpt-account')
   }
@@ -388,6 +402,25 @@ class AiOAuthManager extends EventEmitter {
     if (!attempt) throw fail('AI_OAUTH_REQUIRED', '请先开始 ChatGPT 网页登录。')
     try { await this.openExternal(attempt.url) } catch { throw fail('AI_OAUTH_BROWSER_FAILED', '无法打开浏览器，请重试网页登录。') }
     return this.getState('chatgpt-account')
+  }
+
+  // A remote Web client returns the public callback URL explicitly. It still
+  // passes through the same state, PKCE and token-identity checks as desktop.
+  async completeLogin({ url } = {}) {
+    const attempt = this.pendingLogin
+    if (!attempt) throw fail('AI_OAUTH_REQUIRED', '请先开始 ChatGPT 网页登录。')
+    let callback
+    try { callback = new URL(url) } catch { throw fail('AI_OAUTH_CALLBACK_INVALID', '请粘贴完整的登录回调地址。') }
+    const expected = new URL(attempt.redirectUri)
+    if (callback.origin !== expected.origin || callback.pathname !== expected.pathname) {
+      throw fail('AI_OAUTH_CALLBACK_INVALID', '回调地址与本次登录不匹配。')
+    }
+    const response = { status: 200, writableEnded: false, setHeader() {},
+      writeHead(status) { this.status = status; return this }, end() { this.writableEnded = true } }
+    await this.handleCallback(attempt, { method: 'GET', url: callback.href }, response)
+    const state = await this.getState('chatgpt-account')
+    if (response.status !== 200) throw fail(state.error || 'AI_OAUTH_CALLBACK_INVALID', '登录未完成，请检查回调地址或重新登录。')
+    return state
   }
 
   async cancelLogin() {

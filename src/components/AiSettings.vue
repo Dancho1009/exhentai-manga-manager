@@ -58,7 +58,13 @@
           <el-button v-if="hasAuth" class="ai-auth-clear" :loading="pending === 'logout'" :disabled="Boolean(pending) || !api.logout" @click="logout">{{ t('ai.clearCredentials') }}</el-button>
         </template>
         <template v-else>
-          <p class="ai-help">{{ t(auth.loginPending ? 'ai.loginWaiting' : 'ai.loginDescription') }}</p>
+          <p class="ai-help">{{ t(webLogin ? 'ai.webLoginDescription' : auth.loginPending ? 'ai.loginWaiting' : 'ai.loginDescription') }}</p>
+          <div v-if="webLogin && auth.loginPending" class="ai-web-login">
+            <el-link v-if="loginUrl" :href="loginUrl" target="_blank" rel="noopener noreferrer" type="primary" data-testid="ai-web-login-link">{{ t('ai.webLoginOpen') }}</el-link>
+            <p class="ai-help">{{ t('ai.webLoginCallbackHelp') }}</p>
+            <el-input v-model="callbackUrl" autocomplete="off" spellcheck="false" :placeholder="t('ai.webLoginCallbackPlaceholder')" :aria-label="t('ai.webLoginCallbackPlaceholder')" data-testid="ai-web-login-callback" />
+            <el-button type="primary" :loading="pending === 'completeLogin'" :disabled="Boolean(pending) || !callbackUrl.trim()" data-testid="ai-web-login-complete" @click="completeLogin">{{ t('ai.webLoginComplete') }}</el-button>
+          </div>
           <div class="ai-auth-actions">
             <template v-if="auth.loginPending">
               <el-button :loading="pending === 'reopen'" :disabled="Boolean(pending) || !api.reopenLogin" @click="reopenLogin">{{ t('ai.reopenLogin') }}</el-button>
@@ -145,6 +151,7 @@
 </template>
 
 <script setup>
+import { runtimeApi } from '../runtime/index.js'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { jsonObjectOnlyHosts, compatibleReasoningEfforts } from '../../modules/ai_provider_capabilities.json'
@@ -152,7 +159,8 @@ import { jsonObjectOnlyHosts, compatibleReasoningEfforts } from '../../modules/a
 const props = defineProps({ api: { type: Object, default: null } })
 const emit = defineEmits(['saved'])
 const { t, te } = useI18n()
-const api = computed(() => props.api || window.aiApi || window.auditApi?.ai)
+const api = computed(() => props.api || runtimeApi.ai)
+const webLogin = runtimeApi.runtime === 'web'
 const config = reactive({ enabled: false, provider: 'compatible', baseUrl: '', model: '', chatgptJsonModel: '', chatgptAccountModel: '', reasoningEffort: 'medium', compatibleReasoningProtocol:'deepseek', compatibleThinkingMode:'inherit', compatibleReasoningEffort:'low', compatibleOutputTokenField:'max_tokens', compatibleMaxOutputTokens:null, chatgptJsonReasoningEffort: 'medium', chatgptAccountReasoningEffort: 'medium', responseMode: 'json_schema', stream: false, timeoutMs: 30000, normalizationBatchSize: 8, concurrency: 2, dedupeEnabled: true, seriesEnabled: true })
 const compatibleLevels = computed(() => compatibleReasoningEfforts[config.compatibleReasoningProtocol] || [])
 const compatible = computed(() => config.provider === 'compatible')
@@ -169,6 +177,7 @@ watch([jsonObjectOnly, () => config.responseMode], ([required, mode]) => {
 }, { flush: 'sync', immediate: true })
 const apiKey = ref(''), hasApiKey = ref(false), loading = ref(false), pending = ref(''), message = ref(''), messageType = ref('info')
 const oauthJson = ref(''), editingJson = ref(false)
+const loginUrl = ref(''), callbackUrl = ref('')
 const authStates = reactive({
   'chatgpt-json': { provider: 'chatgpt-json', status: 'signed-out', account: null, loginPending: false },
   'chatgpt-account': { provider: 'chatgpt-account', status: 'signed-out', account: null, loginPending: false }
@@ -250,6 +259,10 @@ const applyAuth = value => {
   const previous = authStates[value.provider]
   const changed = authIdentity(previous) !== authIdentity(value) || previous.hasCredential !== value.hasCredential || previous.loginPending !== value.loginPending
   authStates[value.provider] = value
+  if (value.provider === 'chatgpt-account') {
+    if (value.loginUrl) loginUrl.value = value.loginUrl
+    if (!value.loginPending) { loginUrl.value = ''; callbackUrl.value = '' }
+  }
   clock.value = Date.now()
   if (value.provider === config.provider && changed) invalidateModels()
 }
@@ -313,6 +326,9 @@ const importJson = () => run('import', async () => {
 }, true)
 const startLogin = () => run('login', async () => { applyAuth(await api.value.startLogin(hasAuth.value ? { newAccount: true } : undefined)) }, true)
 const reopenLogin = () => run('reopen', async () => { applyAuth(await api.value.reopenLogin()) }, true)
+const completeLogin = () => run('completeLogin', async () => {
+  applyAuth(await api.value.completeLogin({ url: callbackUrl.value.trim() }))
+}, true)
 const cancelLogin = () => run('cancelLogin', async () => { applyAuth(await api.value.cancelLogin()) }, true)
 const logout = () => run('logout', async () => {
   const result = await api.value.logout({ provider: config.provider })
@@ -344,7 +360,7 @@ onMounted(async () => {
     }
   } catch (error) { showError(error) } finally { loading.value = false }
 })
-onBeforeUnmount(() => { unmounted = true; unsubscribeAuth?.(); clearInterval(clockTimer); oauthJson.value = '' })
+onBeforeUnmount(() => { unmounted = true; unsubscribeAuth?.(); clearInterval(clockTimer); oauthJson.value = ''; callbackUrl.value = ''; loginUrl.value = '' })
 </script>
 
 <style scoped>
@@ -354,6 +370,8 @@ onBeforeUnmount(() => { unmounted = true; unsubscribeAuth?.(); clearInterval(clo
 .ai-auth-heading, .ai-auth-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
 .ai-auth-heading { justify-content: space-between; }
 .ai-auth-actions { margin-top: 12px; }
+.ai-web-login { display: grid; gap: 10px; }
+.ai-web-login > .el-button { justify-self: start; }
 .ai-auth-actions :deep(.el-button) { margin-left: 0; }
 .ai-account-summary { display: grid; grid-template-columns: minmax(0, 1fr) minmax(280px, 1.4fr); gap: 12px 16px; align-items: center; margin-top: 16px; }
 .ai-account-identity { display: flex; align-items: center; gap: 10px; min-width: 0; }

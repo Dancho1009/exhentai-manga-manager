@@ -213,6 +213,19 @@ test('Codex web login validates state, PKCE, client and signed account identity 
   assert.equal((await f.manager.getState()).status, 'signed-in', 'cancel keeps the active account')
 })
 
+test('remote web login uses the supplied public callback instead of a loopback listener', async t => {
+  const f = await fixture(t)
+  const redirectUri = 'https://example.test/api/v1/ai/oauth/callback'
+  await f.manager.startLogin({ redirectUri })
+  const authorization = f.authorization()
+  assert.equal(authorization.searchParams.get('redirect_uri'), redirectUri)
+  const callback = new URL(redirectUri)
+  callback.search = new URLSearchParams({ state: authorization.searchParams.get('state'), code: 'code-secret' }).toString()
+  const result = await f.manager.completeLogin({ url: callback.toString() })
+  assert.equal(result.status, 'signed-in')
+  assert.equal((await f.manager.getCredential('chatgpt-account')).accountId, 'fixture-account')
+})
+
 for (const failure of ['account', 'nonce', 'signature', 'subject', 'audience']) {
   test(`web login rejects ${failure} without replacing the previous account`, async t => {
     const f = await fixture(t)
