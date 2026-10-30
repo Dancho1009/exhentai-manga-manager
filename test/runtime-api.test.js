@@ -1,0 +1,370 @@
+const test = require('node:test')
+const assert = require('node:assert/strict')
+const fs = require('node:fs/promises')
+const path = require('node:path')
+
+const loadModule = async file => import(`data:text/javascript;base64,${Buffer.from(await fs.readFile(path.join(__dirname, '..', 'src', 'runtime', file))).toString('base64')}`)
+
+test('web runtime reads actual API values and sends review edits through PUT', async () => {
+  const { createWebRuntime } = await loadModule('web.js')
+  const requests = []
+  const report = { reportId: 'real-report', groups: [{ id: 'group-1' }] }
+  const api = createWebRuntime({ fetchImpl: async (url, options) => {
+    requests.push({ url, ...options })
+    return { ok: true, status: 200, json: async () => report }
+  } })
+  assert.deepEqual(await api.getReport('dedupe'), report)
+  assert.equal(requests[0].url, '/api/v1/audit/reports/dedupe')
+  const review = { reportId: report.reportId, decisions: { 'group-1': { disposition: 'different-version' } } }
+  await api.saveReview('dedupe', review)
+  assert.equal(requests[1].method, 'PUT')
+  assert.deepEqual(JSON.parse(requests[1].body), review)
+  assert.equal(requests[1].credentials, 'same-origin')
+})
+
+test('web book detail opens with a short URL and restores navigation ids from same-origin storage', async () => {
+  const { createWebRuntime } = await loadModule('web.js')
+  const values = new Map()
+  let openedUrl
+  const browser = {
+    localStorage: {
+      getItem: key => values.get(key) ?? null,
+      setItem: (key, value) => values.set(key, String(value))
+    },
+    open: url => { openedUrl = url }
+  }
+  const api = createWebRuntime({ browser })
+  const navigationIds = Array.from({ length: 500 }, (_, index) => `book-${index}`)
+  await api.openBookDetail({ bookId: 'book-42', navigationIds })
+  const parsed = new URL(openedUrl, 'http://localhost')
+  const contextKey = parsed.searchParams.get('navigationContext')
+  assert.ok(contextKey)
+  assert.equal(parsed.searchParams.get('bookId'), 'book-42')
+  assert.equal(parsed.searchParams.has('navigationIds'), false)
+  assert.ok(openedUrl.length < 1000)
+  assert.equal(values.get(`emm:book-detail:${contextKey}`), navigationIds.join(','))
+})
+
+test('runtime storage adapter preserves view setting key/value behavior', async () => {
+  const { createRuntimeStorage } = await loadModule('storage.js')
+  const values = new Map()
+  const storage = createRuntimeStorage({
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, String(value)),
+    removeItem: key => values.delete(key)
+  })
+  storage.set('bookListViewMode', 'list')
+  assert.equal(storage.get('bookListViewMode'), 'list')
+  storage.set('viewerImageWidth', 0.8)
+  assert.equal(storage.get('viewerImageWidth'), '0.8')
+  storage.remove('bookListViewMode')
+  assert.equal(storage.get('bookListViewMode'), null)
+})
+
+test('primary views use the shared runtime storage boundary', async () => {
+  for (const file of ['App.vue', 'utils.js', path.join('components', 'InternalViewer.vue'), path.join('components', 'FolderTree.vue'), path.join('components', 'Setting.vue')]) {
+    const source = await fs.readFile(path.join(__dirname, '..', 'src', file), 'utf8')
+    assert.match(source, /\bruntimeStorage\./, file)
+    assert.doesNotMatch(source, /\blocalStorage\./, file)
+  }
+})
+
+test('web runtime surfaces API errors instead of reporting an empty workspace', async () => {
+  const { createWebRuntime } = await loadModule('web.js')
+  const api = createWebRuntime({ fetchImpl: async () => ({ ok: false, status: 409, json: async () => ({ error: { code: 'AUDIT_BUSY', message: 'task running' } }) }) })
+  await assert.rejects(api.getWorkspaceState(), error => error.code === 'AUDIT_BUSY' && error.status === 409 && error.message === 'task running')
+})
+
+test('web runtime uses the documented GET contracts for dedupe evidence', async () => {
+  const { createWebRuntime } = await loadModule('web.js')
+  const requests = []
+  const api = createWebRuntime({ fetchImpl: async (url, options) => {
+    requests.push({ url, ...options })
+    return { ok: true, status: 200, json: async () => ({ ok: true }) }
+  } })
+  await api.getDedupeComparison({ reportId: 'report-1', groupId: 'group-1', leftId: 'left', rightId: 'right' })
+  await api.getDedupePreview({ reportId: 'report-1', groupId: 'group-1', textPath: 'notes/a.txt' })
+  assert.equal(requests[0].url, '/api/v1/audit/dedupe/comparison?reportId=report-1&groupId=group-1&leftId=left&rightId=right')
+  assert.equal(requests[1].url, '/api/v1/audit/dedupe/preview?reportId=report-1&groupId=group-1&textPath=notes%2Fa.txt')
+  assert.equal(requests[0].method, 'GET')
+  assert.equal(requests[1].method, 'GET')
+})
+
+test('web SSE shares one connection and releases it when all views unsubscribe', async () => {
+  const { createWebRuntime } = await loadModule('web.js')
+  const sources = []
+  class Events {
+    constructor(url) { this.url = url; this.listeners = new Map(); this.closed = false; sources.push(this) }
+    addEventListener(name, listener) { this.listeners.set(name, listener) }
+    dispatch(name, value) { this.listeners.get(name)({ data: JSON.stringify(value) }) }
+    close() { this.closed = true }
+  }
+  const api = createWebRuntime({ EventSourceImpl: Events })
+  const states = [], logs = []
+  const removeState = api.onState(value => states.push(value))
+  const removeLog = api.onLog(value => logs.push(value))
+  assert.equal(sources.length, 1)
+  assert.equal(sources[0].url, '/api/v1/events')
+  sources[0].dispatch('audit:state', { activeTask: 'dedupe' })
+  sources[0].dispatch('audit:log', { message: 'reading' })
+  assert.deepEqual(states, [{ activeTask: 'dedupe' }])
+  assert.deepEqual(logs, [{ message: 'reading' }])
+  removeState()
+  assert.equal(sources[0].closed, false)
+  removeLog()
+  assert.equal(sources[0].closed, true)
+  const removeAgain = api.onState(() => {})
+  assert.equal(sources.length, 2)
+  removeAgain()
+})
+
+test('web SSE refreshes audit, AI, and library snapshots after a reconnect', async () => {
+  const { createWebRuntime } = await loadModule('web.js')
+  const sources = []
+  const requests = []
+  class Events {
+    constructor() { this.listeners = new Map(); this.closed = false; sources.push(this) }
+    addEventListener(name, listener) { this.listeners.set(name, listener) }
+    open() { this.listeners.get('open')?.() }
+    close() { this.closed = true }
+  }
+  const api = createWebRuntime({ EventSourceImpl: Events, fetchImpl: async url => {
+    requests.push(url)
+    return { ok: true, status: 200, json: async () => url.endsWith('/audit/state') ? { refreshed: 'audit' }
+      : url.endsWith('/ai/state') ? { refreshed: 'ai' } : { refreshed: 'library' } }
+  } })
+  const states = [], aiStates = [], libraryChanges = []
+  api.onState(value => states.push(value))
+  api.ai.onState(value => aiStates.push(value))
+  api.onLibraryChanged(value => libraryChanges.push(value))
+  sources[0].open()
+  sources[0].open()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(requests.sort(), ['/api/v1/ai/state', '/api/v1/audit/state', '/api/v1/library/bootstrap'])
+  assert.deepEqual(states, [{ refreshed: 'audit' }])
+  assert.deepEqual(aiStates, [{ refreshed: 'ai' }])
+  assert.deepEqual(libraryChanges, [{ refreshed: 'library' }])
+})
+
+test('desktop adapter preserves preload events and review signatures', async () => {
+  const { createDesktopRuntime } = await loadModule('desktop.js')
+  const calls = []
+  let removed = false
+  const api = createDesktopRuntime({ saveReview: (...args) => { calls.push(args); return { saved: true } }, onState: () => () => { removed = true } })
+  const review = { decisions: {} }
+  assert.deepEqual(await api.saveReview('dedupe', review), { saved: true })
+  assert.deepEqual(calls, [['dedupe', review]])
+  api.onState(() => {})()
+  assert.equal(removed, true)
+})
+
+test('desktop main-window adapter maps lock-state IPC when audit preload is absent', async () => {
+  const { createDesktopRuntime } = await loadModule('desktop.js')
+  const listeners = new Map()
+  const ipc = {
+    on: (channel, listener) => listeners.set(channel, listener),
+    removeListener: channel => listeners.delete(channel),
+    sendSync: () => '\\'
+  }
+  const api = createDesktopRuntime({ ipcRenderer: ipc })
+  const states = []
+  const unsubscribe = api.onState(value => states.push(value))
+  listeners.get('audit:lock-state')({}, { auditRunning: true })
+  assert.deepEqual(states, [{ lock: { auditRunning: true } }])
+  unsubscribe()
+  assert.equal(listeners.has('audit:lock-state'), false)
+})
+
+test('desktop runtime exposes shared library operations through preload IPC', async () => {
+  const { createDesktopRuntime } = await loadModule('desktop.js')
+  const calls = []
+  const ipc = {
+    sendSync: channel => channel === 'get-path-sep' ? '\\' : null,
+    invoke: async (channel, ...args) => { calls.push([channel, args]); return true }
+  }
+  const api = createDesktopRuntime({ ipcRenderer: ipc })
+  assert.equal(api.pathSeparator, '\\')
+  await api.library.saveBook({ id: 'book-a' })
+  await api.library.operation('get-ex-webpage', [{ url: 'https://e-hentai.org/' }])
+  await api.openLocalBook('C:\\library\\book.cbz')
+  await api.library.openAudit()
+  assert.deepEqual(calls, [
+    ['save-book', [{ id: 'book-a' }]],
+    ['get-ex-webpage', [{ url: 'https://e-hentai.org/' }]],
+    ['open-local-book', ['C:\\library\\book.cbz']],
+    ['audit:open-window', []]
+  ])
+})
+
+test('desktop runtime prefers the explicit app API for main-window actions', async () => {
+  const { createDesktopRuntime } = await loadModule('desktop.js')
+  const calls = []
+  const api = createDesktopRuntime({
+    pathSeparator: '\\',
+    loadSetting: () => ({ language: 'zh-CN' }),
+    aiTrace: {
+      open: request => { calls.push(['aiTrace.open', request]); return { ok: true } }
+    },
+    library: {
+      saveBook: book => { calls.push(['saveBook', book]); return true },
+      operation: (name, args) => { calls.push(['operation', name, args]); return true }
+    },
+    openLocalBook: filepath => { calls.push(['openLocalBook', filepath]); return true },
+    selectFolder: prompt => { calls.push(['selectFolder', prompt]); return 'C:\\library' },
+    onLibraryChanged: listener => { calls.push(['onLibraryChanged']); listener({ bookId: 'book-a' }); return () => calls.push(['offLibraryChanged']) }
+  })
+  assert.equal(api.pathSeparator, '\\')
+  assert.deepEqual(await api.loadSetting(), { language: 'zh-CN' })
+  assert.deepEqual(await api.aiTrace.open({ runId: 'fixture' }), { ok: true })
+  assert.equal(await api.library.saveBook({ id: 'book-a' }), true)
+  assert.equal(await api.library.operation('delete-local-book', ['/tmp/book.cbz']), true)
+  assert.equal(await api.openLocalBook('C:\\library\\book.cbz'), true)
+  assert.equal(await api.selectFolder('Library'), 'C:\\library')
+  const changes = []
+  const unsubscribe = api.onLibraryChanged(value => changes.push(value))
+  unsubscribe()
+  assert.deepEqual(changes, [{ bookId: 'book-a' }])
+  assert.deepEqual(calls, [
+    ['aiTrace.open', { runId: 'fixture' }],
+    ['saveBook', { id: 'book-a' }],
+    ['operation', 'delete-local-book', ['/tmp/book.cbz']],
+    ['openLocalBook', 'C:\\library\\book.cbz'],
+    ['selectFolder', 'Library'],
+    ['onLibraryChanged'],
+    ['offLibraryChanged']
+  ])
+})
+
+test('desktop main-window adapter maps audit bootstrap methods through generic IPC', async () => {
+  const { createDesktopRuntime } = await loadModule('desktop.js')
+  const calls = []
+  const ipc = {
+    invoke: async (channel, ...args) => { calls.push([channel, args]); return channel === 'load-setting' ? { language: 'zh-CN' } : 'zh-CN' },
+    sendSync: () => '\\'
+  }
+  const api = createDesktopRuntime({ ipcRenderer: ipc })
+  assert.deepEqual(await api.loadSetting(), { language: 'zh-CN' })
+  assert.equal(await api.getLocale(), 'zh-CN')
+  await api.getWorkspaceState()
+  await api.openBookDetail({ bookId: 'book-a' })
+  await api.showFile('C:\\library\\book-a.cbz')
+  await api.openUrl('https://example.invalid/')
+  assert.deepEqual(calls, [
+    ['load-setting', []],
+    ['get-locale', []],
+    ['audit:get-workspace-state', []],
+    ['book-detail:open-window', [{ bookId: 'book-a' }]],
+    ['show-file', ['C:\\library\\book-a.cbz']],
+    ['open-url', ['https://example.invalid/']]
+  ])
+})
+
+test('renderer bridge uses the explicit app API when the generic IPC bridge is absent', async () => {
+  const { createRendererBridge } = await loadModule('renderer.js')
+  const calls = []
+  const appApi = {
+    pathSeparator: '\\',
+    loadSetting: () => ({ language: 'zh-CN' }),
+    library: {
+      operation: (name, args) => { calls.push([name, args]); return true }
+    }
+  }
+  const { ipcRenderer } = createRendererBridge({ runtime: { runtime: 'desktop' }, browser: { appApi } })
+  assert.deepEqual(await ipcRenderer.invoke('load-setting'), { language: 'zh-CN' })
+  assert.equal(await ipcRenderer.invoke('load-tag-translation'), true)
+  assert.deepEqual(calls, [['load-tag-translation', []]])
+  assert.equal(ipcRenderer.sendSync('get-path-sep'), '\\')
+  await assert.rejects(ipcRenderer.invoke('unsupported-channel'), /Unsupported desktop renderer action/)
+})
+
+test('web library and recovery requests preserve their server contracts and one client owner', async () => {
+  const { createWebRuntime } = await loadModule('web.js')
+  const requests = []
+  const api = createWebRuntime({ fetchImpl: async (url, options) => {
+    requests.push({ url, ...options })
+    return { ok: true, status: 200, json: async () => url.endsWith('/settings') ? { pathSeparator: '\\' }
+      : url.endsWith('/library/tasks/load') ? { jobId: 'library-test' }
+      : url.endsWith('/library/tasks/library-test') ? { status: 'completed', result: [] }
+      : { ok: true } }
+  } })
+  await api.loadSetting()
+  assert.equal(api.pathSeparator, '\\')
+  await api.library.load(true)
+  await api.library.getReader('book-a')
+  await api.library.operation('get-ex-webpage', [{ url: 'https://e-hentai.org/' }])
+  await api.pageRecovery.cleanup('recovery-a')
+  assert.equal(requests[1].url, '/api/v1/library/tasks/load')
+  assert.deepEqual(JSON.parse(requests[1].body), { args: [{ scan: true, mode: 'deep' }] })
+  assert.deepEqual(JSON.parse(requests[3].body), { bookId: 'book-a' })
+  assert.deepEqual(JSON.parse(requests[4].body), { args: [{ url: 'https://e-hentai.org/' }] })
+  assert.deepEqual(JSON.parse(requests[5].body), { recoveryId: 'recovery-a' })
+  assert.equal(requests[5].url, '/api/v1/audit/page-recovery/cleanup')
+  assert.equal(new Set(requests.map(request => request.headers['X-Client-Id'])).size, 1)
+})
+
+test('web library load forwards the explicit quick scan mode to the server job', async () => {
+  const { createWebRuntime } = await loadModule('web.js')
+  const requests = []
+  const api = createWebRuntime({ fetchImpl: async (url, options) => {
+    requests.push({ url, ...options })
+    return { ok: true, status: 200, json: async () => url.endsWith('/library/tasks/load')
+      ? { jobId: 'library-quick' } : url.endsWith('/library/tasks/library-quick')
+        ? { status: 'completed', result: [] } : { ok: true } }
+  } })
+  await api.library.load({ scan: true, mode: 'quick' })
+  assert.equal(requests[0].url, '/api/v1/library/tasks/load')
+  assert.deepEqual(JSON.parse(requests[0].body), { args: [{ scan: true, mode: 'quick' }] })
+})
+
+test('renderer bridge translates server logs, progress, and reader URLs for existing views', async () => {
+  const { createRendererBridge } = await loadModule('renderer.js')
+  const listeners = {}, operations = []
+  const page = { id: 'book-a_1', index: 1, total: 1, filepath: '/api/v1/assets/page', relativePath: '001.jpg', width: 600, height: 900 }
+  const thumb = { ...page, thumbId: 'thumb_book-a_1', thumbnailPath: '/api/v1/assets/thumb' }
+  const runtime = {
+    runtime: 'web', pathSeparator: '/',
+    library: {
+      onMessage: listener => { listeners.message = listener },
+      onProgress: listener => { listeners.progress = listener },
+      getReader: async bookId => { assert.equal(bookId, 'book-a'); return { bookId, images: [page], thumbnails: [thumb] } },
+      operation: async (name, args) => { operations.push([name, args]); return true },
+      closeReader: async () => true
+    }
+  }
+  const { ipcRenderer } = createRendererBridge({ runtime, browser: { location: { search: '' } } })
+  const messages = [], actions = [], pages = [], thumbnails = []
+  ipcRenderer.on('send-message', (_event, value) => messages.push(value))
+  ipcRenderer.on('send-action', (_event, value) => actions.push(value))
+  ipcRenderer.on('manga-image', (_event, value) => pages.push(value))
+  ipcRenderer.on('manga-thumbnail-image', (_event, value) => thumbnails.push(value))
+  listeners.message({ at: '2026-10-29', message: 'scan complete' })
+  listeners.progress({ phase: 'scan', completed: 3, total: 10 })
+  listeners.progress({ phase: 'scan', completed: 0, total: 0 })
+  assert.deepEqual(messages, ['scan complete'])
+  assert.deepEqual(actions, [{ action: 'send-progress', progress: 0.3 }, { action: 'send-progress', progress: 0 }])
+  assert.deepEqual(await ipcRenderer.invoke('load-manga-image-list', { id: 'book-a' }), [page])
+  assert.deepEqual(pages, [page])
+  assert.deepEqual(thumbnails, [thumb])
+  await ipcRenderer.invoke('load-tag-translation')
+  assert.deepEqual(operations, [['load-tag-translation', []]])
+})
+
+test('web book detail renderer restores stored navigation ids without putting them back in the URL', async () => {
+  const { createRendererBridge } = await loadModule('renderer.js')
+  const values = new Map([['emm:book-detail:context-1', 'book-a,book-b,book-c']])
+  let replacedUrl
+  const runtime = { runtime: 'web', pathSeparator: '/', library: {} }
+  const browser = {
+    location: { search: '?bookId=book-b&navigationContext=context-1', href: 'http://localhost/book-detail.html?bookId=book-b&navigationContext=context-1' },
+    localStorage: { getItem: key => values.get(key) ?? null },
+    history: { replaceState: (_state, _title, url) => { replacedUrl = String(url) } },
+    close: () => {}
+  }
+  const { bookDetailApi } = createRendererBridge({ runtime, browser })
+  assert.deepEqual(await bookDetailApi.getContext(), { bookId: 'book-b', navigationIds: ['book-a', 'book-b', 'book-c'] })
+  await bookDetailApi.navigate({ bookId: 'book-c', navigationIds: ['book-a', 'book-b', 'book-c'] })
+  const parsed = new URL(replacedUrl, 'http://localhost')
+  assert.equal(parsed.searchParams.get('bookId'), 'book-c')
+  assert.equal(parsed.searchParams.get('navigationContext'), 'context-1')
+  assert.equal(parsed.searchParams.has('navigationIds'), false)
+})
