@@ -47,6 +47,7 @@
 </template>
 
 <script setup>
+import { runtimeApi } from '../runtime/index.js'
 import { ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import Search32Filled from '@vicons/fluent/es/Search32Filled.js'
@@ -151,7 +152,7 @@ const applyBookInfoFromHentag = (book, data) => {
 }
 
 const fetchAndApplyBookInfoFromHentag = async (book) => {
-  const data = await fetch(`https://hentag.com/public/api/vault/${book.url.slice(25)}`).then(res => res.json())
+  const data = JSON.parse(await runtimeApi.library.operation('get-ex-webpage', [{ url: `https://hentag.com/public/api/vault/${book.url.slice(25)}` }]))
   applyBookInfoFromHentag(book, data)
 }
 
@@ -216,9 +217,9 @@ const applyBookInfoFromEhFailure = (result, silent = false) => {
 }
 
 const fetchAndApplyBookInfoFromEh = async (book, candidateUrl = book.url, { silent = false } = {}) => {
-  const result = await ipcRenderer.invoke('ehentai:get-metadata', {
+  const result = await runtimeApi.library.operation('ehentai:get-metadata', [{
     url: candidateUrl
-  })
+  }])
   const status = summarizeEhResult(result)
   const hasAvailablePage = Object.values(result?.sites || {}).some(site => site.status === 'available')
   const hasUncertainPage = Object.values(result?.sites || {}).some(site =>
@@ -272,11 +273,11 @@ const applyBookInfoFromNhentai = (book, metadata) => {
 
 const fetchAndApplyBookInfoFromNhentai = async (book) => {
   try {
-    const metadata = await ipcRenderer.invoke('nhentai-metadata', {
+    const metadata = await runtimeApi.library.operation('nhentai-metadata', [{
       url: book.url,
       filepath: book.filepath,
       title: returnTrimFileName(book)
-    })
+    }])
     if (!metadata) return false
     applyBookInfoFromNhentai(book, metadata)
     return true
@@ -343,14 +344,14 @@ const getBooksMetadata = async (bookList, gap, callback, options = {}) => {
             console.error(error)
           } finally {
             completedCount += 1
-            ipcRenderer.invoke('set-progress-bar', bookList.length ? completedCount / bookList.length : 1)
+            runtimeApi.setProgressBar(bookList.length ? completedCount / bookList.length : 1)
           }
         }, () => serviceAvailable.value)
       }
     })
     printMessage('success', t('c.metadataBatchSummary', stats))
   } finally {
-    ipcRenderer.invoke('set-progress-bar', -1)
+    runtimeApi.setProgressBar(-1)
     if (callback) callback()
   }
 }
@@ -386,51 +387,49 @@ const fetchAndApplySearchResult = async (book, url, type, options = {}) => {
 const getBookListFromWebRaw = async (bookHash, title, server = 'e-hentai', bookPath = '') => {
   let resultList = []
   if (server === 'e-hentai') {
-    resultList = await fetch(`https://e-hentai.org/?f_shash=${bookHash}&fs_similar=on&fs_exp=on&f_cats=161`)
-    .then(res => res.text())
+    resultList = await runtimeApi.library.operation('get-ex-webpage', [{ url: `https://e-hentai.org/?f_shash=${bookHash}&fs_similar=on&fs_exp=on&f_cats=161` }])
     .then(res => {
       return resolveEhentaiResult(res)
     })
   } else if (server === 'exhentai') {
-    resultList = await ipcRenderer.invoke('get-ex-webpage', {
+    resultList = await runtimeApi.library.operation('get-ex-webpage', [{
       url: `https://exhentai.org/?f_shash=${bookHash}&fs_similar=on&fs_exp=on&f_cats=161`,
       cookie: cookie.value
-    })
+    }])
     .then(res => {
       return resolveEhentaiResult(res)
     })
   } else if (server === 'e-search') {
-    resultList = await fetch(`https://e-hentai.org/?f_search=${encodeURI(title)}&f_cats=161`)
-    .then(res => res.text())
+    resultList = await runtimeApi.library.operation('get-ex-webpage', [{ url: `https://e-hentai.org/?f_search=${encodeURIComponent(title)}&f_cats=161` }])
     .then(res => {
       return resolveEhentaiResult(res)
     })
   } else if (server === 'exsearch') {
-    resultList = await ipcRenderer.invoke('get-ex-webpage', {
-      url: `https://exhentai.org/?f_search=${encodeURI(title)}&f_cats=161`,
+    resultList = await runtimeApi.library.operation('get-ex-webpage', [{
+      url: `https://exhentai.org/?f_search=${encodeURIComponent(title)}&f_cats=161`,
       cookie: cookie.value
-    })
+    }])
     .then(res => {
       return resolveEhentaiResult(res)
     })
   } else if (server === 'hentag') {
-    resultList = await fetch(`https://hentag.com/public/api/vault-search?t=${encodeURI(title)}`)
-    .then(res => res.json())
+    resultList = await runtimeApi.library.operation('get-ex-webpage', [{ url: `https://hentag.com/public/api/vault-search?t=${encodeURIComponent(title)}` }])
+    .then(res => JSON.parse(res))
     .then(res => {
       return resolveHentagResult(res)
     })
   } else if (server === 'nhentai') {
     try {
-      resultList = await ipcRenderer.invoke('nhentai-search', {
+      resultList = await runtimeApi.library.operation('nhentai-search', [{
         title,
         filepath: bookPath
-      })
+      }])
     } catch (error) {
       handleNhentaiError(error)
       resultList = []
     }
   } else if (server === '.ehviewer') {
-    const ehviewerData = await ipcRenderer.invoke('get-ehviewer-data', bookPath)
+    const ehviewerData = await runtimeApi.library.operation('get-ehviewer-data', [bookPath])
 
     if (ehviewerData) {
       resultList = [{
@@ -478,7 +477,7 @@ const redirectSearch = (bookHash, title, server = 'e-hentai') => {
       url = `https://nhentai.net/search/?q=${encodeURI(title)}`
       break
   }
-  ipcRenderer.invoke('open-url', url)
+  runtimeApi.openUrl(url)
 }
 
 const resolveEhentaiResult = (htmlString) => {

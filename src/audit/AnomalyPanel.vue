@@ -515,6 +515,7 @@
 </template>
 
 <script setup>
+import { runtimeApi } from '../runtime/index.js'
 import { computed, defineComponent, h, nextTick, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElIcon, ElMessage, ElMessageBox, ElTag } from 'element-plus'
@@ -668,9 +669,9 @@ let pageRecoveryCacheLoadToken = 0
 const restorePageRecoveryCacheStatuses = async reportId => {
   const token = ++pageRecoveryCacheLoadToken
   const anomalies = (props.report?.anomalies || []).filter(item => item.type === 'archive-image-sequence-gap' && item.bookId)
-  if (!reportId || !anomalies.length || typeof window.auditApi.pageRecovery.listLatest !== 'function') return
+  if (!reportId || !anomalies.length || typeof runtimeApi.pageRecovery.listLatest !== 'function') return
   try {
-    const summaries = await window.auditApi.pageRecovery.listLatest({
+    const summaries = await runtimeApi.pageRecovery.listLatest({
       reportId,
       anomalyIds: anomalies.map(item => item.id)
     })
@@ -909,8 +910,8 @@ const formatPageStatus = source => {
   const key = `audit.availability_${source.status}`
   return te(key) ? t(key) : source.status
 }
-const locate = filepath => filepath && window.auditApi.showFile(filepath)
-const openExternalUrl = url => url && window.auditApi.openUrl(url)
+const locate = filepath => filepath && runtimeApi.showFile(filepath)
+const openExternalUrl = url => url && runtimeApi.openUrl(url)
 const getGroupAnomalies = row => {
   const key = String(row?.bookId || row?.filepath || row?.id)
   return filteredBookGroups.value.find(group => group.id === `book:${key}`)?.anomalies || [row]
@@ -971,7 +972,7 @@ const fetchPageRecoveryBatchItem = async group => {
   if (!anomaly) throw new Error('PAGE_RECOVERY_ANOMALY_INVALID')
   const pageNumbers = getPageRecoveryMissingPages(anomaly.evidence)
   if (!pageNumbers.length) throw new Error('PAGE_RECOVERY_PAGE_SELECTION_EMPTY')
-  const cached = await window.auditApi.pageRecovery.getLatest({
+  const cached = await runtimeApi.pageRecovery.getLatest({
     reportId: props.report?.reportId,
     anomalyId: anomaly.id
   })
@@ -989,7 +990,7 @@ const fetchPageRecoveryBatchItem = async group => {
   let lastError = null
   for (const source of sources) {
     try {
-      const session = await window.auditApi.pageRecovery.fetch({
+      const session = await runtimeApi.pageRecovery.fetch({
         reportId: props.report?.reportId,
         anomalyId: anomaly.id,
         source,
@@ -1046,7 +1047,7 @@ const batchApplyPageRecovery = async () => {
   }
   pageRecoveryBatchApplyLoading.value = true
   try {
-    const result = await window.auditApi.pageRecovery.applyBatch({
+    const result = await runtimeApi.pageRecovery.applyBatch({
       reportId: props.report?.reportId,
       anomalyIds: groups.map(group => getPageRecoveryAnomaly(group).id)
     })
@@ -1087,7 +1088,7 @@ const searchNhentaiRecovery = async () => {
   pageRecoveryNhentaiSearchLoading.value = true
   try {
     const query = pageRecoveryNhentaiQuery.value.trim() || bookTitle.value || selectedAnomaly.value?.reason || ''
-    const results = await window.auditApi.pageRecovery.searchNhentai({
+    const results = await runtimeApi.pageRecovery.searchNhentai({
       title: query,
       filepath: selectedAnomaly.value?.filepath || ''
     })
@@ -1127,7 +1128,7 @@ const selectNhentaiRecoveryCandidate = async candidate => {
   if (Number.isSafeInteger(Number(candidate.pageCount)) && Number(candidate.pageCount) > 0) return
   pageRecoveryNhentaiPageCountLoading.value = true
   try {
-    const result = await window.auditApi.pageRecovery.getNhentaiPageCount({ id: candidate.id })
+    const result = await runtimeApi.pageRecovery.getNhentaiPageCount({ id: candidate.id })
     const index = pageRecoveryNhentaiCandidates.value.findIndex(item => String(item.id) === String(candidate.id))
     if (index >= 0) {
       pageRecoveryNhentaiCandidates.value[index] = {
@@ -1150,7 +1151,7 @@ const loadNhentaiSearchPageCounts = async (candidates, requestId) => {
     if (hasNhentaiPageCount(candidate.pageCount)) continue
     let pageCount = null
     try {
-      const result = await window.auditApi.pageRecovery.getNhentaiPageCount({ id: candidate.id })
+      const result = await runtimeApi.pageRecovery.getNhentaiPageCount({ id: candidate.id })
       pageCount = result?.pageCount || null
     } catch (error) {
       console.debug('Load nHentai search result page count failed', error)
@@ -1169,7 +1170,7 @@ const searchJmComicRecovery = async () => {
   pageRecoveryJmComicSearchLoading.value = true
   try {
     const query = pageRecoveryJmComicQuery.value.trim() || bookTitle.value || selectedAnomaly.value?.reason || ''
-    const results = await window.auditApi.pageRecovery.searchJmComic({
+    const results = await runtimeApi.pageRecovery.searchJmComic({
       title: query,
       filepath: selectedAnomaly.value?.filepath || ''
     })
@@ -1208,7 +1209,7 @@ const selectJmComicRecoveryCandidate = async candidate => {
   if (hasJmComicPageCount(candidate.pageCount)) return
   pageRecoveryJmComicPageCountLoading.value = true
   try {
-    const result = await window.auditApi.pageRecovery.getJmComicPageCount({ id: candidate.id, url: candidate.url })
+    const result = await runtimeApi.pageRecovery.getJmComicPageCount({ id: candidate.id, url: candidate.url })
     const index = pageRecoveryJmComicCandidates.value.findIndex(item => String(item.id) === String(candidate.id))
     if (index >= 0) {
       const next = [...pageRecoveryJmComicCandidates.value]
@@ -1231,7 +1232,7 @@ const loadJmComicSearchPageCounts = async (candidates, requestId) => {
     let title = candidate.title
     let url = candidate.url
     try {
-      const result = await window.auditApi.pageRecovery.getJmComicPageCount({ id: candidate.id, url: candidate.url })
+      const result = await runtimeApi.pageRecovery.getJmComicPageCount({ id: candidate.id, url: candidate.url })
       pageCount = result?.pageCount || null
       title = result?.title || title
       url = result?.url || url
@@ -1271,14 +1272,14 @@ const openAnomaly = async (row, siblings = null) => {
   drawer.value = true
   if (!row.bookId) return
   const recoveryPromise = recoveryRow?.id
-    ? window.auditApi.pageRecovery.getLatest({
+    ? runtimeApi.pageRecovery.getLatest({
         reportId: props.report?.reportId,
         anomalyId: recoveryRow.id
       }).then(value => ({ value })).catch(error => ({ error }))
     : Promise.resolve({ value: null })
   previewLoading.value = true
   try {
-    const preview = await window.auditApi.getBookPreview(row.bookId)
+    const preview = await runtimeApi.getBookPreview(row.bookId)
     if (requestId === previewRequest) {
       bookPreview.value = preview
       pageRecoveryNhentaiQuery.value = preview?.searchTitle || preview?.title_jpn || preview?.title || ''
@@ -1338,7 +1339,7 @@ const fetchPageRecovery = async () => {
   }
   pageRecoveryLoading.value = true
   try {
-    const session = await window.auditApi.pageRecovery.fetch({
+    const session = await runtimeApi.pageRecovery.fetch({
       reportId: props.report?.reportId,
       anomalyId: pageRecoveryAnomaly.value.id,
       source: pageRecoverySource.value,
@@ -1373,7 +1374,7 @@ const applyPageRecovery = async () => {
   }
   pageRecoveryApplying.value = true
   try {
-    const result = await window.auditApi.pageRecovery.apply({
+    const result = await runtimeApi.pageRecovery.apply({
       reportId: props.report?.reportId,
       anomalyId: pageRecoveryAnomaly.value.id,
       recoveryId: pageRecoverySession.value.recoveryId,
@@ -1401,7 +1402,7 @@ const applyPageRecovery = async () => {
 const cleanupPageRecovery = async () => {
   if (!pageRecoverySession.value) return
   try {
-    await window.auditApi.pageRecovery.cleanup(pageRecoverySession.value.recoveryId)
+    await runtimeApi.pageRecovery.cleanup(pageRecoverySession.value.recoveryId)
     pageRecoverySession.value = null
     pageRecoverySelectedCandidates.value = []
     ElMessage.success(t('audit.pageRecoveryCleanup'))
@@ -1435,7 +1436,7 @@ const selectManualSource = async source => {
   if (!selectedAnomaly.value || !manualSourceSelectionSupported.value || manualActionLoading.value) return
   manualActionLoading.value = true
   try {
-    const action = await window.auditApi.buildManualSourceAction({
+    const action = await runtimeApi.buildManualSourceAction({
       reportId: props.report?.reportId,
       anomalyId: selectedAnomaly.value.id,
       source
@@ -1456,7 +1457,7 @@ const openBookDetail = async () => {
   if (!selectedAnomaly.value?.bookId || detailOpening.value) return
   detailOpening.value = true
   try {
-    await window.auditApi.openBookDetail({ bookId: String(selectedAnomaly.value.bookId), navigationIds: filteredBookIds.value })
+    await runtimeApi.openBookDetail({ bookId: String(selectedAnomaly.value.bookId), navigationIds: filteredBookIds.value })
   } catch (error) {
     ElMessage.error(t('audit.openBookDetailFailed'))
   } finally {

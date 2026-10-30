@@ -25,6 +25,7 @@
 </template>
 
 <script setup>
+import { runtimeApi, runtimeStorage } from '../runtime/index.js'
 import { ref, watch, onMounted } from 'vue'
 
 import { storeToRefs } from 'pinia'
@@ -45,7 +46,7 @@ const openFolderTree = () => {
 const geneFolderTree = async () => {
   const bList = _.filter(bookList.value, book => !book.isCollection)
   const filePathList = bList.map(book => book.filepath)
-  folderTreeData.value = await ipcRenderer.invoke('get-folder-tree', filePathList)
+  folderTreeData.value = await runtimeApi.library.operation('get-folder-tree', [filePathList])
 }
 const selectFolderTreeNode = async (selectNode) => {
   if (selectNode.folderPath) {
@@ -59,18 +60,18 @@ const selectFolderTreeNode = async (selectNode) => {
 
 const expandNodes = ref([])
 onMounted(() => {
-  expandNodes.value = JSON.parse(localStorage.getItem('expandNodes')) || []
+  expandNodes.value = JSON.parse(runtimeStorage.get('expandNodes')) || []
 })
 const handleNodeExpand = (nodeObject) => {
-  let expandNodes = JSON.parse(localStorage.getItem('expandNodes')) || []
+  let expandNodes = JSON.parse(runtimeStorage.get('expandNodes')) || []
   expandNodes.push(nodeObject.folderPath)
   expandNodes = [...new Set(expandNodes)]
-  localStorage.setItem('expandNodes', JSON.stringify(expandNodes))
+  runtimeStorage.set('expandNodes', JSON.stringify(expandNodes))
 }
 const handleNodeCollapse = (nodeObject) => {
-  let expandNodes = JSON.parse(localStorage.getItem('expandNodes')) || []
+  let expandNodes = JSON.parse(runtimeStorage.get('expandNodes')) || []
   expandNodes = expandNodes.filter(path => !path.includes(nodeObject.folderPath))
-  localStorage.setItem('expandNodes', JSON.stringify(expandNodes))
+  runtimeStorage.set('expandNodes', JSON.stringify(expandNodes))
 }
 
 const treeFilterText = ref('')

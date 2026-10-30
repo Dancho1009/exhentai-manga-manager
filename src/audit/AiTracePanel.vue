@@ -29,11 +29,12 @@
   </section>
 </template>
 <script setup>
+import { runtimeApi } from '../runtime/index.js'
 import { computed, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAiTrace, activeStatuses } from './aiTrace.mjs'
 import AiBatchList from './AiBatchList.vue'
-const api = window.auditApi?.aiTrace
+const api = runtimeApi?.aiTrace
 const emit = defineEmits(['logs'])
 const { t } = useI18n()
 const { runId, run, batches, logs, error } = useAiTrace(api)

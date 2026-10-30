@@ -125,6 +125,7 @@
 </template>
 
 <script setup>
+import { runtimeApi } from '../runtime/index.js'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
@@ -206,9 +207,9 @@ const formatBytes = value => { let size = Number(value || 0), index = 0; const u
 const memberTitle = id => selectedGroup.value?.items.find(item => item.id === id)?.title || id
 const request = () => ({ reportId: props.report.reportId, groupId: selectedId.value, leftId: leftId.value, rightId: rightId.value })
 const showError = error => ElMessage.error(String(error?.message || error))
-const locate = async filepath => { try { await window.auditApi.showFile(filepath) } catch (error) { showError(error) } }
-const openUrl = async url => { try { await window.auditApi.openUrl(url) } catch (error) { showError(error) } }
-const openDetail = async bookId => { try { await window.auditApi.openBookDetail({ bookId, navigationIds: selectedGroup.value.items.map(item => item.id) }) } catch (error) { showError(error) } }
+const locate = async filepath => { try { await runtimeApi.showFile(filepath) } catch (error) { showError(error) } }
+const openUrl = async url => { try { await runtimeApi.openUrl(url) } catch (error) { showError(error) } }
+const openDetail = async bookId => { try { await runtimeApi.openBookDetail({ bookId, navigationIds: selectedGroup.value.items.map(item => item.id) }) } catch (error) { showError(error) } }
 const centerSelectedGroup = async id => {
   await nextTick()
   if (selectedId.value !== id || !queueList.value) return
@@ -252,9 +253,9 @@ const compareRelation = relation => { leftId.value = relation.leftId; rightId.va
 const loadEvidence = async () => {
   const token = ++evidenceToken
   evidence.value = null; previews.value = []; evidenceLoading.value = true; ++previewToken; ++textToken; textVisible.value = false
-  await window.auditApi.cleanupDedupePreview?.()
+  await runtimeApi.cleanupDedupePreview?.()
   if (!selectedGroup.value || !leftId.value || !rightId.value || token !== evidenceToken) return
-  try { const value = await window.auditApi.getDedupeComparison(request()); if (token === evidenceToken) evidence.value = value }
+  try { const value = await runtimeApi.getDedupeComparison(request()); if (token === evidenceToken) evidence.value = value }
   catch (error) { if (token === evidenceToken) showError(error) }
   finally { if (token === evidenceToken) evidenceLoading.value = false }
 }
@@ -263,7 +264,7 @@ const loadPreview = async () => {
   if (view.value !== 'pages' || !currentPair.value) { previews.value = []; return }
   previewLoading.value = true
   const pair = currentPair.value
-  try { const result = await window.auditApi.getDedupePreview({ ...request(), leftIndex: pair.left, rightIndex: pair.right }); if (token === previewToken) previews.value = result }
+  try { const result = await runtimeApi.getDedupePreview({ ...request(), leftIndex: pair.left, rightIndex: pair.right }); if (token === previewToken) previews.value = result }
   catch (error) { if (token === previewToken && !String(error.message).includes('AUDIT_CANCELLED')) showError(error) }
   finally { if (token === previewToken) previewLoading.value = false }
 }
@@ -272,7 +273,7 @@ const jumpUnique = (side, index) => { alignment.value = 'hash'; nextTick(() => {
 const isText = filepath => /(?:\.ehviewer|\.(txt|json|xml|ya?ml|ini|nfo|md))$/i.test(filepath)
 const openText = async filepath => {
   const token = ++textToken; ++previewToken; textPath.value = filepath; textResults.value = []; textVisible.value = true; textLoading.value = true
-  try { const result = await window.auditApi.getDedupePreview({ ...request(), textPath: filepath }); if (token === textToken) textResults.value = result }
+  try { const result = await runtimeApi.getDedupePreview({ ...request(), textPath: filepath }); if (token === textToken) textResults.value = result }
   catch (error) { if (token === textToken && !String(error.message).includes('AUDIT_CANCELLED')) showError(error) }
   finally { if (token === textToken) textLoading.value = false }
 }
@@ -301,7 +302,7 @@ const adoptVisible = async () => {
   try { const groups = [...suggestible.value]; await props.commitDecisions(Object.fromEntries(groups.map(group => [group.id, suggestedDecision(group)]))); groups.forEach(resetGroupDraft); ElMessage.success(t('audit.reviewSaved')) }
   catch (error) { showError(error) } finally { saving.value = false }
 }
-const openHistory = async () => { try { history.value = await window.auditApi.getDedupeHistory(); historyVisible.value = true } catch (error) { showError(error) } }
+const openHistory = async () => { try { history.value = await runtimeApi.getDedupeHistory(); historyVisible.value = true } catch (error) { showError(error) } }
 
 watch(() => props.report, (report, previous) => {
   if (report?.reportId === previous?.reportId) return
@@ -327,8 +328,8 @@ let dateRequestToken = 0
 watch([selectedGroup, () => props.report?.reportId], async ([group]) => {
   const token = ++dateRequestToken
   const missing = (group?.items || []).filter(book => (!Number(book.posted) || (!book.mtime && book.mtimeMs == null)) && !memberDates.value[book.id])
-  if (!missing.length || !window.auditApi.getBookPreview) return
-  const results = await Promise.allSettled(missing.map(book => window.auditApi.getBookPreview(book.id)))
+  if (!missing.length || !runtimeApi.getBookPreview) return
+  const results = await Promise.allSettled(missing.map(book => runtimeApi.getBookPreview(book.id)))
   if (token !== dateRequestToken) return
   const dates = { ...memberDates.value }
   results.forEach((result, index) => {
@@ -356,12 +357,12 @@ watch([leftId, rightId, view, () => props.report?.reportId], () => {
   pagePosition.value = 1
   nextTick(() => { if (comparisonScroll.value) comparisonScroll.value.scrollTop = 0 })
   if (view.value !== 'overview') void loadEvidence().catch(showError)
-  else { ++evidenceToken; ++previewToken; ++textToken; evidence.value = null; previews.value = []; void window.auditApi.cleanupDedupePreview?.() }
+  else { ++evidenceToken; ++previewToken; ++textToken; evidence.value = null; previews.value = []; void runtimeApi.cleanupDedupePreview?.() }
 })
 watch([view, currentPair], () => { void loadPreview() })
 watch([alignment, differencesOnly], () => { pagePosition.value = 1 })
 watch(() => filteredGroups.value.length, total => { queuePage.value = Math.min(queuePage.value, Math.max(1, Math.ceil(total / queueSize))) })
-onBeforeUnmount(() => { ++evidenceToken; ++previewToken; ++textToken; void window.auditApi.cleanupDedupePreview?.() })
+onBeforeUnmount(() => { ++evidenceToken; ++previewToken; ++textToken; void runtimeApi.cleanupDedupePreview?.() })
 </script>
 
 <style scoped>

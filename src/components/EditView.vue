@@ -146,6 +146,7 @@
 </template>
 
 <script setup>
+import { runtimeApi } from '../runtime/index.js'
 import { ref, computed, defineAsyncComponent } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessageBox } from 'element-plus'
@@ -261,7 +262,7 @@ const deleteCollection = () => {
 
 const saveCollection = async () => {
   collectionList.value = _.filter(collectionList.value, c => !_.isEmpty(_.compact(c.list)))
-  await ipcRenderer.invoke('save-collection-list', _.cloneDeep(collectionList.value))
+  await runtimeApi.library.saveCollections(_.cloneDeep(collectionList.value))
   emit('loadBookList', false)
   selectCollection.value = undefined
   selectCollectionObject.value = { list: [] }
@@ -551,7 +552,7 @@ const groupDeleteLocalBook = () => {
     for (const id of selectBookList.value) {
       const book = _.find(displayBookList.value, { id })
       if (book) {
-        const result = await ipcRenderer.invoke('delete-local-book', book.filepath)
+        const result = await runtimeApi.library.operation('delete-local-book', [book.filepath])
         if (!result?.success) continue
         if (book.collectionHide) {
           _.forEach(collectionList.value, (collection) => {
@@ -582,7 +583,7 @@ const groupRescanBook = async () => {
     for (const id of selectBookList.value) {
       const book = _.find(displayBookList.value, { id })
       if (book) {
-        const bookInfo = await ipcRenderer.invoke('patch-local-metadata-by-book', _.cloneDeep(book))
+        const bookInfo = await runtimeApi.library.operation('patch-local-metadata-by-book', [_.cloneDeep(book)])
         _.assign(book, bookInfo)
         await saveBook(book)
       }
@@ -620,7 +621,7 @@ const applyMoveFile = async () => {
     for (const id of selectBookList.value) {
       const book = _.find(displayBookList.value, { id })
       if (book && book.filepath) {
-        const newFilePath = await ipcRenderer.invoke('move-local-book', book.filepath, _.cloneDeep(selectFolderToMove.value))
+        const newFilePath = await runtimeApi.library.operation('move-local-book', [book.filepath, _.cloneDeep(selectFolderToMove.value)])
         if (newFilePath) {
           book.filepath = newFilePath
           await saveBook(book)

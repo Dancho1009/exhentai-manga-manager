@@ -1,3 +1,5 @@
+import { runtimeStorage } from './runtime/index.js'
+
 function getWidth (el, type) {
   if (el === null) return null
   if (type === 'inner') // .innerWidth()
@@ -77,7 +79,7 @@ const acceleratorInfo = [
 
 const insertLocalReadRecord = (bookId) => {
   const maxRecentRead = 100
-  let recentRead = JSON.parse(localStorage.getItem('recentRead') || '[]')
+  let recentRead = JSON.parse(runtimeStorage.get('recentRead') || '[]')
   const recordMap = new Map(recentRead.map(record => [record.id, record]))
   recordMap.delete(bookId)
   recordMap.set(bookId, { id: bookId, read_time: Math.floor(Date.now() / 1000) })
@@ -85,11 +87,11 @@ const insertLocalReadRecord = (bookId) => {
   if (recentRead.length > maxRecentRead) {
     recentRead = recentRead.slice(-maxRecentRead) // Keep last 100
   }
-  localStorage.setItem('recentRead', JSON.stringify(recentRead))
+  runtimeStorage.set('recentRead', JSON.stringify(recentRead))
 }
 
 const fetchRecentReads = () => {
-  const readHist = JSON.parse(localStorage.getItem('recentRead') || '[]')
+  const readHist = JSON.parse(runtimeStorage.get('recentRead') || '[]')
   return readHist.map(record => record.id).reverse()
 }
 

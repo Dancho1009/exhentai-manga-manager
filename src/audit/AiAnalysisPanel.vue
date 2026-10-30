@@ -76,6 +76,7 @@
 </template>
 
 <script setup>
+import { runtimeApi } from '../runtime/index.js'
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 const AiSettings = defineAsyncComponent(() => import('../components/AiSettings.vue'))
@@ -83,7 +84,7 @@ const AiSettings = defineAsyncComponent(() => import('../components/AiSettings.v
 const props = defineProps({ task: { type: String, required: true }, reportId: { type: String, default: '' }, groupId: { type: String, default: '' }, evidenceRevision: { type: String, default: '' }, compact: Boolean, busy: Boolean, disabled: Boolean })
 const emit = defineEmits(['verified'])
 const { t, te } = useI18n()
-const api = window.auditApi?.ai
+const api = runtimeApi?.ai
 const state = ref({ status: 'idle' }), results = ref([]), error = ref(''), loading = ref(false), pending = ref(false), verifying = ref(false), settingsVisible = ref(false), configurationNeeded = ref(false), selectedResults = ref([]), resultsExpanded = ref(!props.compact)
 let unsubscribe, loadToken = 0, unmounted = false
 const running = computed(() => ['running', 'cancelling'].includes(state.value.status))

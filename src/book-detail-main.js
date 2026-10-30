@@ -1,3 +1,4 @@
+import { bookDetailApi } from './runtime/index.js'
 import { createApp } from 'vue'
 import { createPinia } from 'pinia'
 import ElementPlus from 'element-plus'
@@ -23,7 +24,7 @@ const resolveLocale = (setting, systemLocale) => {
 }
 
 const bootstrap = async () => {
-  const initialBootstrap = await window.bookDetailApi.getBootstrap()
+  const initialBootstrap = await bookDetailApi.getBootstrap()
   const locale = resolveLocale(initialBootstrap.setting || {}, initialBootstrap.locale)
   document.documentElement.className = initialBootstrap.setting?.theme || 'light e-hentai'
   if (initialBootstrap.setting?.customCss) {

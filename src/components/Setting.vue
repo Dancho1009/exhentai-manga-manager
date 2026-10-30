@@ -12,21 +12,21 @@
         <el-row :gutter="8">
           <el-col :span="24">
             <div class="setting-line">
-              <el-input v-model="setting.library">
+              <el-input v-model="setting.library" :readonly="runtimeApi.runtime === 'web'">
                 <template #prepend><span class="setting-label">{{$t('m.library')}}</span></template>
-                <template #append><el-button @click="selectLibraryPath">{{$t('m.select')}}</el-button></template>
+                <template v-if="runtimeApi.capabilities.nativeFilePicker" #append><el-button @click="selectLibraryPath">{{$t('m.select')}}</el-button></template>
               </el-input>
             </div>
           </el-col>
           <el-col :span="24">
             <div class="setting-line">
-              <el-input v-model="setting.metadataPath" :placeholder="$t('m.metadataPathDefault')">
+              <el-input :readonly="runtimeApi.runtime === 'web'" v-model="setting.metadataPath" :placeholder="$t('m.metadataPathDefault')">
                 <template #prepend><span class="setting-label">{{$t('m.metadataPath')}}</span></template>
-                <template #append><el-button @click="selectMetadataPath">{{$t('m.select')}}</el-button></template>
+                <template v-if="runtimeApi.capabilities.nativeFilePicker" #append><el-button @click="selectMetadataPath">{{$t('m.select')}}</el-button></template>
               </el-input>
             </div>
           </el-col>
-          <el-col :span="24">
+          <el-col :span="24" v-if="runtimeApi.runtime === 'desktop'">
             <div class="setting-line">
               <el-input v-model="setting.imageExplorer" @change="saveSetting">
                 <template #prepend><span class="setting-label">{{$t('m.imageViewer')}}</span></template>
@@ -252,7 +252,7 @@
                 <el-select placeholder=" " v-model="setting.directEnter" @change="saveSetting">
                   <el-option :label="$t('m.detailPage')" value="detail"></el-option>
                   <el-option :label="$t('m.internalViewer')" value="internalViewer"></el-option>
-                  <el-option :label="$t('m.externalViewer')" value="externalViewer"></el-option>
+                  <el-option v-if="runtimeApi.runtime === 'desktop'" :label="$t('m.externalViewer')" value="externalViewer"></el-option>
                 </el-select>
               </NameFormItem>
             </div>
@@ -387,17 +387,17 @@
               </el-popconfirm>
             </div>
           </el-col>
-          <el-col :span="5">
+          <el-col v-if="runtimeApi.runtime === 'desktop'" :span="5">
             <div class="setting-line">
               <el-button class="function-button" type="primary" plain @click="exportDatabase">{{$t('m.exportMetadata')}}</el-button>
             </div>
           </el-col>
-          <el-col :span="5">
+          <el-col v-if="runtimeApi.runtime === 'desktop'" :span="5">
             <div class="setting-line">
               <el-button class="function-button" type="primary" plain @click="importDatabase">{{$t('m.importMetadata')}}</el-button>
             </div>
           </el-col>
-          <el-col :span="5">
+          <el-col v-if="runtimeApi.runtime === 'desktop'" :span="5">
             <div class="setting-line">
               <el-button class="function-button" type="primary" plain @click="importMetadataFromSqlite">{{$t('m.importMetadataFromSqlite')}}</el-button>
             </div>
@@ -411,7 +411,7 @@
               @change="saveSetting"
             />
           </el-col>
-          <el-col :span="6" class="setting-switch">
+          <el-col :span="6" class="setting-switch" v-if="runtimeApi.runtime === 'desktop'">
             <el-switch
               v-model="setting.startOnLogin"
               :active-text="$t('m.startOnLogin')"
@@ -425,7 +425,7 @@
               @change="saveSetting"
             />
           </el-col>
-          <el-col :span="6" class="setting-switch">
+          <el-col :span="6" class="setting-switch" v-if="runtimeApi.runtime === 'desktop'">
             <el-switch
               v-model="setting.enabledLANBrowsing"
               :active-text="$t('m.enabledLANBrowsing')"
@@ -474,21 +474,21 @@
               @change="saveSetting"
             />
           </el-col>
-          <el-col :span="6" class="setting-switch">
+          <el-col :span="6" class="setting-switch" v-if="runtimeApi.runtime === 'desktop'">
             <el-switch
               v-model="setting.minimizeOnStart"
               :active-text="$t('m.minimizeOnStart')"
               @change="saveSetting"
             />
           </el-col>
-          <el-col :span="6" class="setting-switch">
+          <el-col :span="6" class="setting-switch" v-if="runtimeApi.runtime === 'desktop'">
             <el-switch
               v-model="setting.minimizeToTray"
               :active-text="$t('m.minimizeToTray')"
               @change="saveSetting"
             />
           </el-col>
-          <el-col :span="6" class="setting-switch">
+          <el-col :span="6" class="setting-switch" v-if="runtimeApi.runtime === 'desktop'">
             <el-switch
               v-model="setting.closeToTray"
               :active-text="$t('m.closeToTray')"
@@ -541,6 +541,7 @@
 </template>
 
 <script setup>
+import { electronFunction, runtimeApi, runtimeStorage } from '../runtime/index.js'
 import { ref, onMounted, h, computed, defineAsyncComponent } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessageBox } from 'element-plus'
@@ -551,7 +552,6 @@ import zhTw  from 'element-plus/dist/locale/zh-tw.mjs'
 import en from 'element-plus/dist/locale/en.mjs'
 
 import { version } from '../../package.json'
-import { gh_token } from '../../secret_key.json'
 import { acceleratorInfo } from '../utils.js'
 import NameFormItem from './NameFormItem.vue'
 const draggable = defineAsyncComponent(() => import('vuedraggable'))
@@ -571,12 +571,12 @@ const emit = defineEmits([
 ])
 
 onMounted(() => {
-  ipcRenderer.invoke('load-setting')
+  runtimeApi.loadSetting()
     .then(async (res) => {
       setting.value = res
 
       // set default value
-      if (res.autoCheckUpdates === undefined) setting.value.autoCheckUpdates = true
+      if (res.autoCheckUpdates === undefined) setting.value.autoCheckUpdates = runtimeApi.runtime === 'desktop'
       if (res.trimTitleRegExp === undefined) setting.value.trimTitleRegExp = '^\\d+[-]?\\s*|\\s*(\\[[^\\]]*\\]|\\([^\\)]*\\)|【[^】]*】|（[^）]*）)\\s*'
       if (res.defaultScraper === undefined) setting.value.defaultScraper = 'exhentai'
       if (res.defaultInsertEmptyPage === undefined) setting.value.defaultInsertEmptyPage = true
@@ -591,14 +591,14 @@ onMounted(() => {
       if (res.theme) changeTheme(res.theme)
       await handleLanguageSet(res.language)
       if (res.showTranslation) loadTranslationFromEhTagTranslation()
-      if (res.autoCheckUpdates) autoCheckUpdates(false)
-      if (res.enabledLANBrowsing) ipcRenderer.invoke('enable-LAN-browsing')
+      if (runtimeApi.runtime === 'desktop' && res.autoCheckUpdates) autoCheckUpdates(false)
+      if (runtimeApi.runtime === 'desktop' && res.enabledLANBrowsing) runtimeApi.enableLanBrowsing()
       if (res.customCss) electronFunction['insert-css'](res.customCss)
     })
 })
 
 const selectLibraryPath = () => {
-  ipcRenderer.invoke('select-folder', t('m.library'))
+  runtimeApi.selectFolder(t('m.library'))
   .then(res => {
     if (res) {
       setting.value.library = res
@@ -608,7 +608,7 @@ const selectLibraryPath = () => {
 }
 
 const selectMetadataPath = () => {
-  ipcRenderer.invoke('select-folder', t('m.metadataPath'))
+  runtimeApi.selectFolder(t('m.metadataPath'))
   .then(res => {
     setting.value.metadataPath = res
     saveSetting()
@@ -616,7 +616,7 @@ const selectMetadataPath = () => {
 }
 
 const selectImageExplorerPath = () => {
-  ipcRenderer.invoke('select-file', t('m.imageViewer'))
+  runtimeApi.selectFile(t('m.imageViewer'))
   .then(res => {
     if (res) {
       setting.value.imageExplorer = `"${res}"`
@@ -626,17 +626,19 @@ const selectImageExplorerPath = () => {
 }
 
 const resetImageExplorer = async () => {
-  setting.value.imageExplorer = await ipcRenderer.invoke('get-default-manga-reader')
+  setting.value.imageExplorer = await runtimeApi.getDefaultMangaReader()
   saveSetting()
 }
 
 const loadTranslationFromEhTagTranslation = async () => {
   const resultObject = {}
-  const translationCache = JSON.parse(localStorage.getItem('translationCache') || "{}")
+  const translationCache = JSON.parse(runtimeStorage.get('translationCache') || "{}")
   resolvedTranslation.value = translationCache
-  ipcRenderer.invoke('update-tag-translation', translationCache)
-  await fetch('https://github.com/EhTagTranslation/Database/releases/latest/download/db.text.json')
-  .then(res => res.json())
+  runtimeApi.library.operation('update-tag-translation', [translationCache])
+  const translationRequest = runtimeApi.runtime === 'web'
+    ? runtimeApi.library.operation('load-tag-translation')
+    : fetch('https://github.com/EhTagTranslation/Database/releases/latest/download/db.text.json').then(res => res.json())
+  await translationRequest
   .then(res => {
     const database = Array.isArray(res) ? res : (res.data || [])
 
@@ -652,8 +654,8 @@ const loadTranslationFromEhTagTranslation = async () => {
     })
 
     resolvedTranslation.value = resultObject
-    ipcRenderer.invoke('update-tag-translation', resultObject)
-    localStorage.setItem('translationCache', JSON.stringify(resultObject))
+    runtimeApi.library.operation('update-tag-translation', [resultObject])
+    runtimeStorage.set('translationCache', JSON.stringify(resultObject))
   })
   .catch((error) => {
     console.log(error)
@@ -671,15 +673,12 @@ const handleTranslationSettingChange = (val) => {
 }
 
 const testProxy = async () => {
-  await fetch('https://e-hentai.org')
-  .then((res) => {
-    if (res.status === 200) {
-      printMessage('success', t('c.proxyWorking'))
-    } else {
-      printMessage('error', `Error ${res.status}: ` + t('c.proxyNotWorking'))
-    }
+  await runtimeApi.library.saveSetting(_.cloneDeep(setting.value))
+  .then(() => runtimeApi.library.operation('get-ex-webpage', [{ url: 'https://e-hentai.org/' }]))
+  .then((result) => {
+    printMessage(result ? 'success' : 'error', t(result ? 'c.proxyWorking' : 'c.proxyNotWorking'))
   })
-  .catch((error) => {
+  .catch(() => {
     printMessage('error', t('c.proxyNotWorking'))
   })
 }
@@ -688,14 +687,13 @@ const autoCheckUpdates = async (forceShowDialog) => {
   await fetch('https://api.github.com/repos/SchneeHertz/exhentai-manga-manager/releases/latest', {
     headers: {
       'Accept': 'application/vnd.github+json',
-      'Authorization': 'Bearer ' + gh_token,
       'X-GitHub-Api-Version': '2022-11-28'
     }
   })
   .then(res => res.json())
   .then(res => {
     const { tag_name, html_url, body } = res
-    const skipVersion = localStorage.getItem('skipVersion')
+    const skipVersion = runtimeStorage.get('skipVersion')
     if (tag_name && tag_name !== 'v' + version && tag_name !== skipVersion) {
       ElMessageBox.confirm(
         h('pre', { innerHTML: body, style: 'font-family: Avenir, Helvetica, Arial, sans-serif; text-wrap: balance;' }),
@@ -707,11 +705,11 @@ const autoCheckUpdates = async (forceShowDialog) => {
         }
       )
       .then(() => {
-        ipcRenderer.invoke('open-url', html_url)
+        runtimeApi.openUrl(html_url)
       })
       .catch((action) => {
         if (action === 'cancel') {
-          localStorage.setItem('skipVersion', tag_name)
+            runtimeStorage.set('skipVersion', tag_name)
         }
       })
     } else if (forceShowDialog) {
@@ -742,7 +740,7 @@ const handleLanguageChange = async (languageCode) => {
 
 const handleLanguageSet = async (languageCode) => {
   if (!languageCode || (languageCode === 'default')) {
-    languageCode = await ipcRenderer.invoke('get-locale')
+    languageCode = await runtimeApi.getLocale()
   }
   switch (languageCode) {
     case 'zh-CN':
@@ -765,7 +763,7 @@ const saveSetting = _.debounce(() => {
   setting.value.matchConcurrency = normalizeMatchConcurrency(setting.value.matchConcurrency)
   setting.value.scanConcurrency = normalizeScanConcurrency(setting.value.scanConcurrency)
   setting.value.nhentaiSearchResultLimit = normalizeNhentaiSearchResultLimit(setting.value.nhentaiSearchResultLimit)
-  ipcRenderer.invoke('save-setting', _.cloneDeep(setting.value))
+  runtimeApi.library.saveSetting(_.cloneDeep(setting.value))
 }, 500)
 
 const normalizeConcurrency = (value) => {
@@ -791,15 +789,15 @@ const handleScanConcurrencyChange = () => {
 }
 
 const openLink = (link) => {
-  ipcRenderer.invoke('open-url', link)
+  runtimeApi.openUrl(link)
 }
 
 const forceGeneBookList = async () => {
   dialogVisibleSetting.value = false
-  localStorage.setItem('viewerReadingProgress', JSON.stringify([]))
+  runtimeStorage.set('viewerReadingProgress', JSON.stringify([]))
   bookList.value = await runWithTaskMessage({
     message: t('c.rebuildingLibrary'),
-    task: async () => await ipcRenderer.invoke('force-gene-book-list')
+    task: async () => await runtimeApi.library.operation('force-gene-book-list')
   })
   emit('loadCollectionList')
   printMessage('success', t('c.rebuildMessage'))
@@ -807,33 +805,33 @@ const forceGeneBookList = async () => {
 const patchLocalMetadata = async () => {
   await runWithTaskMessage({
     message: t('c.patchingLocalMetadata'),
-    task: async () => await ipcRenderer.invoke('patch-local-metadata')
+    task: async () => await runtimeApi.library.operation('patch-local-metadata')
   })
   emit('loadBookList')
 }
 
 
 const exportDatabase = async () => {
-  const folder = await ipcRenderer.invoke('select-folder', t('c.exportFolder'))
-  const result = await ipcRenderer.invoke('export-database', folder)
+  const folder = await runtimeApi.selectFolder(t('c.exportFolder'))
+  const result = await runtimeApi.exportDatabase(folder)
   if (result) printMessage('success', t('c.exportMessage'))
 }
 
 const importDatabase = async () => {
-  const collectionListPath = await ipcRenderer.invoke('select-file', t('c.selectCollectionList'), [{name: 'JSON', extensions: ['json']}])
-  const metadataSqlitePath = await ipcRenderer.invoke('select-file', t('c.selectMetadataSqlite'), [{name: 'SQLite', extensions: ['sqlite']}])
-  await ipcRenderer.invoke('import-database', {collectionListPath, metadataSqlitePath})
+  const collectionListPath = await runtimeApi.selectFile(t('c.selectCollectionList'), [{name: 'JSON', extensions: ['json']}])
+  const metadataSqlitePath = await runtimeApi.selectFile(t('c.selectMetadataSqlite'), [{name: 'SQLite', extensions: ['sqlite']}])
+  await runtimeApi.importDatabase({collectionListPath, metadataSqlitePath})
 }
 
 const importMetadataFromSqlite = async () => {
-  const sqlitePath = await ipcRenderer.invoke('select-file', t('m.importMetadataFromSqlite'), [{name: 'SQLite', extensions: ['sqlite']}])
+  const sqlitePath = await runtimeApi.selectFile(t('m.importMetadataFromSqlite'), [{name: 'SQLite', extensions: ['sqlite']}])
   if (!sqlitePath) {
     printMessage('info', t('c.canceled'))
     return
   }
   const res = await runWithTaskMessage({
     message: t('c.importingSqlite'),
-    task: async () => await ipcRenderer.invoke('import-sqlite', _.cloneDeep(bookList.value), sqlitePath)
+    task: async () => await runtimeApi.importSqlite(_.cloneDeep(bookList.value), sqlitePath)
   })
   if (res.success) {
     bookList.value = res.bookList

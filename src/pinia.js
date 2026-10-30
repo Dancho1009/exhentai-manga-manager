@@ -1,3 +1,4 @@
+import { runtimeApi } from './runtime/index.js'
 import { defineStore } from 'pinia'
 import { ElMessage } from 'element-plus'
 
@@ -75,8 +76,8 @@ export const useAppStore = defineStore('appStore', {
     cookie: (state) => {
       return `igneous=${state.setting.igneous};ipb_pass_hash=${state.setting.ipb_pass_hash};ipb_member_id=${state.setting.ipb_member_id};star=${state.setting.star}`
     },
-    pathSep: () => {
-      return ipcRenderer.sendSync('get-path-sep')
+    pathSep: (state) => {
+      return state.setting.pathSeparator || runtimeApi.pathSeparator || '/'
     },
     displayBookCount (state) {
       if (state.sortValue === 'hidden') {
@@ -277,7 +278,7 @@ export const useAppStore = defineStore('appStore', {
         this.printMessage('warning', message)
         return Promise.resolve(false)
       }
-      return ipcRenderer.invoke('save-book', _.cloneDeep(book))
+      return runtimeApi.library.saveBook(_.cloneDeep(book))
     },
     async switchMark (book) {
       book.mark = !book.mark
@@ -287,10 +288,10 @@ export const useAppStore = defineStore('appStore', {
       return _.includes(book?.tags?.language, 'chinese') ? true : false
     },
     copyTagClipboard (book) {
-      ipcRenderer.invoke('copy-text-to-clipboard', JSON.stringify(_.pick(book, ['tags', 'status', 'category'])))
+      runtimeApi.copyTextToClipboard(JSON.stringify(_.pick(book, ['tags', 'status', 'category'])))
     },
     async pasteTagClipboard (book) {
-      const text = await ipcRenderer.invoke('read-text-from-clipboard')
+      const text = await runtimeApi.readTextFromClipboard()
       _.assign(book, JSON.parse(text))
       await this.saveBook(book)
     },

@@ -55,6 +55,7 @@
 </template>
 
 <script setup>
+import { runtimeApi } from '../runtime/index.js'
 import { ref, watchEffect } from 'vue'
 import { useI18n } from 'vue-i18n'
 import BookmarkTwotone from '@vicons/material/es/BookmarkTwotone.js'
@@ -123,19 +124,19 @@ const onMangaTitleContextMenu = (e, book) => {
       {
         label: t('c.copyTitleToClipboard'),
         onClick: () => {
-          ipcRenderer.invoke('copy-text-to-clipboard', book.title_jpn || book.title)
+          runtimeApi.copyTextToClipboard(book.title_jpn || book.title)
         }
       },
       {
         label: t('c.copyLinkToClipboard'),
         onClick: () => {
-          ipcRenderer.invoke('copy-text-to-clipboard', book.url)
+          runtimeApi.copyTextToClipboard(book.url)
         }
       },
       {
         label: t('c.copyTitleAndLinkToClipboard'),
         onClick: () => {
-          ipcRenderer.invoke('copy-text-to-clipboard', `${book.title_jpn || book.title}\n${book.url}\n`)
+          runtimeApi.copyTextToClipboard(`${book.title_jpn || book.title}\n${book.url}\n`)
         }
       },
     ]

@@ -60,6 +60,7 @@
 </template>
 
 <script setup>
+import { bookDetailApi, electronFunction, runtimeApi } from './runtime/index.js'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useI18n } from 'vue-i18n'
@@ -177,11 +178,11 @@ const loadContext = async (context, { showDetail = true, resetSearch = false } =
   activeLoadKey = loadKey
   loading.value = true
   try {
-    const book = await window.bookDetailApi.getBook(context.bookId)
+    const book = await bookDetailApi.getBook(context.bookId)
     if (requestId !== loadRequestId) return null
     if (!book) {
       ElMessage.error(t('c.bookDetailNotFound'))
-      await window.bookDetailApi.closeWindow()
+      await bookDetailApi.closeWindow()
       return null
     }
     currentContext.value = context
@@ -204,7 +205,7 @@ const loadContext = async (context, { showDetail = true, resetSearch = false } =
 }
 
 const navigateToBook = async (bookId, navigationIds, options = {}) => {
-  const context = await window.bookDetailApi.navigate({ bookId, navigationIds })
+  const context = await bookDetailApi.navigate({ bookId, navigationIds })
   return await loadContext(context, options)
 }
 
@@ -270,7 +271,7 @@ const toNextMangaRandom = async () => {
 }
 
 const updateWindowTitle = book => {
-  ipcRenderer.invoke('update-window-title', book ? getDisplayTitle(book) : undefined)
+  runtimeApi.updateWindowTitle(book ? getDisplayTitle(book) : undefined)
 }
 
 const openSearchDialog = () => searchRef.value?.openSearchDialog(bookDetail.value)
@@ -280,7 +281,7 @@ const runLocalSearch = async (request, title, { activate = true } = {}) => {
   const requestId = ++searchRequestId
   tagSearchLoading.value = true
   try {
-    const books = await window.bookDetailApi.searchBooks(request)
+    const books = await bookDetailApi.searchBooks(request)
     if (requestId !== searchRequestId) return
     tagSearchRequest.value = request
     tagSearchTitle.value = title
@@ -408,7 +409,7 @@ const handleBookRemoved = async removedBook => {
       tagSearchVisible.value = true
       refreshStoreBookList(null)
     } else {
-      await window.bookDetailApi.closeWindow()
+      await bookDetailApi.closeWindow()
     }
   } else {
     refreshStoreBookList(bookDetail.value)
@@ -484,15 +485,15 @@ const resolveKey = event => {
     } else if (event.key === 'PageUp') {
       jumpBook(-1)
     } else if (event.key === 'Escape') {
-      window.bookDetailApi.closeWindow()
+      bookDetailApi.closeWindow()
     }
   }
 }
 
 const resolveWheel = event => {
-  if (!event.ctrlKey || !window.electronFunction) return
-  const level = window.electronFunction['get-zoom-level']()
-  window.electronFunction['set-zoom-level'](event.deltaY > 0 ? level - 1 : level + 1)
+  if (!event.ctrlKey || !electronFunction) return
+  const level = electronFunction['get-zoom-level']()
+  electronFunction['set-zoom-level'](event.deltaY > 0 ? level - 1 : level + 1)
 }
 
 const resolveMouseDown = event => {
@@ -508,8 +509,6 @@ const resolveMouseDown = event => {
     detailRef.value?.editTags()
   } else if (ui === 'search-dialog') {
     searchRef.value.dialogVisibleEhSearch = false
-  } else if (ui === 'book-detail') {
-    window.bookDetailApi.closeWindow()
   }
 }
 
@@ -527,8 +526,8 @@ const handleExternalOpen = async context => {
 
 onMounted(async () => {
   disposers.push(
-    window.bookDetailApi.onOpen(handleExternalOpen),
-    window.bookDetailApi.onBookChanged(async payload => {
+    bookDetailApi.onOpen(handleExternalOpen),
+    bookDetailApi.onBookChanged(async payload => {
       if (!payload?.bookId) return
       const resultIndex = tagSearchBooks.value.findIndex(book => book.id === payload.bookId)
       if (payload.type === 'deleted' || !payload.book) {
@@ -549,24 +548,24 @@ onMounted(async () => {
       if (payload.bookId === currentContext.value?.bookId) await applyBook(payload.book, { showDetail: false })
       else refreshStoreBookList(bookDetail.value)
     }),
-    window.bookDetailApi.onLibraryChanged(async () => {
+    bookDetailApi.onLibraryChanged(async () => {
       if (currentContext.value) await loadContext(currentContext.value, { showDetail: !tagSearchVisible.value })
       if (tagSearchVisible.value && tagSearchRequest.value) {
         await runLocalSearch(tagSearchRequest.value, tagSearchTitle.value)
       }
     }),
-    window.bookDetailApi.onLockState(lock => {
+    bookDetailApi.onLockState(lock => {
       auditLocked.value = Boolean(lock?.auditRunning)
     }),
-    window.bookDetailApi.onSettingChanged(nextSetting => {
+    bookDetailApi.onSettingChanged(nextSetting => {
       setting.value = nextSetting || {}
       document.documentElement.className = setting.value.theme || 'light e-hentai'
       if (['zh-CN', 'zh-TW', 'en-US'].includes(setting.value.language)) locale.value = setting.value.language
     }),
-    window.bookDetailApi.onTranslationChanged(translation => {
+    bookDetailApi.onTranslationChanged(translation => {
       resolvedTranslation.value = translation || {}
     }),
-    window.bookDetailApi.onMessage(message => {
+    bookDetailApi.onMessage(message => {
       printMessage('info', message)
       if (String(message).includes('failed')) console.error(message)
     })
@@ -576,9 +575,9 @@ onMounted(async () => {
   window.addEventListener('wheel', resolveWheel)
   window.addEventListener('mousedown', resolveMouseDown)
 
-  const context = await window.bookDetailApi.getContext()
+  const context = await bookDetailApi.getContext()
   if (context) await loadContext(context)
-  window.bookDetailApi.getTagCatalog().then(catalog => {
+  bookDetailApi.getTagCatalog().then(catalog => {
     tagCatalog.value = catalog || {}
     if (bookDetail.value?.id) refreshStoreBookList(bookDetail.value)
   }).catch(error => console.error(error))

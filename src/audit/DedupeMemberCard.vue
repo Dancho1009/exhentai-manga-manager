@@ -94,7 +94,7 @@ const workOrdinal = computed(() => {
     return label(kind + 'Number', { number: ordinal.end === null ? ordinal.start : ordinal.start + '–' + ordinal.end })
   }).join(' · ') || label('notSpecified')
 })
-const imageSource = value => /^(data:|https?:|file:)/.test(value) ? value : 'file:///' + String(value).replace(/\\/g, '/')
+const imageSource = value => /^(\/|data:|https?:|file:)/.test(value) ? value : 'file:///' + String(value).replace(/\\/g, '/')
 const formatBytes = value => { const size = Number(value || 0); return size >= 1048576 ? (size / 1048576).toFixed(1) + ' MB' : (size / 1024).toFixed(1) + ' KB' }
 </script>
 <style scoped>

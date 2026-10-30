@@ -31,7 +31,7 @@
       </el-col>
       <el-col :span="1">
         <el-button type="primary" :icon="MdRefresh" plain :title="$t('m.manualScan')"
-          @click="loadBookList(true)" :loading="buttonLoadBookListLoading" :disabled="auditLocked"></el-button>
+          @click="loadBookList({ scan: true, mode: 'deep' })" :loading="buttonLoadBookListLoading" :disabled="auditLocked"></el-button>
       </el-col>
       <el-col :span="1">
         <el-button type="primary" :icon="MdCodeDownload" plain :title="$t('m.batchGetMetadata')"
@@ -280,6 +280,7 @@
 </template>
 
 <script>
+import { electronFunction, runtimeApi, runtimeStorage } from './runtime/index.js'
 import { defineComponent } from 'vue'
 import { ElMessageBox } from 'element-plus'
 import { Setting as SettingIcon, FullScreen, Edit, DataAnalysis, Grid, List } from '@element-plus/icons-vue'
@@ -344,7 +345,7 @@ export default defineComponent({
       progress: 0,
       randomTags: [],
       visibilityMap: {},
-      bookListViewMode: localStorage.getItem('bookListViewMode') === 'list' ? 'list' : 'card',
+      bookListViewMode: runtimeStorage.get('bookListViewMode') === 'list' ? 'list' : 'card',
       buttonLoadBookListLoading: false,
       buttonGetMetadatasLoading: false,
       actionHistory: [],
@@ -358,6 +359,7 @@ export default defineComponent({
       moveFileDialogVisible: false,
       moveFileTargetBooks: [],
       moveFileTargetFolder: null,
+      runtimeUnsubscribers: [],
     }
   },
   computed: {
@@ -409,34 +411,36 @@ export default defineComponent({
     },
   },
   mounted () {
-    ipcRenderer.on('send-message', (event, arg) => {
-      this.printMessage('info', arg)
-      if (arg.includes('failed')) {
-        console.error(arg)
+    this.runtimeUnsubscribers.push(runtimeApi.library.onMessage(arg => {
+      const message = typeof arg === 'string' ? arg : arg?.message || ''
+      this.printMessage('info', message)
+      if (message.includes('failed')) {
+        console.error(message)
       } else {
-        console.log(arg)
+        console.log(message)
       }
-    })
-    ipcRenderer.invoke('load-setting')
+    }))
+    runtimeApi.loadSetting()
     .then(async (res) => {
       this.setting = res
       this.setting.matchConcurrency = this.normalizeMatchConcurrency(this.setting.matchConcurrency)
       if (this.setting.loadOnStart) {
         // display exist books first then load new books
         await this.loadBookList()
-        this.loadBookList(true)
+        this.loadBookList({ scan: true, mode: 'quick' })
       } else {
         this.loadBookList()
       }
     })
-    this.sortValue = localStorage.getItem('sortValue')
+    this.sortValue = runtimeStorage.get('sortValue')
     this.sortValue = this.sortValue === 'null' ? undefined : this.sortValue === 'undefined' ? undefined : this.sortValue
     window.addEventListener('keydown', this.resolveKey)
     window.addEventListener('wheel', this.resolveWheel)
     window.addEventListener('mousedown', this.resolveMouseDown)
     window.addEventListener('scroll', this.closePreviewOnScroll, true)
     window.addEventListener('resize', this.closePreviewOnScroll)
-    ipcRenderer.on('send-action', async (event, arg) => {
+    this.runtimeUnsubscribers.push(runtimeApi.library.onProgress(async value => {
+      const arg = value?.action ? value : { action: 'send-progress', progress: value?.total > 0 ? value.completed / value.total : 1 }
       this.closeBookCoverPreview()
       switch (arg.action) {
         case 'setting':
@@ -465,21 +469,22 @@ export default defineComponent({
           }
           break
       }
-    })
-    ipcRenderer.on('audit:lock-state', async (_event, value) => {
+    }))
+    this.runtimeUnsubscribers.push(runtimeApi.onState(async state => {
+      const value = state?.lock || state
       const wasLocked = this.auditLocked
       this.auditLocked = Boolean(value?.auditRunning)
-      if (wasLocked && !this.auditLocked) await this.loadBookList(false)
-    })
-    ipcRenderer.on('audit:library-changed', async (_event, value) => {
+      if (wasLocked && !this.auditLocked) await this.loadBookList({ scan: false })
+    }))
+    this.runtimeUnsubscribers.push(runtimeApi.onLibraryChanged(async value => {
       if (value?.rendererState) {
-        localStorage.setItem('recentRead', JSON.stringify(value.rendererState.recentRead || []))
-        localStorage.setItem('viewerReadingProgress', JSON.stringify(value.rendererState.viewerReadingProgress || []))
+        runtimeStorage.set('recentRead', JSON.stringify(value.rendererState.recentRead || []))
+        runtimeStorage.set('viewerReadingProgress', JSON.stringify(value.rendererState.viewerReadingProgress || []))
       }
-      await this.loadBookList(false)
+      await this.loadBookList({ scan: false })
       await this.loadCollectionList()
-    })
-    ipcRenderer.on('book-detail:book-changed', async (_event, payload) => {
+    }))
+    this.runtimeUnsubscribers.push(runtimeApi.library.onBookChanged(async payload => {
       if (!payload?.bookId) return
       if (payload.type === 'deleted' || !payload.book) {
         this.bookList = this.bookList.filter(book => book.id !== payload.bookId)
@@ -490,11 +495,7 @@ export default defineComponent({
       }
       const currentBook = this.bookList.find(book => book.id === payload.bookId)
       if (currentBook) Object.assign(currentBook, payload.book)
-    })
-    ipcRenderer.on('book-detail:library-changed', async () => {
-      await this.loadBookList(false)
-      await this.loadCollectionList()
-    })
+    }))
   },
   beforeUnmount () {
     window.removeEventListener('keydown', this.resolveKey)
@@ -503,6 +504,8 @@ export default defineComponent({
     window.removeEventListener('scroll', this.closePreviewOnScroll, true)
     window.removeEventListener('resize', this.closePreviewOnScroll)
     this.closeBookCoverPreview()
+    this.runtimeUnsubscribers.forEach(unsubscribe => unsubscribe())
+    this.runtimeUnsubscribers = []
   },
   watch: {
     bookList () {
@@ -528,7 +531,7 @@ export default defineComponent({
 
     // base function
     async openAuditWorkbench () {
-      await ipcRenderer.invoke('audit:open-window')
+      await runtimeApi.library.openAudit()
     },
     currentUI () {
       if (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA') {
@@ -674,7 +677,7 @@ export default defineComponent({
         } else if (event.key === 'Enter') {
           this.activateFocusedBook(event)
         } else if (event.key === 'F5' && !this.auditLocked) {
-          this.loadBookList(true)
+          this.loadBookList({ scan: true, mode: 'deep' })
         } else if (event.key === 'F6' || (event.ctrlKey && event.key === 'l')) {
           document.querySelector('.search-input .el-input__inner').select()
         } else if (event.ctrlKey && event.key === 's') {
@@ -746,7 +749,7 @@ export default defineComponent({
       }
     },
     switchFullscreen () {
-      ipcRenderer.invoke('switch-fullscreen')
+      runtimeApi.switchFullscreen()
     },
     customChunk (list, size, index) {
       const result = []
@@ -782,7 +785,11 @@ export default defineComponent({
         }
       }
     },
-    async loadBookList (scan) {
+    async loadBookList (request = { scan: false }) {
+      const loadRequest = typeof request === 'boolean'
+        ? { scan: request, mode: request ? 'deep' : 'quick' }
+        : request || { scan: false }
+      const scan = loadRequest.scan === true
       if (scan && this.auditLocked) {
         this.printMessage('warning', this.$t('c.auditLocked'))
         return
@@ -790,7 +797,7 @@ export default defineComponent({
       try {
         this.clearHomeBookSelection()
         this.buttonLoadBookListLoading = true
-        const loadTask = async () => await ipcRenderer.invoke('load-book-list', scan)
+        const loadTask = async () => await runtimeApi.library.load(loadRequest)
         const res = scan
           ? await this.runWithTaskMessage({
             message: this.$t('c.scanningLibrary'),
@@ -803,10 +810,11 @@ export default defineComponent({
         await this.$refs.FolderTreeRef.geneFolderTree()
         this.$refs.FolderTreeRef.resetSelect()
         this.$refs.EditViewRef.selectBookList = []
-        this.buttonLoadBookListLoading = false
       } catch (error) {
-        this.buttonLoadBookListLoading = false
         console.error(error)
+      } finally {
+        this.buttonLoadBookListLoading = false
+        if (scan) this.progress = 0
       }
       if (scan) this.printMessage('success', this.$t('c.scanComplete'))
     },
@@ -818,7 +826,7 @@ export default defineComponent({
     },
     updateWindowTitle (book) {
       const title = this.getDisplayTitle(book)
-      ipcRenderer.invoke('update-window-title', title)
+      runtimeApi.updateWindowTitle(title)
     },
 
     // home header
@@ -839,10 +847,11 @@ export default defineComponent({
           bookList = bookList.filter(book => !book.folderHide)
         }
         await this.$refs.SearchDialogRef.getBooksMetadata(bookList, this.setting.requireGap || 10000)
-        this.buttonGetMetadatasLoading = false
       } catch (error) {
-        this.buttonGetMetadatasLoading = false
         console.error(error)
+      } finally {
+        this.buttonGetMetadatasLoading = false
+        this.progress = 0
       }
     },
     normalizeMatchConcurrency (value) {
@@ -955,7 +964,7 @@ export default defineComponent({
           this.chunkList()
           break
       }
-      localStorage.setItem('sortValue', val)
+      runtimeStorage.set('sortValue', val)
     },
     querySearch (queryString, callback) {
       let result = []
@@ -1173,7 +1182,7 @@ export default defineComponent({
       if (mode === this.bookListViewMode) return
       this.closeBookCoverPreview()
       this.bookListViewMode = mode === 'list' ? 'list' : 'card'
-      localStorage.setItem('bookListViewMode', this.bookListViewMode)
+      runtimeStorage.set('bookListViewMode', this.bookListViewMode)
       this.visibilityMap = {}
       await this.$nextTick()
       this.scrollMainPageTop()
@@ -1222,7 +1231,7 @@ export default defineComponent({
     },
     async openBookDetailWindow (book) {
       try {
-        await ipcRenderer.invoke('book-detail:open-window', {
+        await runtimeApi.openBookDetail({
           bookId: book.id,
           navigationIds: this.getBookDetailNavigationIds()
         })
@@ -1270,7 +1279,7 @@ export default defineComponent({
     },
 
     async getMetadataFromClipboardLink (book) {
-      const text = await ipcRenderer.invoke('read-text-from-clipboard')
+      const text = await runtimeApi.readTextFromClipboard()
       const url = text.trim()
       if (url) {
         book.url = url
@@ -1533,7 +1542,7 @@ export default defineComponent({
         await this.runHomeBatchAction(async () => {
           const deletedFilepaths = []
           for (const book of books) {
-            const result = await ipcRenderer.invoke('delete-local-book', book.filepath)
+            const result = await runtimeApi.library.operation('delete-local-book', [book.filepath])
             if (result?.success) deletedFilepaths.push(book.filepath)
           }
           const filepaths = new Set(deletedFilepaths)
@@ -1552,7 +1561,7 @@ export default defineComponent({
           message: this.$t('c.patchingLocalMetadata'),
           task: async () => {
             for (const book of books) {
-              const bookInfo = await ipcRenderer.invoke('patch-local-metadata-by-book', _.cloneDeep(book))
+            const bookInfo = await runtimeApi.library.operation('patch-local-metadata-by-book', [_.cloneDeep(book)])
               _.assign(book, bookInfo)
               await this.saveBook(book)
             }
@@ -1573,7 +1582,7 @@ export default defineComponent({
     async pasteTagsToHomeBooks (books) {
       await this.runHomeBatchAction(async () => {
         try {
-          const text = await ipcRenderer.invoke('read-text-from-clipboard')
+          const text = await runtimeApi.readTextFromClipboard()
           const metadata = JSON.parse(text)
           for (const book of books) {
             _.assign(book, _.cloneDeep(metadata))
@@ -1601,7 +1610,7 @@ export default defineComponent({
         let failed = false
         try {
           for (const book of this.moveFileTargetBooks) {
-            const newFilePath = await ipcRenderer.invoke('move-local-book', book.filepath, _.cloneDeep(this.moveFileTargetFolder))
+            const newFilePath = await runtimeApi.library.operation('move-local-book', [book.filepath, _.cloneDeep(this.moveFileTargetFolder)])
             if (newFilePath) {
               book.filepath = newFilePath
               await this.saveBook(book)
@@ -1626,7 +1635,7 @@ export default defineComponent({
       if (!bookList) {
         bookList = this.bookList
       }
-      this.collectionList = await ipcRenderer.invoke('load-collection-list')
+      this.collectionList = await runtimeApi.library.getCollections()
 
       // 创建查找映射表，避免重复遍历
       const bookMap = new Map(bookList.flatMap(book => [[book.hash, book], [book.id, book]]))

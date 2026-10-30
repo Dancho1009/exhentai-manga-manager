@@ -206,6 +206,7 @@
 </template>
 
 <script setup>
+import { runtimeApi, runtimeStorage } from '../runtime/index.js'
 import { ref, onMounted, computed, nextTick, watch, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Close, Loading } from '@element-plus/icons-vue'
@@ -246,7 +247,7 @@ const closeComicReader = () => {
     ComicReader = null
     const comicReadElement = document.getElementById('ComicRead')
     if (comicReadElement) comicReadElement.remove()
-    ipcRenderer.invoke('update-window-title')
+    runtimeApi.updateWindowTitle()
   }
 }
 
@@ -267,7 +268,7 @@ const drawerVisibleViewer = ref(false)
 const showViewerSide = ref(true)
 const showThumbnail = ref(false)
 const viewerImageWidth = ref(0.9)
-watch(viewerImageWidth, () => localStorage.setItem('viewerImageWidth', viewerImageWidth.value))
+watch(viewerImageWidth, () => runtimeStorage.set('viewerImageWidth', viewerImageWidth.value))
 const imageStyleType = ref('scroll')
 const imageStyleFit = ref('window')
 const viewerReadingProgress = ref([])
@@ -337,12 +338,12 @@ const flushPendingThumbnails = () => {
 }
 
 onMounted(() => {
-  viewerImageWidth.value = +localStorage.getItem('viewerImageWidth') || 0.9
-  imageStyleType.value = localStorage.getItem('imageStyleType') || 'scroll'
-  imageStyleFit.value = localStorage.getItem('imageStyleFit') || 'window'
-  viewerReadingProgress.value = JSON.parse(localStorage.getItem('viewerReadingProgress')) || []
+  viewerImageWidth.value = +runtimeStorage.get('viewerImageWidth') || 0.9
+  imageStyleType.value = runtimeStorage.get('imageStyleType') || 'scroll'
+  imageStyleFit.value = runtimeStorage.get('imageStyleFit') || 'window'
+  viewerReadingProgress.value = JSON.parse(runtimeStorage.get('viewerReadingProgress')) || []
 
-  ipcRenderer.on('manga-image', async (event, arg) => {
+  const offReaderImage = runtimeApi.library.onReaderImage(async arg => {
     pendingImages.push(arg)
 
     if (pendingImages.length >= 10 || viewerImageList.value.length < 10) {
@@ -369,7 +370,7 @@ onMounted(() => {
     }
   })
 
-  ipcRenderer.on('manga-thumbnail-image', (event, arg) => {
+  const offReaderThumbnail = runtimeApi.library.onReaderThumbnail(arg => {
     pendingThumbnails.push(arg)
 
     if (pendingThumbnails.length >= 10 || viewerImageList.value.length < 10) {
@@ -381,19 +382,23 @@ onMounted(() => {
     }
   })
 
-  ipcRenderer.on('manga-load-error', (event, arg) => {
+  const offReaderError = runtimeApi.library.onReaderError(arg => {
     viewerLoading?.close()
     printMessage('error', String(arg?.message || 'Load manga failed'))
   })
 
-  showViewerSide.value = localStorage.getItem('showViewerSide') === 'true'
+  showViewerSide.value = runtimeStorage.get('showViewerSide') === 'true'
 
   window.addEventListener('resize', handleWindowResize)
+  readerUnsubscribers.push(offReaderImage, offReaderThumbnail, offReaderError)
 })
 
 onUnmounted(() => {
   window.removeEventListener('resize', handleWindowResize)
+  readerUnsubscribers.forEach(unsubscribe => unsubscribe())
+  readerUnsubscribers.length = 0
 })
+const readerUnsubscribers = []
 const handleWindowResize = _.debounce(() => {
   updateImageSize()
 }, 200)
@@ -420,7 +425,7 @@ const viewManga = (book, viewerHeight = '100%') => {
   })
   emit('updateWindowTitle', book)
   insertLocalReadRecord(book.id)
-  ipcRenderer.invoke('load-manga-image-list', _.cloneDeep(book))
+  runtimeApi.library.getReader(_.cloneDeep(book))
   .then(() => {
     if (!setting.value.viewerType || setting.value.viewerType === 'original') {
       drawerVisibleViewer.value = true
@@ -430,14 +435,15 @@ const viewManga = (book, viewerHeight = '100%') => {
       initComicRead()
     }
     book.readCount += 1
-    ipcRenderer.invoke('increment-read-count', book.id)
+    runtimeApi.library.incrementReadCount(book.id)
   })
   .catch(err => {
     console.log(err)
     viewerLoading.close()
+    printMessage('error', String(err?.message || 'Load manga failed'))
   })
 
-  if (localStorage.getItem('showViewerSide') === 'true') {
+  if (runtimeStorage.get('showViewerSide') === 'true') {
     showViewerSide.value = true
   }
 }
@@ -642,20 +648,20 @@ const saveReadingProgress = () => {
       currentImageId = viewerImageList.value[0].id
     }
     viewerReadingProgress.value.unshift({bookId: bookDetail.value.id, pageId: currentImageId})
-    localStorage.setItem('viewerReadingProgress', JSON.stringify(viewerReadingProgress.value.slice(0, 1000)))
+    runtimeStorage.set('viewerReadingProgress', JSON.stringify(viewerReadingProgress.value.slice(0, 1000)))
   } catch {}
 }
 
 const saveImageStyleType = () => {
   if (imageStyleType.value === 'double') printMessage('info', t('c.insertEmptyPageInfo'))
-  localStorage.setItem('imageStyleType', imageStyleType.value)
+  runtimeStorage.set('imageStyleType', imageStyleType.value)
   setTimeout(() => {
     handleClickThumbnail(currentImageId.value)
     document.querySelector('.viewer-close-button').focus()
   }, 500)
 }
 const saveImageStyleFit = () => {
-  localStorage.setItem('imageStyleFit', imageStyleFit.value)
+  runtimeStorage.set('imageStyleFit', imageStyleFit.value)
   setTimeout(() => document.querySelector('.viewer-close-button').focus(), 500)
 }
 
@@ -734,15 +740,15 @@ const handleJumpToReadingProgress = async (book) => {
 
 
 const useNewCover = async (filepath) => {
-  const coverPath = await ipcRenderer.invoke('use-new-cover', filepath)
+  const coverPath = await runtimeApi.library.operation('use-new-cover', [filepath])
   bookDetail.value.coverPath = coverPath
   await saveBook(bookDetail.value)
 }
 
 const handleStopReadManga = () => {
   if (setting.value.keepReadingProgress) saveReadingProgress()
-  ipcRenderer.invoke('release-sendimagelock')
-  ipcRenderer.invoke('update-window-title')
+  runtimeApi.library.closeReader()
+  runtimeApi.updateWindowTitle()
 }
 
 const onMangaImageContextMenu = (e, image) => {
@@ -754,7 +760,7 @@ const onMangaImageContextMenu = (e, image) => {
       {
         label: t('c.copyImageToClipboard'),
         onClick: () => {
-          ipcRenderer.invoke('copy-image-to-clipboard', image.filepath)
+          runtimeApi.copyImageToClipboard(image.filepath)
         }
       },
       {
@@ -766,7 +772,7 @@ const onMangaImageContextMenu = (e, image) => {
       {
         label: t('c.deleteImage'),
         onClick: async () => {
-          const deleteResult = await ipcRenderer.invoke('delete-image', image.relativePath, bookDetail.value.filepath, bookDetail.value.type)
+          const deleteResult = await runtimeApi.library.operation('delete-image', [image.relativePath, bookDetail.value.filepath, bookDetail.value.type])
           if (deleteResult) {
             viewerImageList.value = viewerImageList.value.filter(item => item.id !== image.id)
             receiveThumbnailList.value = receiveThumbnailList.value.filter(item => item.id !== image.id)
@@ -814,7 +820,7 @@ const updateImageSize = () => {
 
 const handleSidebarChange = (val) => {
   showViewerSide.value = val
-  localStorage.setItem('showViewerSide', val)
+  runtimeStorage.set('showViewerSide', val)
   nextTick(updateImageSize)
 }
 

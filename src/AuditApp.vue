@@ -139,6 +139,7 @@ import AuditTaskStages from './audit/AuditTaskStages.vue'
 import { calculateTaskTiming, formatTaskDuration } from './audit/taskTiming.mjs'
 import { calculateTaskStages } from './audit/taskStages.mjs'
 import { compareLogTimes, formatBeijingLogTime } from './audit/logTime.mjs'
+import { runtimeApi } from './runtime/index.js'
 
 const props = defineProps({ initialSetting: { type: Object, required: true } })
 const { t, te, locale } = useI18n()
@@ -181,7 +182,9 @@ const aiLogs = ref([])
 const activeTab = ref('anomaly')
 const actionPending = ref(false)
 const dataLoadCount = ref(0)
-const defaultQuarantineRoot = `${String(initialSetting.library || '').replace(/[\\/][^\\/]+[\\/]?$/, '')}\\DedupeReview`
+const defaultQuarantineRoot = initialSetting.defaultQuarantineRoot || (runtimeApi.runtime === 'desktop'
+  ? `${String(initialSetting.library || '').replace(/[\\/][^\\/]+[\\/]?$/, '')}\\DedupeReview`
+  : '')
 const reviewSaving = reactive({ anomaly: false, dedupe: false })
 const reviewDirty = reactive({ anomaly: false, dedupe: false })
 const reviewRevision = { anomaly: 0, dedupe: 0 }
@@ -195,7 +198,7 @@ const reviewSaveTimers = { anomaly: null, dedupe: null }
 let removeStateListener
 let removeLogListener
 let removeAiStateListener
-const aiAvailable = Boolean(window.auditApi?.ai)
+const aiAvailable = Boolean(runtimeApi.ai)
 const aiState = ref({ status: 'idle' })
 const aiRunning = computed(() => ['running', 'cancelling'].includes(aiState.value.status))
 const aiIncomplete = computed(() => aiState.value.task === 'discovery' && !aiRunning.value &&
@@ -203,7 +206,7 @@ const aiIncomplete = computed(() => aiState.value.task === 'discovery' && !aiRun
 const aiTaskLabel = computed(() => aiState.value.task === 'discovery'
   ? t('audit.aiFullLibrary')
   : te(`ai.task_${aiState.value.task}`) ? t(`ai.task_${aiState.value.task}`) : t('audit.aiFullLibrary'))
-const cancelAi = async () => { try { aiState.value = await window.auditApi.ai.cancel() } catch (error) { showError(error) } }
+const cancelAi = async () => { try { aiState.value = await runtimeApi.ai.cancel() } catch (error) { showError(error) } }
 let clockTimer
 const now = ref(Date.now())
 
@@ -272,8 +275,8 @@ const loadTaskData = async taskType => {
   dataLoadCount.value += 1
   try {
     const [report, review] = await Promise.all([
-      window.auditApi.getReport(taskType),
-      window.auditApi.getReview(taskType)
+      runtimeApi.getReport(taskType),
+      runtimeApi.getReview(taskType)
     ])
     if (token !== reportLoadTokens[taskType]) return
     const normalizedReview = report && review?.reportId === report.reportId ? review : defaultReview(taskType, report)
@@ -328,12 +331,12 @@ const runAction = async action => {
   }
 }
 
-const startAnomaly = options => runAction(() => window.auditApi.startAnomaly(options))
+const startAnomaly = options => runAction(() => runtimeApi.startAnomaly(options))
 const prepareSafeActions = async () => {
   if (busy.value || !anomalyReport.value) return
   actionPending.value = true
   try {
-    const result = await window.auditApi.prepareSafeActions()
+    const result = await runtimeApi.prepareSafeActions()
     anomalyReview.value = result.review
     reviewDirty.anomaly = false
     executionPreview.value = result.preview
@@ -344,7 +347,7 @@ const prepareSafeActions = async () => {
     actionPending.value = false
   }
 }
-const verifyConflicts = bookIds => runAction(() => window.auditApi.startAnomaly({
+const verifyConflicts = bookIds => runAction(() => runtimeApi.startAnomaly({
   onlinePolicy: 'conflicts',
   onlineBookIds: bookIds,
   forceLocal: false,
@@ -355,21 +358,22 @@ const startDedupe = async options => {
   if (options?.scanMode === 'ai') {
     return runAction(async () => {
       if (!aiAvailable) throw new Error(t('ai.unavailable'))
-      const settings = await window.auditApi.ai.getConfig()
+      const settings = await runtimeApi.ai.getConfig()
       const config = settings?.config || {}
       const ready = typeof settings?.ready === 'boolean' ? settings.ready : Boolean(config.baseUrl && config.model)
       if (!config.enabled || !ready || !config.dedupeEnabled) {
         throw new Error(t('ai.configurationNeeded'))
       }
-      const result = await window.auditApi.ai.discoverAndQueue({ force: options.forceRecompute === true })
+      const result = await runtimeApi.ai.discoverAndQueue({ force: options.forceRecompute === true })
+      if (result?.aiState) aiState.value = result.aiState
       if (result?.dedupeState?.channels) await applyWorkspaceState(result.dedupeState)
-      else await reloadAllData()
+      else if (!result?.started) await reloadAllData()
       return result
     })
   }
-  return runAction(() => window.auditApi.startDedupe(options))
+  return runAction(() => runtimeApi.startDedupe(options))
 }
-const cancelActive = () => runAction(() => window.auditApi.cancelActive())
+const cancelActive = () => runAction(() => runtimeApi.cancelActive())
 const confirmClearInspectionRecords = async () => {
   if (busy.value) return
   try {
@@ -392,7 +396,7 @@ const confirmClearInspectionRecords = async () => {
   reviewSaveTimers.dedupe = null
   await Promise.all(Object.values(reviewSaveQueues).map(queue => queue.catch(() => {})))
   await runAction(async () => {
-    const state = await window.auditApi.clearInspectionRecords()
+    const state = await runtimeApi.clearInspectionRecords()
     workspace.value = normalizeWorkspace(state)
     anomalyReport.value = null
     dedupeReport.value = null
@@ -471,7 +475,7 @@ const persistReview = (taskType, { notify = false } = {}) => {
   reviewSaving[taskType] = true
   const operation = reviewSaveQueues[taskType]
     .catch(() => {})
-    .then(() => window.auditApi.saveReview(taskType, snapshot))
+    .then(() => runtimeApi.saveReview(taskType, snapshot))
     .then(value => {
       if (reviewRevision[taskType] === revision) {
         if (taskType === 'anomaly') anomalyReview.value = value
@@ -498,7 +502,7 @@ const prepareExecution = async taskType => {
   try {
     await persistReview(taskType)
     const report = taskType === 'anomaly' ? anomalyReport.value : dedupeReport.value
-    executionPreview.value = await window.auditApi.getExecutionPreview({ taskType, reportId: report?.reportId })
+    executionPreview.value = await runtimeApi.getExecutionPreview({ taskType, reportId: report?.reportId })
     executionDialogVisible.value = true
   } catch (error) {
     showError(error)
@@ -513,7 +517,7 @@ const confirmExecution = async () => {
   executionDialogVisible.value = false
   try {
     await runAction(async () => {
-      const result = await window.auditApi.executeApproved({ taskType: preview.taskType, reportId: preview.reportId })
+      const result = await runtimeApi.executeApproved({ taskType: preview.taskType, reportId: preview.reportId })
       const repairedCount = Number(result?.repairedCount || 0)
       const skippedCount = Number(result?.skippedCount || 0)
       if (preview.taskType === 'anomaly' && skippedCount > 0) {
@@ -535,12 +539,12 @@ const confirmExecution = async () => {
 
 const selectQuarantine = async () => {
   try {
-    const value = await window.auditApi.selectQuarantine(dedupeReview.value.quarantineRoot)
+    const value = await runtimeApi.selectQuarantine(dedupeReview.value.quarantineRoot)
     if (value) {
       updateQuarantineRoot(value)
       if (executionDialogVisible.value && executionPreview.value?.taskType === 'dedupe') {
         await persistReview('dedupe')
-        executionPreview.value = await window.auditApi.getExecutionPreview({ taskType: 'dedupe', reportId: dedupeReport.value.reportId })
+        executionPreview.value = await runtimeApi.getExecutionPreview({ taskType: 'dedupe', reportId: dedupeReport.value.reportId })
       }
     }
   } catch (error) {
@@ -549,10 +553,10 @@ const selectQuarantine = async () => {
 }
 
 const reloadAllData = async () => {
-  const state = await window.auditApi.getWorkspaceState()
+  const state = await runtimeApi.getWorkspaceState()
   workspace.value = normalizeWorkspace(state)
   await Promise.all([loadTaskData('anomaly'), loadTaskData('dedupe')])
-  if (window.auditApi.getLogs) logs.value = await window.auditApi.getLogs(400)
+  if (runtimeApi.getLogs) logs.value = await runtimeApi.getLogs(400)
   return workspace.value
 }
 
@@ -560,11 +564,11 @@ const reloadAll = () => runAction(reloadAllData)
 
 onMounted(async () => {
   clockTimer = window.setInterval(() => { now.value = Date.now() }, 1000)
-  removeStateListener = window.auditApi.onState(applyWorkspaceState)
-  removeLogListener = window.auditApi.onLog(appendLog)
+  removeStateListener = runtimeApi.onState(applyWorkspaceState)
+  removeLogListener = runtimeApi.onLog(appendLog)
   if (aiAvailable) {
-    removeAiStateListener = window.auditApi.ai.onState(value => { aiState.value = value })
-    try { aiState.value = await window.auditApi.ai.getState() } catch (error) { showError(error) }
+    removeAiStateListener = runtimeApi.ai.onState(value => { aiState.value = value })
+    try { aiState.value = await runtimeApi.ai.getState() } catch (error) { showError(error) }
   }
   try {
     await reloadAllData()

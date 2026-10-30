@@ -19,7 +19,7 @@
             :src="bookDetail.coverPath"
             @click="$emit('openContentView', bookDetail)"
             @mousedown.middle.prevent="openLocalBook(bookDetail)"
-            @contextmenu="$emit('openThumbnailView', bookDetail)"
+             @contextmenu.prevent="$emit('openThumbnailView', bookDetail)"
           />
           <el-icon
             :size="30"
@@ -193,6 +193,7 @@
 </template>
 
 <script setup>
+import { runtimeApi } from '../runtime/index.js'
 import { ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessageBox } from 'element-plus'
@@ -300,17 +301,17 @@ const refreshEhAvailability = async (book, force = false) => {
   availabilityLoading.value = true
   try {
     const currentUrl = isEhentaiUrl(book?.url) ? book.url : null
-    const ehviewer = await ipcRenderer.invoke('get-ehviewer-data', book?.filepath)
+    const ehviewer = await runtimeApi.library.operation('get-ehviewer-data', [book?.filepath])
     const ehviewerUrl = ehviewer?.gid && ehviewer?.token
       ? `https://exhentai.org/g/${ehviewer.gid}/${ehviewer.token}/`
       : null
     const currentAvailability = currentUrl
-      ? await ipcRenderer.invoke('ehentai:get-availability', { url: currentUrl, strategy: 'both', force })
+      ? await runtimeApi.library.operation('ehentai:get-availability', [{ url: currentUrl, strategy: 'both', force }])
       : null
     const ehviewerAvailability = ehviewerUrl
       ? sameEhIdentity(currentUrl, ehviewerUrl)
         ? currentAvailability
-        : await ipcRenderer.invoke('ehentai:get-availability', { url: ehviewerUrl, strategy: 'both', force })
+        : await runtimeApi.library.operation('ehentai:get-availability', [{ url: ehviewerUrl, strategy: 'both', force }])
       : null
     if (requestId !== availabilityRequestId) return ehSources.value
     ehSources.value = {
@@ -351,7 +352,7 @@ const openBookDetail = (book, addToHistory = true) => {
   if (addToHistory) emit('addToHistory', book.id)
 }
 const openUrl = (url) => {
-  if (url) ipcRenderer.invoke('open-url', url)
+  if (url) runtimeApi.openUrl(url)
 }
 const triggerHiddenBook = async (book) => {
   book.hiddenBook = !book.hiddenBook
@@ -364,28 +365,28 @@ const returnDirname = (filepath) => {
 }
 
 const showFile = (filepath) => {
-  ipcRenderer.invoke('show-file', filepath)
+  runtimeApi.showFile(filepath)
 }
 const openLocalBook = (book) => {
   bookDetail.value = book
-  if (setting.value.imageExplorer) {
+  if (runtimeApi.runtime === 'desktop' && setting.value.imageExplorer) {
     bookDetail.value.readCount += 1
-    ipcRenderer.invoke('increment-read-count', bookDetail.value.id)
-    ipcRenderer.invoke('open-local-book', bookDetail.value.filepath)
+    runtimeApi.library.incrementReadCount(bookDetail.value.id)
+    runtimeApi.openLocalBook(bookDetail.value.filepath)
   } else {
     emit('openContentView', book)
   }
   insertLocalReadRecord(book.id)
 }
 const rescanBook = async (book) => {
-  const bookInfo = await ipcRenderer.invoke('patch-local-metadata-by-book', _.cloneDeep(book))
+  const bookInfo = await runtimeApi.library.operation('patch-local-metadata-by-book', [_.cloneDeep(book)])
   _.assign(book, bookInfo)
   await saveBook(book)
   printMessage('success', t('c.rescanSuccess'))
 }
 const deleteBook = async (book) => {
   try {
-    const result = await ipcRenderer.invoke('delete-local-book', book.filepath)
+    const result = await runtimeApi.library.operation('delete-local-book', [book.filepath])
     if (!result?.success) {
       printMessage('error', `${t('c.deleteFileFailed')}: ${result?.error || 'unknown error'}`)
       return
@@ -445,13 +446,13 @@ const isNhentaiMissingApiKeyError = (error) => {
 
 const getNhentaiComments = async (book) => {
   try {
-    const result = await ipcRenderer.invoke('nhentai-comments', {
+    const result = await runtimeApi.library.operation('nhentai-comments', [{
       url: book.url,
       filepath: book.filepath,
       title: book.title || book.title_jpn,
       page: 1,
       perPage: 50
-    })
+    }])
     comments.value = result.map(comment => ({
       ...comment,
       foundLink: _.uniqBy(linkify.find(String(comment.content || '').replace(/[<"]/gi, ' '), 'url'), 'href')
@@ -469,7 +470,7 @@ const getNhentaiComments = async (book) => {
 const getEhComments = async (url) => {
   if (url) {
     try {
-      const page = await ipcRenderer.invoke('ehentai:get-page', { url })
+      const page = await runtimeApi.library.operation('ehentai:get-page', [{ url }])
       comments.value = []
       if (page?.status !== 'available') {
         commentNotice.value = page?.status === 'copyright'
@@ -605,19 +606,19 @@ const onMangaTitleContextMenu = (e, book) => {
       {
         label: t('c.copyTitleToClipboard'),
         onClick: () => {
-          ipcRenderer.invoke('copy-text-to-clipboard', book.title_jpn || book.title)
+          runtimeApi.copyTextToClipboard(book.title_jpn || book.title)
         }
       },
       {
         label: t('c.copyLinkToClipboard'),
         onClick: () => {
-          ipcRenderer.invoke('copy-text-to-clipboard', book.url)
+          runtimeApi.copyTextToClipboard(book.url)
         }
       },
       {
         label: t('c.copyTitleAndLinkToClipboard'),
         onClick: () => {
-          ipcRenderer.invoke('copy-text-to-clipboard', `${book.title_jpn || book.title}\n${book.url}\n`)
+          runtimeApi.copyTextToClipboard(`${book.title_jpn || book.title}\n${book.url}\n`)
         }
       },
     ]
@@ -631,7 +632,7 @@ const onMangaCommentContextMenu = (e, comment) => {
     const items = foundLink.map(l => ({
       label: `${t('c.redirect')} ${l.href}`,
       onClick: () => {
-        ipcRenderer.invoke('open-url', l.href)
+        runtimeApi.openUrl(l.href)
       }
     }))
     ContextMenu.showContextMenu({

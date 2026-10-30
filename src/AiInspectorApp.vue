@@ -48,6 +48,7 @@
   </el-config-provider>
 </template>
 <script setup>
+import { runtimeApi } from './runtime/index.js'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
@@ -57,7 +58,7 @@ import enUS from 'element-plus/es/locale/lang/en'
 import AiBatchList from './audit/AiBatchList.vue'
 import { useAiTrace, bytesText, formatBeijingLogTime, tpsText } from './audit/aiTrace.mjs'
 const props = defineProps({initialSelection:{type:Object,default:() => ({})}})
-const api = window.aiTraceApi
+const api = runtimeApi.aiTrace
 const { t, locale } = useI18n()
 const elementLocale = computed(() => ({'zh-CN':zhCN,'zh-TW':zhTW,'en-US':enUS})[locale.value] || zhCN)
 const {runId,runs,run,batches,error,refresh} = useAiTrace(api, {followLatest:false})
