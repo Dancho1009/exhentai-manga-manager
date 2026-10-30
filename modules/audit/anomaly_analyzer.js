@@ -17,7 +17,10 @@ const getGalleryNamespace = value => {
 }
 
 const makeAnomaly = (type, severity, data = {}) => ({
-  id: stableId(type, data.bookId, data.filepath, data.groupKey, data.metadataHash),
+  // Registered books keep the database id as their durable identity. For
+  // unregistered files use the portable library path when a snapshot supplies
+  // it, falling back to the physical path for legacy callers.
+  id: stableId(type, data.bookId || data.relativePath || data.filepath, data.libraryKey || 'default', data.groupKey, data.metadataHash),
   type,
   severity,
   title: data.title || type,
@@ -130,7 +133,8 @@ const analyzeEntityAnomalies = snapshot => {
   for (const actual of snapshot.actualItems) {
     if (!databasePaths.has(normalizePath(actual.filepath))) {
       anomalies.push(makeAnomaly('library-file-untracked', 'high', {
-        filepath: actual.filepath, reason: 'Library 中的作品没有数据库记录', evidence: { actualSize: actual.size }, recommendedAction: 'targeted-import'
+        filepath: actual.filepath, relativePath: actual.relativePath, libraryKey: actual.libraryKey,
+        reason: 'Library 中的作品没有数据库记录', evidence: { actualSize: actual.size }, recommendedAction: 'targeted-import'
       }))
     }
   }

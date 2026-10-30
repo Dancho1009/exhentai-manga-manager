@@ -42,7 +42,10 @@ const readJson = async (filepath, fallback = null) => {
   }
 }
 
-const normalizePath = value => path.resolve(String(value || '')).toLowerCase()
+const normalizePath = value => {
+  const absolute = path.resolve(String(value || ''))
+  return process.platform === 'win32' ? absolute.toLowerCase() : absolute
+}
 
 const stableId = (...parts) => createHash('sha1')
   .update(parts.map(value => JSON.stringify(value)).join('\u0000'))

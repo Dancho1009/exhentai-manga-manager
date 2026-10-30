@@ -4,6 +4,7 @@ const sqlite3 = require('sqlite3')
 const { open } = require('sqlite')
 const { performance } = require('perf_hooks')
 const { mapWithConcurrency } = require('./worker_runtime.js')
+const { relativeLibraryPath } = require('../runtime/app_runtime.js')
 const { mergeEffectiveBook } = require('../book_detail.js')
 const {
   IMAGE_EXTENSIONS,
@@ -126,7 +127,7 @@ const buildSnapshot = async ({ library, databasePath, metadataPath, excludeFile,
         filepath: item.filepath
       })
     }
-    return { ...item, ...stat }
+    return { ...item, ...stat, relativePath: relativeLibraryPath(item.filepath, library), libraryKey: 'default' }
   }, isCancelled)
   onTiming('fileStatsMs', performance.now() - statStarted)
 

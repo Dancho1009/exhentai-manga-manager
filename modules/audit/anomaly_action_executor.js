@@ -399,7 +399,10 @@ const executeApprovedAnomalies = async ({
     })
     await invalidateAuditCacheEntries(
       auditStorePath,
-      preparedRepairs.filter(item => ['repair-ehviewer', 'repair-local-scan'].includes(item.action.type)).map(item => item.action.filepath)
+      preparedRepairs.filter(item => ['repair-ehviewer', 'repair-local-scan'].includes(item.action.type)).map(item => ({
+        ...item.book,
+        filepath: item.action.filepath
+      }))
     ).catch(async error => {
       await writeActionLog({ status: 'cache-invalidation-pending', error: error.stack || error.message }).catch(() => {})
     })

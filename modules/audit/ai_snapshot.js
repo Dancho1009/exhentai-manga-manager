@@ -24,7 +24,7 @@ const loadAiBooks = async ({ databasePath, metadataPath }) => {
 // This is the cache identity for one book's AI semantic interpretation. Keep
 // every field that can change the normalization request here; local content
 // evidence is handled separately by the pair cache and dedupe worker.
-const snapshotFields = (book, semantic) => [book.id, book.filepath, book.type, book.size, book.mtimeMs,
+const snapshotFields = (book, semantic) => [book.id, book.libraryKey || 'default', book.relativePath || book.filepath, book.type, book.size, book.mtimeMs,
   book.metadataFingerprint, book.title, book.title_jpn, book.tags, semantic, book.hash, book.rawUrl, book.url,
   book.actualPageCount, book.declaredPageCount]
 const bookSnapshotKey = book => {

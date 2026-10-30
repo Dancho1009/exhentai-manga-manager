@@ -5,7 +5,13 @@ const { MANUAL_SOURCE_ANOMALY_TYPES } = require('./manual_source_action.js')
 
 const IDENTITY_ANOMALY_TYPES = new Set(['filename-url-id-conflict', 'ehviewer-url-conflict', 'ehviewer-url-conflict-online'])
 const confirmationFile = storePath => path.join(storePath, 'source-confirmations.json')
-const confirmationKey = book => `${String(book.id)}:${normalizePath(book.filepath)}`
+const legacyConfirmationKey = book => `${String(book.id)}:${normalizePath(book.filepath)}`
+const confirmationKey = book => {
+  const relativePath = String(book?.relativePath || '').trim().replace(/\\/g, '/')
+  return relativePath
+    ? `${String(book.id)}:${String(book.libraryKey || 'default').trim() || 'default'}:${relativePath}`
+    : legacyConfirmationKey(book)
+}
 const markerFingerprint = marker => stableId(
   marker?.status || 'absent', marker?.entryPath || null, marker?.candidateCount || 0,
   marker?.gid ? String(marker.gid) : null, marker?.token ? String(marker.token).toLowerCase() : null
@@ -15,7 +21,8 @@ const buildSourceConfirmation = ({ book, stat, ehviewer, executionId, confirmedA
   const identity = extractMetadataSourceIdentity(book.url)
   if (!identity || !Number.isFinite(stat?.size) || !Number.isFinite(stat?.mtimeMs)) return null
   return {
-    bookId: String(book.id), filepath: normalizePath(book.filepath), hash: book.hash || null,
+    bookId: String(book.id), filepath: normalizePath(book.filepath), relativePath: book.relativePath || null,
+    libraryKey: book.libraryKey || 'default', hash: book.hash || null,
     size: stat.size, mtimeMs: stat.mtimeMs, identity,
     markerFingerprint: markerFingerprint(ehviewer), executionId, confirmedAt
   }
@@ -23,7 +30,10 @@ const buildSourceConfirmation = ({ book, stat, ehviewer, executionId, confirmedA
 
 const matchesSourceConfirmation = (record, { book, stat, ehviewer }) => {
   const current = buildSourceConfirmation({ book, stat, ehviewer })
-  return Boolean(current && record && record.bookId === current.bookId && record.filepath === current.filepath &&
+  const sameLocation = record?.relativePath && current?.relativePath
+    ? String(record.libraryKey || 'default') === String(current.libraryKey || 'default') && record.relativePath === current.relativePath
+    : record?.filepath === current?.filepath
+  return Boolean(current && record && record.bookId === current.bookId && sameLocation &&
     record.hash === current.hash && record.size === current.size && Math.abs(record.mtimeMs - current.mtimeMs) <= 1 &&
     stableId(record.identity) === stableId(current.identity) && record.markerFingerprint === current.markerFingerprint)
 }
@@ -32,7 +42,8 @@ const loadSourceConfirmations = async storePath => {
   try {
     const value = JSON.parse(await fs.promises.readFile(confirmationFile(storePath), 'utf8'))
     if (value.schemaVersion !== 1 || !Array.isArray(value.confirmations)) throw new Error('SOURCE_CONFIRMATION_STORE_INVALID')
-    return new Map(value.confirmations.map(record => [confirmationKey({ id: record.bookId, filepath: record.filepath }), record]))
+    return new Map(value.confirmations.map(record => [confirmationKey({ id: record.bookId, filepath: record.filepath,
+      relativePath: record.relativePath, libraryKey: record.libraryKey }), record]))
   } catch (error) {
     if (error.code === 'ENOENT') return new Map()
     throw error

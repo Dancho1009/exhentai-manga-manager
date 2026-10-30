@@ -5,6 +5,8 @@ const { resolveBookIdentity } = require('./dedupe_identity.js')
 const summarizeBook = wrapped => ({
   id: String(wrapped.raw.id),
   filepath: wrapped.raw.filepath,
+  relativePath: wrapped.raw.relativePath || null,
+  libraryKey: wrapped.raw.libraryKey || 'default',
   type: wrapped.raw.type,
   size: wrapped.actual?.size ?? wrapped.raw.bundleSize,
   transferBytes: wrapped.raw.type === 'folder' && wrapped.manifest ? wrapped.manifest.entries.reduce((sum, entry) => sum + Number(entry.size || 0), 0) : wrapped.actual?.size ?? wrapped.raw.bundleSize,
