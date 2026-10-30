@@ -32,10 +32,121 @@ contextBridge.exposeInMainWorld('aiApi', {
   }
 })
 
-contextBridge.exposeInMainWorld('ipcRenderer', {
-  invoke: (channel, ...args) => ipcRenderer.invoke(channel, ...args),
-  on: (channel, listener) => ipcRenderer.on(channel, listener),
-  sendSync: (channel, ...args) => ipcRenderer.sendSync(channel, ...args),
+const call = channel => (...args) => ipcRenderer.invoke(channel, ...args)
+const listen = (channel, map = value => value) => listener => {
+  const wrapped = (_event, value) => listener(map(value))
+  ipcRenderer.on(channel, wrapped)
+  return () => ipcRenderer.removeListener(channel, wrapped)
+}
+const libraryChannels = {
+  'force-gene-book-list': 'force-gene-book-list',
+  'patch-local-metadata': 'patch-local-metadata',
+  'patch-local-metadata-by-book': 'patch-local-metadata-by-book',
+  'get-ehviewer-data': 'get-ehviewer-data',
+  'nhentai-search': 'nhentai-search',
+  'nhentai-metadata': 'nhentai-metadata',
+  'nhentai-comments': 'nhentai-comments',
+  'ehentai:get-availability': 'ehentai:get-availability',
+  'ehentai:get-metadata': 'ehentai:get-metadata',
+  'ehentai:get-page': 'ehentai:get-page',
+  'get-ex-webpage': 'get-ex-webpage',
+  'post-data-ex': 'post-data-ex',
+  'get-folder-tree': 'get-folder-tree',
+  'delete-local-book': 'delete-local-book',
+  'move-local-book': 'move-local-book',
+  'use-new-cover': 'use-new-cover',
+  'delete-image': 'delete-image',
+  'update-tag-translation': 'update-tag-translation',
+  'load-tag-translation': 'load-tag-translation'
+}
+const libraryOperation = (name, args = []) => {
+  const channel = libraryChannels[name]
+  if (!channel) return Promise.reject(Object.assign(new Error(`Unsupported library operation: ${name}`), { code: 'LIBRARY_OPERATION_UNAVAILABLE' }))
+  return ipcRenderer.invoke(channel, ...args)
+}
+
+// Main-window IPC is exposed through named domain methods. The renderer
+// adapter consumes this allowlisted surface instead of arbitrary channels.
+contextBridge.exposeInMainWorld('appApi', {
+  pathSeparator: '\\',
+  aiTrace: {
+    bootstrap: call('ai-trace:bootstrap'),
+    snapshot: call('ai-trace:snapshot'),
+    open: call('ai-trace:open'),
+    readText: call('ai-trace:read-text'),
+    export: call('ai-trace:export'),
+    onEvents: listen('ai-trace:events'),
+    onSelect: listen('ai-trace:select')
+  },
+  loadSetting: call('load-setting'),
+  getLocale: call('get-locale'),
+  getWorkspaceState: call('audit:get-workspace-state'),
+  getReport: call('audit:get-report'),
+  getReview: call('audit:get-review'),
+  getLogs: call('audit:get-logs'),
+  getBookPreview: call('audit:get-book-preview'),
+  buildManualSourceAction: call('audit:build-manual-source-action'),
+  openBookDetail: call('book-detail:open-window'),
+  startAnomaly: call('audit:start-anomaly'),
+  startDedupe: call('audit:start-dedupe'),
+  getDedupeComparison: call('audit:dedupe-comparison'),
+  getDedupePreview: call('audit:dedupe-preview'),
+  cleanupDedupePreview: call('audit:dedupe-preview-cleanup'),
+  getDedupeHistory: call('audit:dedupe-history'),
+  cancelActive: call('audit:cancel-active'),
+  clearInspectionRecords: call('audit:clear-inspection-records'),
+  saveReview: (taskType, review) => ipcRenderer.invoke('audit:save-review', { taskType, review }),
+  prepareSafeActions: call('audit:prepare-safe-actions'),
+  getExecutionPreview: call('audit:get-execution-preview'),
+  executeApproved: call('audit:execute-approved'),
+  showFile: call('show-file'),
+  openUrl: call('open-url'),
+  selectQuarantine: call('audit:select-quarantine'),
+  onState: listen('audit:lock-state', value => ({ lock: value })),
+  onLog: listen('audit:log'),
+  onLibraryChanged: listener => {
+    const offAudit = listen('audit:library-changed')(listener)
+    const offBookDetail = listen('book-detail:library-changed')(listener)
+    return () => { offAudit(); offBookDetail() }
+  },
+  library: {
+    getBootstrap: call('book-detail:get-bootstrap'),
+    load: call('load-book-list'),
+    saveSetting: call('save-setting'),
+    getCollections: call('load-collection-list'),
+    saveCollections: call('save-collection-list'),
+    getBook: call('book-detail:get-book'),
+    searchBooks: call('book-detail:search-books'),
+    getTagCatalog: call('book-detail:get-tag-catalog'),
+    saveBook: call('save-book'),
+    incrementReadCount: call('increment-read-count'),
+    getReader: call('load-manga-image-list'),
+    closeReader: call('release-sendimagelock'),
+    openAudit: call('audit:open-window'),
+    operation: libraryOperation,
+    onBookChanged: listen('book-detail:book-changed'),
+    onSettingChanged: listen('book-detail:setting-changed'),
+    onTranslationChanged: listen('book-detail:translation-changed'),
+    onReaderImage: listen('manga-image'),
+    onReaderThumbnail: listen('manga-thumbnail-image'),
+    onReaderError: listen('manga-load-error'),
+    onMessage: listen('send-message', value => typeof value === 'string' ? value : value?.message),
+    onProgress: listen('send-action')
+  },
+  openLocalBook: call('open-local-book'),
+  copyTextToClipboard: call('copy-text-to-clipboard'),
+  readTextFromClipboard: call('read-text-from-clipboard'),
+  copyImageToClipboard: call('copy-image-to-clipboard'),
+  updateWindowTitle: call('update-window-title'),
+  switchFullscreen: call('switch-fullscreen'),
+  setProgressBar: call('set-progress-bar'),
+  selectFolder: call('select-folder'),
+  selectFile: call('select-file'),
+  getDefaultMangaReader: call('get-default-manga-reader'),
+  enableLanBrowsing: call('enable-LAN-browsing'),
+  exportDatabase: call('export-database'),
+  importDatabase: call('import-database'),
+  importSqlite: call('import-sqlite')
 })
 
 contextBridge.exposeInMainWorld('electronFunction', {

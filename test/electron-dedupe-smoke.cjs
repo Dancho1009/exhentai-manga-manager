@@ -3,6 +3,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
 const { app, BrowserWindow, shell } = require('electron')
+const { DEDUPE_REPORT_RULES_VERSION } = require('../modules/audit/dedupe_title.js')
 const outputRoot = path.resolve(process.argv[2])
 const fixtureRoot = path.resolve(process.argv[3])
 const expectedMembers = Number(process.argv[4] || 3)
@@ -27,9 +28,9 @@ const waitUntil = async read => {
 const run = async () => {
   const main = await waitUntil(async () => {
     const win = BrowserWindow.getAllWindows().find(item => item.webContents.getURL().includes('localhost:15374') && !item.webContents.getURL().includes('.html'))
-    return win && await win.webContents.executeJavaScript('Boolean(window.ipcRenderer)') ? win : null
+    return win && await win.webContents.executeJavaScript('Boolean(window.appApi)') ? win : null
   })
-  await main.webContents.executeJavaScript(`localStorage.setItem('recentRead', JSON.stringify([{id:'b',read_time:100}])); localStorage.setItem('viewerReadingProgress',JSON.stringify([{bookId:'b',pageId:'02.png'}])); window.ipcRenderer.invoke('audit:open-window')`)
+  await main.webContents.executeJavaScript(`localStorage.setItem('recentRead', JSON.stringify([{id:'b',read_time:100}])); localStorage.setItem('viewerReadingProgress',JSON.stringify([{bookId:'b',pageId:'02.png'}])); window.appApi.library.openAudit()`)
   let audit = await waitUntil(async () => {
     const win = BrowserWindow.getAllWindows().find(item => item.webContents.getURL().includes('audit.html'))
     return win && await win.webContents.executeJavaScript('Boolean(window.auditApi)') ? win : null
@@ -39,7 +40,7 @@ const run = async () => {
   await evaluate(`window.auditApi.startDedupe({scanMode:'full',forceRecompute:true})`)
   await waitUntil(async () => await evaluate(`window.auditApi.getWorkspaceState().then(state=>!state.activeTask && state.channels.dedupe.status==='completed')`))
   const report = await evaluate(`window.auditApi.getReport('dedupe')`)
-  assert.equal(report.dedupeRulesVersion, 2)
+  assert.equal(report.dedupeRulesVersion, DEDUPE_REPORT_RULES_VERSION)
   assert.equal(report.groups.length, 1)
   const group = report.groups[0]
   assert.equal(group.items.length, expectedMembers)
@@ -114,7 +115,7 @@ const run = async () => {
   assert.ok(preview.every(item => !fs.existsSync(item.path)))
   const oldId = audit.id
   audit.destroy()
-  await main.webContents.executeJavaScript(`window.ipcRenderer.invoke('audit:open-window')`)
+  await main.webContents.executeJavaScript(`window.appApi.library.openAudit()`)
   audit = await waitUntil(async () => {
     const win = BrowserWindow.getAllWindows().find(item => item.id !== oldId && item.webContents.getURL().includes('audit.html'))
     return win && await win.webContents.executeJavaScript('Boolean(window.auditApi)') ? win : null

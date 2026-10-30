@@ -235,7 +235,7 @@ const runScenario = async () => {
     moduleMode = 'ready'; sendModule(heldModule)
     await waitUntil(async () => await evaluate("Boolean(document.querySelector('#fixture-mounted')) && !document.querySelector('#startup-loading') && !document.querySelector('#startup-style')"), 'Vue mount removes the startup overlay')
     await waitUntil(() => readyCount > 0, 'ready-to-show emitted')
-    const returnedSetting = await evaluate("window.ipcRenderer.invoke('load-setting')")
+    const returnedSetting = await evaluate('window.appApi.loadSetting()')
     assert.equal(returnedSetting.library, library, 'Production IPC reads only the fixture profile')
     assert.equal(returnedSetting.metadataPath, profile)
     assert.deepEqual(fs.readdirSync(library), [], 'Fixture library stays empty')
@@ -272,8 +272,8 @@ const runScenario = async () => {
     const validation = { success: true, scenario: scenarioName, profile, fixtureRenderer: true,
       productionMainPreloadHtml: true, loading, actions, requests, screenshots, retryVerified, emptyLibrary: true, nativeWindowOperationsIntercepted: true }
     if (scenario.closeMain) {
-      await evaluate("window.ipcRenderer.invoke('audit:open-window')")
-      await evaluate("window.ipcRenderer.invoke('ai-trace:open', {runId:'fixture'})")
+      await evaluate('window.appApi.library.openAudit()')
+      await evaluate("window.appApi.aiTrace.open({runId:'fixture'})")
       assert.equal(electron.BrowserWindow.getAllWindows().length, 3)
       if (scenario.closeToTray) {
         main.close()
@@ -281,7 +281,7 @@ const runScenario = async () => {
         assert.equal(main.isDestroyed(), false)
         assert.equal(electron.BrowserWindow.getAllWindows().length, 3, 'Auxiliary windows remain open')
         assert.ok(actions.some(action => action.name === 'skip-taskbar' && action.value === true))
-        await evaluate("window.ipcRenderer.invoke('load-setting')")
+        await evaluate('window.appApi.loadSetting()')
         fs.writeFileSync(path.join(scenarioRoot, 'validation.json'), JSON.stringify({ ...validation, mainHiddenInTray: true, auxiliaryWindowsOpen: true }, null, 2))
         console.log('STARTUP_CHILD_OK ' + scenarioName)
         clearTimeout(watchdog)

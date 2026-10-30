@@ -20,12 +20,10 @@ const { Worker } = require('worker_threads')
 const { createHash } = require('crypto')
 const sqlite3 = require('sqlite3')
 const { open } = require('sqlite')
-const fetch = require('node-fetch')
-const { HttpsProxyAgent } = require('https-proxy-agent')
 const windowStateKeeper = require('electron-window-state')
 const express = require('express')
 
-const { prepareMangaModel, prepareMetadataModel } = require('./modules/database')
+const { prepareMangaModel, prepareMetadataModel, ensureMangaPathFields } = require('./modules/database')
 const {
   createBookDetailService,
   createBookDetailWindowRegistry,
@@ -34,43 +32,26 @@ const {
 } = require('./modules/book_detail.js')
 const { prepareTemplate } = require('./modules/prepare_menu.js')
 const { getRootPath } = require('./modules/utils.js')
-const { searchNhentai, getNhentaiMetadata, getNhentaiGalleryPageCount, getNhentaiComments } = require('./modules/nhentai.js')
+const { searchNhentai, getNhentaiGalleryPageCount } = require('./modules/nhentai.js')
 const { searchJmComic, getJmComicInfo, setJmComicBrowserFetchers } = require('./modules/jmcomic.js')
-const {
-  checkGallerySites,
-  getGalleryPage: getEhentaiGalleryPage,
-  getGalleryMetadata: getEhentaiGalleryMetadata,
-  getGdata: getEhentaiGdata,
-  extractGalleryIdentity: extractEhentaiIdentity,
-  getSiteFromUrl: getEhentaiSiteFromUrl,
-  isIdentityWebAvailable,
-  hasUncertainSiteStatus,
-  buildCookie: buildEhentaiCookie,
-  toManagerMetadata: toEhentaiManagerMetadata
-} = require('./modules/ehentai.js')
-const { EhentaiAvailabilityCache } = require('./modules/ehentai_availability_cache.js')
+const { createAppService } = require('./modules/app_service.js')
+const { createAppRuntime } = require('./modules/runtime/app_runtime.js')
+const { createLibraryApplication } = require('./modules/library_application.js')
+const { createMetadataApplication } = require('./modules/metadata_application.js')
+const { createAiApplication } = require('./modules/ai_application.js')
 const { LibraryTaskCoordinator } = require('./modules/audit/task_coordinator.js')
 const { AuditWorkspaceManager } = require('./modules/audit/job_manager.js')
 const { DedupeReviewService } = require('./modules/audit/dedupe_review_service.js')
-const { createAiService, normalizeAiConfig, resolveAiConfig } = require('./modules/ai_service.js')
+const { createAiService, normalizeAiConfig } = require('./modules/ai_service.js')
 const { AiCredentialStore } = require('./modules/ai_credentials.js')
 const { AiOAuthManager } = require('./modules/ai_oauth.js')
 const { AiReviewService } = require('./modules/audit/ai_review_service.js')
 const { AiTraceStore } = require('./modules/ai_trace_store.js')
 const { createAiLogger } = require('./modules/ai_logger.js')
 const { createWindowMessenger, safeSend } = require('./modules/electron_window_messenger.js')
-const { discoverAndQueue } = require('./modules/audit/ai_auto_queue.js')
 const { loadAiBooks } = require('./modules/audit/ai_snapshot.js')
-const { executeApprovedActions } = require('./modules/audit/action_executor.js')
-const { buildExecutionPreview } = require('./modules/audit/review_validator.js')
-const { isConclusiveSiteUnavailable, getGalleryVersionRelation } = require('./modules/audit/online_decision.js')
-const { buildManualSourceAction, verifyNhentaiSourceAction } = require('./modules/audit/manual_source_action.js')
-const { checkRepairCandidate, describeAvailabilityFailure } = require('./modules/audit/repair_availability.js')
 const { extractMetadataSourceIdentity, atomicWriteJson } = require('./modules/audit/utils.js')
-const { getBookFileSnapshot } = require('./modules/audit/ehviewer_repair.js')
 const { PageRecoveryManager } = require('./modules/audit/page_recovery.js')
-const { invalidateAuditCacheEntries } = require('./modules/audit/cache.js')
-const { inspectBookHealth } = require('./modules/audit/archive_inspector.js')
 const { getBookFilelist, geneCover, getImageListByBook, deleteImageFromBook } = require('./fileLoader/index.js')
 const { returnTrimFileName } = require('./modules/search_title.js')
 const { getEhviewerDataFromArchive } = require('./fileLoader/archive.js')
@@ -85,7 +66,7 @@ const {
   normalizeScanConcurrency: normalizeScanConcurrencyFromSetting
 } = require('./modules/init_folder_setting.js')
 const { findSameFile } = require('./fileLoader/folder.js')
-const { isPathWithinLibrary, removeLibraryPath } = require('./modules/file_deletion.js')
+const { removeLibraryPath } = require('./modules/file_deletion.js')
 
 const normalizeConcurrency = (value) => {
   const number = Number.parseInt(value, 10)
@@ -116,15 +97,6 @@ const persistSetting = () => {
 let collectionList = prepareCollectionList()
 let tagTranslation
 
-const withEhentaiAvailabilityCache = async task => {
-  const cache = await EhentaiAvailabilityCache.open(path.join(STORE_PATH, 'audit'))
-  try {
-    return await task(cache)
-  } finally {
-    await cache.close()
-  }
-}
-
 const Manga = prepareMangaModel(path.join(STORE_PATH, './database.sqlite'))
 let metadataSqliteFile
 if (setting.metadataPath) {
@@ -133,11 +105,16 @@ if (setting.metadataPath) {
   metadataSqliteFile = path.join(STORE_PATH, './metadata.sqlite')
 }
 let Metadata = prepareMetadataModel(metadataSqliteFile)
+// Keep every desktop module on one path contract. The same runtime object is
+// passed to the shared application service and its native adapters so archive
+// workers, recovery, and library operations cannot drift to different 7z paths.
+const desktopRuntime = createAppRuntime({ mode: 'desktop', storePath: STORE_PATH, rootPath: getRootPath(),
+  libraryDir: setting.library, metadataPath: metadataSqliteFile, tempPath: TEMP_PATH })
 const bookDetailService = createBookDetailService({ Manga, getMetadata: () => Metadata })
 const libraryTaskCoordinator = new LibraryTaskCoordinator()
 const auditWorkspaceManager = new AuditWorkspaceManager({ storePath: STORE_PATH, coordinator: libraryTaskCoordinator })
 const dedupeReviewService = new DedupeReviewService({ manager: auditWorkspaceManager,
-  previewRoot: path.join(TEMP_PATH, 'dedupe-preview'), sevenZipPath: path.join(getRootPath(), 'resources/extraResources/7z.exe') })
+  previewRoot: path.join(TEMP_PATH, 'dedupe-preview'), sevenZipPath: desktopRuntime.paths.sevenZipPath })
 const aiCredentials = new AiCredentialStore({ storePath: STORE_PATH, safeStorage })
 let aiNetworkSession, aiNetworkProxy
 const aiFetch = async (url, options) => {
@@ -166,13 +143,9 @@ const pageRecoveryManager = new PageRecoveryManager({
   storePath: STORE_PATH,
   Manga,
   getSetting: () => setting,
-  sevenZipPath: path.join(getRootPath(), 'resources/extraResources/7z.exe')
+  sevenZipPath: desktopRuntime.paths.sevenZipPath
 })
-const serializePageRecoveryResult = value => JSON.parse(JSON.stringify(value ?? null))
-const isPageRecoveryResolved = result => {
-  if (Array.isArray(result?.session?.remainingMissingPages)) return result.session.remainingMissingPages.length === 0
-  return Number(result?.health?.imageSequence?.gapCount || 0) === 0
-}
+const desktopMetadata = createMetadataApplication({ getSetting: () => setting, storePath: STORE_PATH })
 const sendAuditState = state => {
   auditMessenger?.send('audit:state', state)
   safeSend(mainWindow, 'audit:lock-state', state.lock)
@@ -222,6 +195,7 @@ const databaseReady = (async () => {
     await Manga.sync()
   }
   await Metadata.sync()
+  await ensureMangaPathFields(Manga, { libraryRoot: setting.library, libraryKey: 'default' })
 })()
 
 const logFile = fs.createWriteStream(path.join(STORE_PATH, 'log.txt'), { flags: 'w' })
@@ -988,7 +962,7 @@ const runImportSqliteWorkers = async ({ sqlitePath, bookList }) => {
             sqlitePath: importCopy.sqlitePath,
             bookList: chunk,
             tempPath: TEMP_PATH,
-            sevenZipPath: path.join(getRootPath(), 'resources/extraResources/7z.exe')
+            sevenZipPath: desktopRuntime.paths.sevenZipPath
           }
         })
       })
@@ -1216,7 +1190,7 @@ const handleLoadBookList = async scan => {
           } else {
             // this is the new file, so generate the cover
             const newBook = await withScanTempFolder(async (tempPath) => {
-              const coverData = await geneCover(filepath, type, { tempPath })
+              const coverData = await geneCover(filepath, type, { tempPath, coverPath: COVER_PATH, sevenZipPath: desktopRuntime.paths.sevenZipPath })
               return createBookFromCoverData(filepath, type, coverData)
             })
             if (newBook) {
@@ -1269,11 +1243,15 @@ const handleLoadBookList = async scan => {
   return await loadBookListFromDatabase()
 }
 
-ipcMain.handle('load-book-list', async (event, scan) => {
-  if (!scan) return await handleLoadBookList(false)
-  const result = await libraryTaskCoordinator.runMutation('scan-library', () => handleLoadBookList(true))
+ipcMain.handle('load-book-list', async (event, request) => {
+  await databaseReady
+  const loadRequest = typeof request === 'boolean'
+    ? { scan: request, mode: request ? 'deep' : 'quick' }
+    : request && typeof request === 'object' && !Array.isArray(request) ? request : { scan: false }
+  const result = await desktopLibrary.load(loadRequest)
   bookDetailService.invalidateTagCatalog()
-  notifyLibraryChanged({ sourceWebContents: event.sender })
+  if (loadRequest.scan === true) setProgressBar(-1)
+  if (loadRequest.scan === true) notifyLibraryChanged({ sourceWebContents: event.sender })
   return result
 })
 
@@ -1301,7 +1279,7 @@ const handleForceGeneBookList = async () => {
     try {
       const { filepath, type } = bookFile
       const newBook = await withScanTempFolder(async (tempPath) => {
-        const coverData = await geneCover(filepath, type, { tempPath })
+        const coverData = await geneCover(filepath, type, { tempPath, coverPath: COVER_PATH, sevenZipPath: desktopRuntime.paths.sevenZipPath })
         return createBookFromCoverData(filepath, type, coverData)
       })
       if (newBook) {
@@ -1322,8 +1300,9 @@ const handleForceGeneBookList = async () => {
 }
 
 ipcMain.handle('force-gene-book-list', async event => {
-  const result = await libraryTaskCoordinator.runMutation('rebuild-library', handleForceGeneBookList)
+  const result = await desktopLibrary.rebuild()
   bookDetailService.invalidateTagCatalog()
+  setProgressBar(-1)
   notifyLibraryChanged({ sourceWebContents: event.sender })
   return result
 })
@@ -1339,7 +1318,9 @@ const handlePatchLocalMetadata = async () => {
       const book = bookList[i]
       let { filepath, type } = book
       if (!type) type = 'archive'
-      const { targetFilePath, targetHash, coverPath, pageCount, bundleSize, mtime, coverHash } = await geneCover(filepath, type)
+      const { targetFilePath, targetHash, coverPath, pageCount, bundleSize, mtime, coverHash } = await geneCover(filepath, type, {
+        tempPath: TEMP_PATH, coverPath: COVER_PATH, sevenZipPath: desktopRuntime.paths.sevenZipPath
+      })
       if (targetFilePath && coverPath) {
         const hash = targetHash || createHash('sha1').update(fs.readFileSync(targetFilePath)).digest('hex')
         _.assign(book, { type, coverPath, hash, pageCount, bundleSize, mtime: mtime.toJSON(), coverHash })
@@ -1358,8 +1339,9 @@ const handlePatchLocalMetadata = async () => {
 }
 
 ipcMain.handle('patch-local-metadata', async event => {
-  const result = await libraryTaskCoordinator.runMutation('patch-local-metadata', handlePatchLocalMetadata)
+  const result = await desktopLibrary.patch()
   bookDetailService.invalidateTagCatalog()
+  setProgressBar(-1)
   notifyLibraryChanged({ sourceWebContents: event.sender })
   return result
 })
@@ -1368,7 +1350,9 @@ const handlePatchLocalMetadataByBook = async (book, targetWebContents = null) =>
   let { filepath, type } = book
   if (!type) type = 'archive'
   try {
-    const { targetFilePath, targetHash, coverPath, pageCount, bundleSize, mtime, coverHash } = await geneCover(filepath, type)
+    const { targetFilePath, targetHash, coverPath, pageCount, bundleSize, mtime, coverHash } = await geneCover(filepath, type, {
+      tempPath: TEMP_PATH, coverPath: COVER_PATH, sevenZipPath: desktopRuntime.paths.sevenZipPath
+    })
     if (targetFilePath && coverPath) {
       const hash = targetHash || createHash('sha1').update(fs.readFileSync(targetFilePath)).digest('hex')
       await clearFolder(TEMP_PATH)
@@ -1421,30 +1405,30 @@ async function getEhviewerDataByPath(filepath, type) {
     case 'zip':
       return await getEhviewerDataFromZip(filepath)
     case 'archive':
-      return await getEhviewerDataFromArchive(filepath, TEMP_PATH)
+    return await getEhviewerDataFromArchive(filepath, TEMP_PATH, { sevenZipPath: desktopRuntime.paths.sevenZipPath })
     default:
       return null
   }
 }
 
 ipcMain.handle('get-ehviewer-data', async (event, targetPath) => {
-  return await getEhviewerDataByPath(targetPath)
+  return await desktopLibrary.operation('get-ehviewer-data', [targetPath])
 })
 
 ipcMain.handle('patch-local-metadata-by-book', async (event, book) => {
-  return await libraryTaskCoordinator.runMutation('patch-local-metadata-by-book', () => handlePatchLocalMetadataByBook(book, event.sender))
+  return await desktopLibrary.patchBook({ bookId: book?.id })
 })
 
 ipcMain.handle('nhentai-search', async (event, { title, filepath }) => {
-  return await searchNhentai({ title, filepath, setting })
+  return await desktopMetadata.searchNhentai({ title, filepath })
 })
 
 ipcMain.handle('nhentai-metadata', async (event, { id, url, filepath, title }) => {
-  return await getNhentaiMetadata({ id, url, filepath, title, setting, storePath: STORE_PATH })
+  return await desktopMetadata.nhentaiMetadata({ id, url, filepath, title })
 })
 
 ipcMain.handle('nhentai-comments', async (event, { id, url, filepath, title, page, perPage }) => {
-  return await getNhentaiComments({ id, url, filepath, title, page, perPage, setting })
+  return await desktopMetadata.nhentaiComments({ id, url, filepath, title, page, perPage })
 })
 
 ipcMain.handle('audit:nhentai-recovery-search', async (event, { title, filepath }) => {
@@ -1464,149 +1448,53 @@ ipcMain.handle('audit:jmcomic-recovery-page-count', async (event, request = {}) 
 })
 
 ipcMain.handle('ehentai:get-availability', async (event, request = {}) => {
-  const identity = request.gid && request.token
-    ? { gid: request.gid, token: request.token }
-    : extractEhentaiIdentity(request.url)
-  if (!identity) throw new Error('INVALID_EHENTAI_URL')
-  return await withEhentaiAvailabilityCache(cache => checkGallerySites({
-    ...identity,
-    preferredSite: request.preferredSite || getEhentaiSiteFromUrl(request.url),
-    strategy: request.strategy === 'both' ? 'both' : 'fallback',
-    force: Boolean(request.force),
-    setting,
-    cache
-  }))
+  return await desktopMetadata.ehentaiAvailability(request)
 })
 
 ipcMain.handle('ehentai:get-metadata', async (event, request = {}) => {
-  return await withEhentaiAvailabilityCache(cache => getEhentaiGalleryMetadata({
-    url: request.url,
-    gid: request.gid,
-    token: request.token,
-    preferredSite: request.preferredSite,
-    forceAvailability: Boolean(request.forceAvailability),
-    setting,
-    cache
-  }))
+  return await desktopMetadata.ehentaiMetadata(request)
 })
 
 ipcMain.handle('ehentai:get-page', async (event, request = {}) => {
-  return await getEhentaiGalleryPage({ url: request.url, setting })
+  return await desktopMetadata.ehentaiPage(request)
 })
 
-ipcMain.handle('get-ex-webpage', async (event, { url, cookie }) => {
-  const requestCookie = /(?:e-hentai\.org|exhentai\.org)/i.test(String(url || ''))
-    ? buildEhentaiCookie(setting)
-    : cookie
-  if (setting.proxy) {
-    return await fetch(url, {
-      headers: {
-        Cookie: requestCookie
-      },
-      agent: new HttpsProxyAgent(setting.proxy)
-    })
-    .then(async res => {
-      const result = await res.text()
-      if (!result) throw new Error('Empty response, maybe the cookie is expired')
-      return result
-    })
-    .catch(e => {
-      sendMessageToWebContents(`Get ex page failed because ${e}`, event.sender)
-    })
-  } else {
-    return await fetch(url, {
-      headers: {
-        Cookie: requestCookie
-      }
-    })
-    .then(async res => {
-      const result = await res.text()
-      if (!result) throw new Error('Empty response, maybe the cookie is expired')
-      return result
-    })
-    .catch(e => {
-      sendMessageToWebContents(`Get ex page failed because ${e}`, event.sender)
-    })
+ipcMain.handle('get-ex-webpage', async (event, request = {}) => {
+  try {
+    return await desktopMetadata.getPage(request)
+  } catch (error) {
+    sendMessageToWebContents(`Get ex page failed because ${error}`, event.sender)
   }
 })
 
-ipcMain.handle('post-data-ex', async (event, { url, data }) => {
-  if (setting.proxy) {
-    return await fetch(url, {
-      method: 'POST',
-      body: JSON.stringify(data),
-      headers: {
-        'Content-Type': 'application/json'
-      },
-      agent: new HttpsProxyAgent(setting.proxy)
-    })
-    .then(res => res.text())
-    .catch(e => {
-      sendMessageToWebContents(`Get ex data failed because ${e}`, event.sender)
-    })
-  } else {
-    return await fetch(url, {
-      method: 'POST',
-      body: JSON.stringify(data),
-      headers: {
-        'Content-Type': 'application/json'
-      }
-    })
-    .then(res => res.text())
-    .catch(e => {
-      sendMessageToWebContents(`Get ex data failed because ${e}`, event.sender)
-    })
+ipcMain.handle('post-data-ex', async (event, request = {}) => {
+  try {
+    return await desktopMetadata.postData(request)
+  } catch (error) {
+    sendMessageToWebContents(`Get ex data failed because ${error}`, event.sender)
   }
 })
 
 ipcMain.handle('save-book', async (event, book) => {
-  await libraryTaskCoordinator.runMutation('save-book', () => saveBookToDatabase(book))
-  bookDetailService.invalidateTagCatalog()
+  await desktopLibrary.saveBook(book)
   const changed = await notifyBookChanged({ bookId: book?.id, sourceWebContents: event.sender })
   return changed?.book || null
 })
 
 ipcMain.handle('increment-read-count', async (event, bookId) => {
-  if (!bookId) return false
-  await Manga.increment('readCount', { by: 1, where: { id: bookId } })
+  const result = await desktopLibrary.readCount({ bookId })
+  if (!result) return false
   await notifyBookChanged({ bookId, sourceWebContents: event.sender })
   return true
 })
 
 // home
 ipcMain.handle('get-folder-tree', async (event, filePathList) => {
-  const librarySplitPathsLength = setting.library.split(path.sep).length - 1
-  const folderList = [...new Set(filePathList.map(filepath => path.dirname(filepath)))]
-  const bookPathSplitList = folderList.sort().map(fp => fp.split(path.sep).slice(librarySplitPathsLength))
-  const folderTreeObject = {}
-  for (const folders of bookPathSplitList) {
-    _.set(folderTreeObject, folders.map(f => '_' + f), {})
-  }
-  const resolveTree = (preRoot, tree, initFolder) => {
-    _.forIn(tree, (node, label) => {
-      const trueLabel = label.slice(1)
-      if (_.isEmpty(node)) {
-        preRoot.push({
-          label: trueLabel,
-          value: trueLabel,
-          folderPath: [...initFolder, trueLabel].slice(1).join(path.sep),
-        })
-      } else {
-        preRoot.push({
-          label: trueLabel,
-          value: trueLabel,
-          folderPath: [...initFolder, trueLabel].slice(1).join(path.sep),
-          children: resolveTree([], node, [...initFolder, trueLabel]),
-        })
-      }
-    })
-    return preRoot
-  }
-  return resolveTree([], folderTreeObject, [])
+  return desktopLibrary.getFolderTree(filePathList)
 })
 
-ipcMain.handle('load-collection-list', async (event, arg) => {
-  return collectionList
+ipcMain.handle('load-collection-list', async () => {
+  return desktopLibrary.getCollections()
 })
 
 const saveCollectionListToFile = async list => {
@@ -1633,7 +1521,7 @@ const removeBookFromCollections = async book => {
 }
 
 ipcMain.handle('save-collection-list', async (event, list) => {
-  return await libraryTaskCoordinator.runMutation('save-collection-list', () => saveCollectionListToFile(list))
+  return await desktopLibrary.saveCollections(list)
 })
 
 // detail
@@ -1642,10 +1530,8 @@ ipcMain.handle('book-detail:open-window', async (event, request = {}) => {
 })
 
 ipcMain.handle('book-detail:get-bootstrap', async () => ({
-  setting,
-  locale: app.getLocale(),
-  translation: tagTranslation || {},
-  lock: libraryTaskCoordinator.getState()
+  ...(await desktopLibrary.getBootstrap()),
+  locale: app.getLocale()
 }))
 
 ipcMain.handle('book-detail:get-context', async event => {
@@ -1654,7 +1540,7 @@ ipcMain.handle('book-detail:get-context', async event => {
 
 ipcMain.handle('book-detail:get-book', async (event, bookId) => {
   await databaseReady
-  const book = await bookDetailService.getEffectiveBookById(bookId)
+  const book = await desktopLibrary.getBook(bookId)
   const detailEntry = bookDetailWindowRegistry.getBySender(event.sender)
   if (book && detailEntry) {
     const title = String(book.title_jpn || book.title || path.basename(book.filepath || '') || 'Book Detail')
@@ -1665,12 +1551,12 @@ ipcMain.handle('book-detail:get-book', async (event, bookId) => {
 
 ipcMain.handle('book-detail:get-tag-catalog', async () => {
   await databaseReady
-  return await bookDetailService.getTagCatalog()
+  return await desktopLibrary.getTagCatalog()
 })
 
 ipcMain.handle('book-detail:search-books', async (event, request = {}) => {
   await databaseReady
-  return await bookDetailService.searchEffectiveBooks(request)
+  return await desktopLibrary.searchBooks(request)
 })
 
 ipcMain.handle('book-detail:navigate', async (event, request = {}) => {
@@ -1697,22 +1583,7 @@ ipcMain.handle('show-file', async (event, filepath) => {
 })
 
 ipcMain.handle('use-new-cover', async (event, filepath) => {
-  return await libraryTaskCoordinator.runMutation('use-new-cover', async () => {
-    const copyTempCoverPath = path.join(TEMP_PATH, nanoid(8) + path.extname(filepath))
-    const coverPath = path.join(COVER_PATH, nanoid() + path.extname(filepath))
-    try {
-      await fs.promises.copyFile(filepath, copyTempCoverPath)
-      await sharp(copyTempCoverPath, { failOnError: false })
-      .resize(500, 707, {
-        fit: 'contain',
-        background: '#303133'
-      })
-      .toFile(coverPath)
-      return coverPath
-    } catch (e) {
-      sendMessageToWebContents(`Generate cover from ${filepath} failed because ${e}`, event.sender)
-    }
-  })
+  return await desktopLibrary.operation('use-new-cover', [filepath])
 })
 
 ipcMain.handle('open-local-book', async (event, filepath) => {
@@ -1728,48 +1599,22 @@ ipcMain.handle('get-default-manga-reader', async (event, arg) => {
 })
 
 ipcMain.handle('delete-local-book', async (event, filepath) => {
-  return await libraryTaskCoordinator.runMutation('delete-local-book', async () => {
-    if (!isPathWithinLibrary(filepath, setting.library)) {
-      const error = 'LIBRARY_DELETE_PATH_OUTSIDE_LIBRARY'
-      sendMessageToWebContents(`Delete ${filepath} failed because ${error}`, event.sender)
-      return { success: false, error }
+  try {
+    const result = await desktopLibrary.operation('delete-local-book', [filepath])
+    if (result?.success) {
+      for (const bookId of result.bookIds || []) await notifyBookChanged({ bookId, type: 'deleted', sourceWebContents: event.sender })
+      bookDetailService.invalidateTagCatalog()
+      notifyLibraryChanged({ sourceWebContents: event.sender })
     }
-    const deletedBooks = await Manga.findAll({ where: { filepath }, raw: true })
-    try {
-      await removeLibraryPath(filepath, { trashItem: target => shell.trashItem(target) })
-    } catch (e) {
-      sendMessageToWebContents(`Delete ${filepath} failed because ${e}`, event.sender)
-      return { success: false, error: e.message || String(e) }
-    }
-    await Manga.destroy({ where: { filepath } })
-    for (const book of deletedBooks) {
-      await removeBookFromCollections(book)
-      await notifyBookChanged({ bookId: book.id, type: 'deleted', sourceWebContents: event.sender })
-    }
-    bookDetailService.invalidateTagCatalog()
-    return { success: true, bookIds: deletedBooks.map(book => book.id) }
-  })
+    return result
+  } catch (error) {
+    sendMessageToWebContents(`Delete ${filepath} failed because ${error}`, event.sender)
+    return { success: false, error: error.code || error.message || String(error) }
+  }
 })
 
 ipcMain.handle('move-local-book', async (event, oldPath, folderArr) => {
-  return await libraryTaskCoordinator.runMutation('move-local-book', async () => {
-    try {
-    const pathSep = require('path').sep
-    const folderPath = Array.isArray(folderArr) && folderArr.length > 0 ? folderArr.join(pathSep) : ''
-    const newFilePath = path.join(path.dirname(setting.library), folderPath, path.basename(oldPath))
-    if (oldPath !== newFilePath) {
-      await fs.promises.rename(oldPath, newFilePath)
-      sendMessageToWebContents(`Move ${oldPath} to ${newFilePath} successfully`)
-      return newFilePath
-    } else {
-      sendMessageToWebContents(`Move ${oldPath} failed because the new path is the same as the old path`)
-      return false
-    }
-    } catch (e) {
-      sendMessageToWebContents(`Move ${oldPath} failed because ${e}`)
-      return false
-    }
-  })
+  return await desktopLibrary.operation('move-local-book', [oldPath, folderArr])
 })
 
 // viewer
@@ -1888,7 +1733,7 @@ ipcMain.handle('load-manga-image-list', async (event, book) => {
 
   try {
     const { filepath, type } = book
-    session.loadPromise = getImageListByBook(filepath, type, session.tempPath)
+    session.loadPromise = getImageListByBook(filepath, type, session.tempPath, { sevenZipPath: desktopRuntime.paths.sevenZipPath })
     const list = await session.loadPromise
     if (!isViewerSessionActive(session)) return []
     session.producer = streamViewerImages(session, book, list).catch(error => {
@@ -1910,7 +1755,7 @@ ipcMain.handle('release-sendimagelock', async event => {
 })
 
 ipcMain.handle('delete-image', async (event, filename, filepath, type) => {
-  return await libraryTaskCoordinator.runMutation('delete-image', () => deleteImageFromBook(filename, filepath, type))
+  return await desktopLibrary.operation('delete-image', [filename, filepath, type])
 })
 
 // setting
@@ -2001,52 +1846,29 @@ const handleAi = (channel, handler) => ipcMain.handle(channel, async (event, req
     throw error
   }
 })
-const getAiConfig = async () => {
-  const config = normalizeAiConfig(setting.ai)
-  const resolved = resolveAiConfig(config)
-  const hasApiKey = await aiCredentials.has()
-  const auth = config.provider === 'compatible' ? null : await aiOAuth.getState(config.provider)
-  const missing = []
-  if (!resolved.baseUrl) missing.push('baseUrl')
-  if (!resolved.model) missing.push('model')
-  if (auth && (!auth.usable || auth.loginPending)) missing.push('credential')
-  return { config, hasApiKey, ready: missing.length === 0, missing, auth }
-}
-handleAi('ai:get-config', getAiConfig)
-handleAi('ai:save-config', request => libraryTaskCoordinator.runMutation('save-ai-setting', async () => {
-  const config = normalizeAiConfig(request.config)
-  if (request.clearKey === true) await aiCredentials.clear()
-  else if (typeof request.apiKey === 'string' && request.apiKey.trim()) await aiCredentials.set(request.apiKey)
-  setting.ai = config
-  await persistSetting()
-  return getAiConfig()
-}))
-handleAi('ai:test-connection', async request => {
-  const response = await aiService.testConnection({ config: normalizeAiConfig(request.config || setting.ai),
-    ...(typeof request.apiKey === 'string' && request.apiKey.trim() ? { apiKey: request.apiKey } : {}) })
-  return { ok: true, model: response.model }
-})
-handleAi('ai:list-models', request => aiService.listModels({
-  config: normalizeAiConfig(request.config || setting.ai),
-  ...(typeof request.apiKey === 'string' && request.apiKey.trim() ? { apiKey: request.apiKey } : {})
-}))
-handleAi('ai:get-auth-state', request => aiOAuth.getState(request.provider || normalizeAiConfig(setting.ai).provider))
-handleAi('ai:refresh-usage', request => aiOAuth.refreshUsage(request.provider || normalizeAiConfig(setting.ai).provider))
+const sharedAi = createAiApplication({ getSetting: () => setting, persistSetting,
+  credentials: aiCredentials, oauth: aiOAuth, service: aiService, review: aiReviewService,
+  traceStore: aiTraceStore, coordinator: libraryTaskCoordinator,
+  getDatabaseReady: () => databaseReady,
+  startDedupe: options => appService.startDedupe(options) })
+handleAi('ai:get-config', sharedAi.getConfig)
+handleAi('ai:save-config', sharedAi.saveConfig)
+handleAi('ai:test-connection', sharedAi.testConnection)
+handleAi('ai:list-models', sharedAi.listModels)
+handleAi('ai:get-auth-state', sharedAi.getAuthState)
+handleAi('ai:refresh-usage', sharedAi.refreshUsage)
 handleAi('ai:open-usage-page', async request => {
   const provider = request.provider || normalizeAiConfig(setting.ai).provider
   if (!['chatgpt-json', 'chatgpt-account'].includes(provider)) throw Object.assign(new Error('请先选择 ChatGPT 登录方式。'), { code: 'AI_INVALID_PROVIDER' })
   await shell.openExternal('https://chatgpt.com/settings/usage')
   return { ok: true }
 })
-handleAi('ai:import-oauth-json', request => libraryTaskCoordinator.runMutation('import-ai-credential', () => aiOAuth.importJson(request.json)))
-handleAi('ai:start-login', async request => {
-  await aiReviewService.interruptForExit()
-  return libraryTaskCoordinator.runMutation('start-ai-login', () => aiOAuth.startLogin(request))
-})
-handleAi('ai:reopen-login', () => aiOAuth.reopenLogin())
-handleAi('ai:cancel-login', () => aiOAuth.cancelLogin())
-handleAi('ai:logout', request => libraryTaskCoordinator.runMutation('logout-ai', () => aiOAuth.logout(request.provider || normalizeAiConfig(setting.ai).provider)))
-handleAi('ai:get-state', () => aiReviewService.getState())
+handleAi('ai:import-oauth-json', sharedAi.importOAuthJson)
+handleAi('ai:start-login', sharedAi.startLogin)
+handleAi('ai:reopen-login', sharedAi.reopenLogin)
+handleAi('ai:cancel-login', sharedAi.cancelLogin)
+handleAi('ai:logout', sharedAi.logout)
+handleAi('ai:get-state', sharedAi.getState)
 const handleAiTrace = (channel, handler, inspector = true) => ipcMain.handle(channel, async (event, request = {}) => {
   const allowed = inspector ? [mainWindow, auditWindow, aiInspectorWindow] : [mainWindow, auditWindow]
   if (!allowed.some(win => win && !win.isDestroyed() && win.webContents === event.sender) || event.senderFrame !== event.sender.mainFrame) throw new Error('AI_INVALID_SENDER')
@@ -2063,40 +1885,11 @@ handleAiTrace('ai-trace:export', async request => {
   await fs.promises.copyFile(path.join(aiTraceStore.root, request.runId, request.batchId, `${request.requestId}-${request.attempt}`, `${request.kind}.txt`), result.filePath)
   return { ok: true }
 })
-handleAi('ai:get-results', request => aiReviewService.getResults({ task: request.task, reportId: request.reportId }))
-handleAi('ai:start', async request => {
-  const config = normalizeAiConfig(setting.ai)
-  if (config.provider === 'chatgpt-account' && (await aiOAuth.getState(config.provider)).loginPending) {
-    throw Object.assign(new Error('请先完成或取消 ChatGPT 网页登录。'), { code: 'AI_LOGIN_PENDING' })
-  }
-  return aiReviewService.start({ task: request.task, reportId: String(request.reportId || ''),
-    groupIds: normalizeAuditBookIds(request.groupIds), force: request.force === true })
-})
-handleAi('ai:discover-and-queue', async request => {
-  await databaseReady
-  const config = normalizeAiConfig(setting.ai)
-  if (config.provider === 'chatgpt-account' && (await aiOAuth.getState(config.provider)).loginPending) {
-    throw Object.assign(new Error('请先完成或取消 ChatGPT 网页登录。'), { code: 'AI_LOGIN_PENDING' })
-  }
-  return await discoverAndQueue({
-    force: request?.force === true,
-    startDiscovery: options => aiReviewService.start(options),
-    waitForIdle: () => aiReviewService.waitForIdle(),
-    getState: () => aiReviewService.getState(),
-    getValidCandidatePairs: options => aiReviewService.getValidCandidatePairs(options),
-    getValidCoveragePairs: options => aiReviewService.getValidCoveragePairs(options),
-    startDedupe: async options => {
-      aiTraceStore.run(options.aiRunId, { status: 'running', phase: 'verifying', semanticPairCount: options.semanticPairs.length })
-      try { return await auditWorkspaceManager.startDedupe({ ...getAuditWorkerOptions(), ...options }) }
-      catch (error) { aiTraceStore.run(options.aiRunId, { status: 'failed', phase: 'verifying', error: error.code || 'AI_LOCAL_VERIFY_FAILED' }); throw error }
-    }
-  })
-})
-handleAi('ai:cancel', () => aiReviewService.cancel())
-handleAi('ai:verify-candidates', async request => {
-  const candidatePairs = await aiReviewService.getCandidatePairs(normalizeAuditBookIds(request.resultIds))
-  return auditWorkspaceManager.startDedupe({ ...getAuditWorkerOptions(), candidatePairs, scanMode: 'full' })
-})
+handleAi('ai:get-results', sharedAi.getResults)
+handleAi('ai:start', sharedAi.start)
+handleAi('ai:discover-and-queue', sharedAi.discoverAndQueue)
+handleAi('ai:cancel', sharedAi.cancel)
+handleAi('ai:verify-candidates', sharedAi.verifyCandidates)
 
 ipcMain.handle('export-database', async (event, folder) => {
   if (folder !== STORE_PATH && folder !== setting.metadataPath) {
@@ -2188,50 +1981,59 @@ const getMainRendererState = async () => {
   }
 }
 
+const appService = createAppService({
+  runtime: desktopRuntime,
+  Manga, getMetadata: () => Metadata, getMetadataPath: () => metadataSqliteFile,
+  getSetting: () => setting, getCollectionList: () => collectionList, getDatabaseReady: () => databaseReady,
+  auditWorkspaceManager, dedupeReviewService, aiReviewService, pageRecoveryManager, bookDetailService,
+  libraryTaskCoordinator, saveCollectionList: saveCollectionListToFile, getRendererState: getMainRendererState,
+  onBookChanged: notifyBookChanged,
+  onLibraryChanged: ({ rendererState } = {}) => {
+    if (rendererState) safeSend(mainWindow, 'audit:library-changed', { rendererState })
+    return notifyLibraryChanged({ sourceWebContents: rendererState ? mainWindow?.webContents : null })
+  }
+})
+
+// Keep the Electron adapter on the same library application used by Web. The
+// reader stream and legacy metadata/settings handlers still need their native
+// window context, but ordinary library mutations and collection reads can use
+// the shared application without changing renderer-facing IPC channels.
+const desktopLibrary = createLibraryApplication({
+  runtime: appService.runtime,
+  Manga,
+  getMetadata: () => Metadata,
+  getSetting: () => setting,
+  getCollections: () => collectionList,
+  saveCollections: saveCollectionListToFile,
+  getTranslation: () => tagTranslation || {},
+  saveTranslation: async value => {
+    tagTranslation = value && typeof value === 'object' && !Array.isArray(value) ? value : {}
+    bookDetailWindowRegistry.broadcast('book-detail:translation-changed', tagTranslation)
+    return tagTranslation
+  },
+  metadata: desktopMetadata,
+  coordinator: libraryTaskCoordinator,
+  books: bookDetailService,
+  onProgress: ({ completed, total }) => setProgressBar(total > 0 ? completed / total : 1),
+  onLog: ({ message }) => sendMessageToWebContents(message),
+  removePath: target => removeLibraryPath(target, { trashItem: value => shell.trashItem(value) })
+})
+
 ipcMain.handle('audit:open-window', async () => {
   createAuditWindow()
   return auditWorkspaceManager.getState()
 })
 
-ipcMain.handle('audit:get-workspace-state', async () => auditWorkspaceManager.getState())
-ipcMain.handle('audit:get-report', async (event, taskType) => await auditWorkspaceManager.getReport(taskType))
-ipcMain.handle('audit:get-review', async (event, taskType) => await auditWorkspaceManager.getReview(taskType))
-ipcMain.handle('audit:get-logs', async (event, limit) => await auditWorkspaceManager.getLogs(Math.min(1000, Math.max(20, Number(limit) || 400))))
+ipcMain.handle('audit:get-workspace-state', async () => appService.getWorkspaceState())
+ipcMain.handle('audit:get-report', async (event, taskType) => await appService.getReport(taskType))
+ipcMain.handle('audit:get-review', async (event, taskType) => await appService.getReview(taskType))
+ipcMain.handle('audit:get-logs', async (event, limit) => await appService.getLogs(limit))
 ipcMain.handle('audit:get-book-preview', async (event, bookId) => {
-  await databaseReady
-  const normalizedBookId = String(bookId || '').trim()
-  if (!normalizedBookId || normalizedBookId.length > 128) return null
-  const effective = await bookDetailService.getEffectiveBookById(normalizedBookId)
-  if (!effective) return null
-  return {
-    id: effective.id,
-    title: effective.title || '',
-    title_jpn: effective.title_jpn || '',
-    searchTitle: returnTrimFileName({ filepath: effective.filepath, type: effective.type }, setting),
-    filecount: Number.isFinite(Number(effective.filecount)) ? Number(effective.filecount) : null,
-    coverPath: effective.coverPath || null,
-    url: effective.url || '',
-    posted: effective.posted ?? null,
-    mtime: effective.mtime || null
-  }
+  return await appService.getBookPreview(bookId)
 })
 
 ipcMain.handle('audit:build-manual-source-action', async (event, request = {}) => {
-  await databaseReady
-  const report = await auditWorkspaceManager.getReport('anomaly')
-  if (!report || report.executable === false || String(request.reportId || '') !== report.reportId) {
-    throw new Error('ANOMALY_REVIEW_MISMATCH')
-  }
-  const anomaly = (report.anomalies || []).find(item => String(item.id) === String(request.anomalyId || ''))
-  if (!anomaly?.bookId || !anomaly.filepath) throw new Error('MANUAL_SOURCE_ANOMALY_MISSING')
-  const book = await Manga.findByPk(anomaly.bookId, { raw: true })
-  if (!book || book.filepath !== anomaly.filepath) throw new Error('MANUAL_SOURCE_BOOK_CHANGED')
-  const actual = await getBookFileSnapshot({ filepath: book.filepath, type: book.type })
-  return buildManualSourceAction({
-    anomaly,
-    source: request.source,
-    actual: { filepath: book.filepath, ...actual }
-  })
+  return await appService.buildManualSourceAction(request)
 })
 
 ipcMain.handle('audit:open-book-detail', async (event, request = {}) => {
@@ -2239,500 +2041,75 @@ ipcMain.handle('audit:open-book-detail', async (event, request = {}) => {
 })
 
 ipcMain.handle('audit:page-recovery-fetch', async (event, request = {}) => {
-  await databaseReady
-  const report = await auditWorkspaceManager.getReport('anomaly')
-  if (!report || String(request.reportId || '') !== String(report.reportId || '')) throw new Error('PAGE_RECOVERY_REVIEW_MISMATCH')
-  const result = await pageRecoveryManager.fetchSelectedPages({
-    report,
-    anomalyId: request.anomalyId,
-    source: request.source,
-    sourceUrl: request.sourceUrl,
-    nhentaiId: request.nhentaiId,
-    jmcomicId: request.jmcomicId,
-    sourceOffset: request.sourceOffset,
-    pageNumbers: request.pageNumbers,
-    includeBoundaryPages: request.includeBoundaryPages === true
-  })
-  return serializePageRecoveryResult(result)
+  return await appService.pageRecovery.fetch(request)
 })
 
 ipcMain.handle('audit:page-recovery-get-state', async (event, recoveryId) => {
-  return serializePageRecoveryResult(await pageRecoveryManager.getSession(recoveryId))
+  return await appService.pageRecovery.getState({ recoveryId })
 })
 
 ipcMain.handle('audit:page-recovery-get-latest', async (event, request = {}) => {
-  await databaseReady
-  return serializePageRecoveryResult(await pageRecoveryManager.getLatestSession(request))
+  return await appService.pageRecovery.getLatest(request)
 })
 
 ipcMain.handle('audit:page-recovery-list-latest', async (event, request = {}) => {
-  await databaseReady
-  return serializePageRecoveryResult(await pageRecoveryManager.listLatestSessionSummaries(request))
+  return await appService.pageRecovery.listLatest(request)
 })
 
 ipcMain.handle('audit:page-recovery-cancel', async (event, recoveryId) => {
-  return serializePageRecoveryResult(await pageRecoveryManager.cancel(recoveryId))
+  return await appService.pageRecovery.cancel({ recoveryId })
 })
 
 ipcMain.handle('audit:page-recovery-cleanup', async (event, recoveryId) => {
-  return serializePageRecoveryResult(await pageRecoveryManager.cleanup(recoveryId))
+  return await appService.pageRecovery.cleanup({ recoveryId })
 })
 
-const persistPageRecoveryApplication = async applied => {
-  const session = applied.session
-  const snapshot = await getBookFileSnapshot({ filepath: session.filepath, type: session.bookType })
-  await Manga.update({
-    pageCount: applied.health.pageCount,
-    bundleSize: snapshot.bundleSize,
-    mtime: snapshot.mtime
-  }, { where: { id: session.bookId } })
-  await invalidateAuditCacheEntries(path.join(STORE_PATH, 'audit'), [session.filepath])
-  return { ...applied, snapshot }
-}
-
 ipcMain.handle('audit:page-recovery-apply', async (event, request = {}) => {
-  await databaseReady
-  const report = await auditWorkspaceManager.getReport('anomaly')
-  const canContinuePageRecovery = report?.staleReason === 'page-recovery'
-  if (!report || (report.stale && !canContinuePageRecovery) || String(request.reportId || '') !== String(report.reportId || '')) throw new Error('PAGE_RECOVERY_REVIEW_MISMATCH')
-  const result = await libraryTaskCoordinator.runMutation('page-recovery', async () => {
-    const applied = await pageRecoveryManager.apply({
-      report,
-      recoveryId: request.recoveryId,
-      candidateIds: request.candidateIds,
-      confirmPageMapping: request.confirmPageMapping === true
-    })
-    return await persistPageRecoveryApplication(applied)
-  })
-  const resolved = isPageRecoveryResolved(result)
-  if (resolved) await auditWorkspaceManager.markAnomaliesResolved(report.reportId, [String(result.session.anomalyId)])
-  await auditWorkspaceManager.markReportsStale('page-recovery')
-  bookDetailService.invalidateTagCatalog()
-  notifyBookChanged({ bookId: result.session.bookId })
-  notifyLibraryChanged()
-  return serializePageRecoveryResult({ ...result, resolved })
+  return await appService.pageRecovery.apply(request)
 })
 
 ipcMain.handle('audit:page-recovery-apply-batch', async (event, request = {}) => {
-  await databaseReady
-  const report = await auditWorkspaceManager.getReport('anomaly')
-  const canContinuePageRecovery = report?.staleReason === 'page-recovery'
-  if (!report || (report.stale && !canContinuePageRecovery) || String(request.reportId || '') !== String(report.reportId || '')) throw new Error('PAGE_RECOVERY_REVIEW_MISMATCH')
-  const anomalyIds = [...new Set((Array.isArray(request.anomalyIds) ? request.anomalyIds : [])
-    .map(value => String(value || '').trim())
-    .filter(Boolean))].slice(0, 2000)
-  if (!anomalyIds.length) throw new Error('PAGE_RECOVERY_BATCH_SELECTION_EMPTY')
-
-  const batch = await libraryTaskCoordinator.runMutation('page-recovery-batch', async () => {
-    const summaries = await pageRecoveryManager.listLatestSessionSummaries({
-      reportId: report.reportId,
-      anomalyIds
-    })
-    const summaryByAnomalyId = new Map((summaries || []).map(item => [String(item.anomalyId), item]))
-    const results = []
-    for (const anomalyId of anomalyIds) {
-      try {
-        const summary = summaryByAnomalyId.get(anomalyId)
-        const session = summary
-          ? await pageRecoveryManager.getLatestSession({ reportId: report.reportId, anomalyId, recoveryId: summary.recoveryId })
-          : null
-        if (!session) {
-          results.push({ anomalyId, status: 'skipped', reason: 'PAGE_RECOVERY_SESSION_MISSING' })
-          continue
-        }
-        if (session.status !== 'awaiting-confirmation') {
-          results.push({ anomalyId, recoveryId: session.recoveryId, status: 'skipped', reason: 'PAGE_RECOVERY_SESSION_NOT_READY' })
-          continue
-        }
-        if (session.batchWriteBackSupported !== true) {
-          results.push({ anomalyId, recoveryId: session.recoveryId, status: 'skipped', reason: session.batchWriteBackReason || 'PAGE_RECOVERY_BATCH_MAPPING_UNCERTAIN' })
-          continue
-        }
-        const candidateIds = (session.candidates || [])
-          .filter(candidate => candidate.status === 'downloaded')
-          .map(candidate => candidate.id)
-        if (!candidateIds.length) {
-          results.push({ anomalyId, recoveryId: session.recoveryId, status: 'skipped', reason: 'PAGE_RECOVERY_CANDIDATE_SELECTION_EMPTY' })
-          continue
-        }
-        const applied = await pageRecoveryManager.apply({
-          report,
-          recoveryId: session.recoveryId,
-          candidateIds,
-          confirmPageMapping: false
-        })
-        const persisted = await persistPageRecoveryApplication(applied)
-        const resolved = isPageRecoveryResolved(persisted)
-        results.push({
-          anomalyId,
-          recoveryId: persisted.session.recoveryId,
-          bookId: persisted.session.bookId,
-          status: resolved ? 'completed' : 'awaiting-confirmation',
-          resolved,
-          pageCount: persisted.health.pageCount,
-          remainingMissingPages: persisted.session.remainingMissingPages || []
-        })
-        await notifyBookChanged({ bookId: persisted.session.bookId })
-      } catch (error) {
-        results.push({ anomalyId, status: 'failed', reason: String(error?.message || error) })
-      }
-    }
-    return results
-  })
-
-  const completed = batch.filter(item => item.status === 'completed')
-  const awaiting = batch.filter(item => item.status === 'awaiting-confirmation')
-  const resolvedIds = completed.filter(item => item.resolved).map(item => String(item.anomalyId))
-  if (resolvedIds.length) await auditWorkspaceManager.markAnomaliesResolved(report.reportId, resolvedIds)
-  if (completed.length) {
-    await auditWorkspaceManager.markReportsStale('page-recovery')
-    bookDetailService.invalidateTagCatalog()
-    notifyLibraryChanged()
-  }
-  return serializePageRecoveryResult({
-    results: batch,
-    completedCount: completed.length,
-    appliedCount: completed.length + awaiting.length,
-    awaitingCount: awaiting.length,
-    skippedCount: batch.filter(item => item.status === 'skipped').length,
-    failedCount: batch.filter(item => item.status === 'failed').length
-  })
-})
-
-const normalizeAuditBookIds = values => Array.isArray(values)
-  ? [...new Set(values
-    .filter(value => typeof value === 'string' || typeof value === 'number')
-    .map(value => String(value).trim())
-    .filter(value => value && value.length <= 128))].slice(0, 20000)
-  : []
-
-const getAuditWorkerOptions = () => ({
-  library: setting.library,
-  databasePath: path.join(STORE_PATH, 'database.sqlite'),
-  metadataPath: metadataSqliteFile,
-  auditStorePath: path.join(STORE_PATH, 'audit'),
-  excludeFile: setting.excludeFile,
-  sevenZipPath: path.join(getRootPath(), 'resources/extraResources/7z.exe')
+  return await appService.pageRecovery.applyBatch(request)
 })
 
 ipcMain.handle('audit:start-anomaly', async (event, request = {}) => {
-  await databaseReady
-  const onlinePolicy = request.workflow === 'standard'
-    ? (['conflicts', 'urls', 'ehviewer'].includes(request.onlinePolicy) ? request.onlinePolicy : 'conflicts')
-    : (['conflicts', 'urls', 'ehviewer'].includes(request.onlinePolicy) ? request.onlinePolicy : 'none')
-  return await auditWorkspaceManager.startAnomaly({
-    ...getAuditWorkerOptions(),
-    workflow: request.workflow === 'standard' ? 'standard' : 'legacy',
-    forceLocal: Boolean(request.forceLocal),
-    onlinePolicy,
-    onlineBookIds: normalizeAuditBookIds(request.onlineBookIds),
-    forceOnline: Boolean(request.forceOnline),
-    ehentaiSetting: {
-      proxy: setting.proxy,
-      requireGap: setting.requireGap,
-      igneous: setting.igneous,
-      ipb_pass_hash: setting.ipb_pass_hash,
-      ipb_member_id: setting.ipb_member_id,
-      star: setting.star
-    }
-  })
+  return await appService.startAnomaly(request)
 })
 
 ipcMain.handle('audit:start-dedupe', async (event, request = {}) => {
-  await databaseReady
-  const requestedPairs = Array.isArray(request.semanticPairs)
-    ? request.semanticPairs
-      .filter(pair => pair && pair.leftId != null && pair.rightId != null && String(pair.leftId) !== String(pair.rightId))
-      .map(pair => ({ leftId: String(pair.leftId), rightId: String(pair.rightId) }))
-    : request.aiRunId ? await aiReviewService.getValidCandidatePairs({ runId: String(request.aiRunId) }) : []
-  const coveragePairs = Array.isArray(request.coveragePairs)
-    ? request.coveragePairs.filter(pair => pair && pair.leftId != null && pair.rightId != null && String(pair.leftId) !== String(pair.rightId))
-      .map(pair => ({ leftId: String(pair.leftId), rightId: String(pair.rightId), relation: String(pair.relation || '') }))
-    : request.aiRunId ? await aiReviewService.getValidCoveragePairs({ runId: String(request.aiRunId) }) : []
-  return await auditWorkspaceManager.startDedupe({
-    ...getAuditWorkerOptions(),
-    scanMode: request.scanMode === 'full' ? 'full' : 'daily',
-    forceRecompute: Boolean(request.forceRecompute || request.forceContent),
-    semanticPairs: requestedPairs,
-    coveragePairs,
-    aiRunId: request.aiRunId ? String(request.aiRunId) : null,
-    aiSource: request.aiSource || (request.aiRunId ? 'ai-discovery' : null),
-    aiPartial: request.aiPartial === true,
-    groupIds: normalizeAuditBookIds(request.groupIds),
-    reportId: String(request.reportId || '')
-  })
+  return await appService.startDedupe(request)
 })
 
 const dedupePreviewOwners = new WeakSet()
-ipcMain.handle('audit:dedupe-comparison', async (_event, request) => await dedupeReviewService.getComparison(request || {}))
+ipcMain.handle('audit:dedupe-comparison', async (_event, request) => await appService.getDedupeComparison(request))
 ipcMain.handle('audit:dedupe-preview', async (event, request) => {
   if (!dedupePreviewOwners.has(event.sender)) {
     dedupePreviewOwners.add(event.sender)
     event.sender.once('destroyed', () => { void dedupeReviewService.cleanup(event.sender.id).catch(console.error) })
   }
-  return await dedupeReviewService.preview(event.sender.id, request || {})
+  return await appService.getDedupePreview(event.sender.id, request)
 })
-ipcMain.handle('audit:dedupe-preview-cleanup', async event => await dedupeReviewService.cleanup(event.sender.id))
-ipcMain.handle('audit:dedupe-history', async () => await dedupeReviewService.getHistory())
+ipcMain.handle('audit:dedupe-preview-cleanup', async event => await appService.cleanupDedupePreview(event.sender.id))
+ipcMain.handle('audit:dedupe-history', async () => await appService.getDedupeHistory())
 
-ipcMain.handle('audit:cancel-active', async () => await auditWorkspaceManager.cancelActive())
+ipcMain.handle('audit:cancel-active', async () => await appService.cancelActive())
 ipcMain.handle('audit:clear-inspection-records', async () => {
-  if (aiReviewService.running) throw new Error('AI_ALREADY_RUNNING')
-  const state = await auditWorkspaceManager.clearInspectionRecords()
-  await aiReviewService.clear()
-  return state
+  return await appService.clearInspectionRecords()
 })
 ipcMain.handle('audit:save-review', async (event, { taskType, review } = {}) => {
-  return await auditWorkspaceManager.saveReview(taskType, review || {})
+  return await appService.saveReview(taskType, review)
 })
 
 ipcMain.handle('audit:prepare-safe-actions', async () => {
-  await databaseReady
-  const review = await auditWorkspaceManager.prepareSafeAnomalyActions()
-  const report = await auditWorkspaceManager.getReport('anomaly')
-  const preview = buildExecutionPreview({ taskType: 'anomaly', report, review, library: setting.library })
-  return { review, preview }
+  return await appService.prepareSafeActions()
 })
 
 ipcMain.handle('audit:get-execution-preview', async (event, request = {}) => {
-  const taskType = ['anomaly', 'dedupe'].includes(request.taskType) ? request.taskType : null
-  if (!taskType) throw new Error(`INVALID_AUDIT_TASK_TYPE: ${request.taskType}`)
-  const [report, review] = await Promise.all([
-    auditWorkspaceManager.getReport(taskType),
-    auditWorkspaceManager.getReview(taskType)
-  ])
-  if (request.reportId !== report?.reportId) throw new Error(`${taskType.toUpperCase()}_REVIEW_MISMATCH`)
-  const registeredBooks = taskType === 'dedupe' ? await Manga.findAll({ attributes: ['id', 'filepath'], raw: true }) : []
-  const preview = buildExecutionPreview({ taskType, report, review, library: setting.library, collectionList, registeredBooks })
-  return taskType === 'dedupe' ? await dedupeReviewService.enrichExecutionPreview(preview) : preview
+  return await appService.getExecutionPreview(request)
 })
 
 ipcMain.handle('audit:execute-approved', async (event, request = {}) => {
-  const taskType = ['anomaly', 'dedupe'].includes(request.taskType) ? request.taskType : null
-  if (!taskType) throw new Error(`INVALID_AUDIT_TASK_TYPE: ${request.taskType}`)
-  const reportId = String(request.reportId || '')
-  if (!reportId) throw new Error('AUDIT_REPORT_MISSING')
-  const rendererState = await getMainRendererState()
-  const result = await auditWorkspaceManager.runExecution(async execution => {
-    const [report, review] = await Promise.all([
-      auditWorkspaceManager.getReport(taskType),
-      auditWorkspaceManager.getReview(taskType)
-    ])
-    if (report?.reportId !== reportId || review?.reportId !== reportId) throw new Error(`${taskType.toUpperCase()}_REVIEW_MISMATCH`)
-    return await executeApprovedActions({
-      taskType,
-      anomalyReport: taskType === 'anomaly' ? report : null,
-      anomalyReview: taskType === 'anomaly' ? review : null,
-      dedupeReport: taskType === 'dedupe' ? report : null,
-      dedupeReview: taskType === 'dedupe' ? review : null,
-      executionId: execution.executionId,
-      executionDir: execution.executionDir,
-      auditStorePath: path.join(STORE_PATH, 'audit'),
-      sevenZipPath: path.join(getRootPath(), 'resources/extraResources/7z.exe'),
-      Manga,
-      Metadata,
-      databasePath: path.join(STORE_PATH, 'database.sqlite'),
-      metadataPath: metadataSqliteFile,
-      collectionList,
-      saveCollectionList: saveCollectionListToFile,
-      library: setting.library,
-      rendererState,
-      setProgress: execution.setProgress,
-      appendLog: execution.appendLog,
-      isCancelled: execution.isCancelled,
-      verifyRepairAction: async action => {
-        if (action.type === 'repair-local-scan') {
-          const expectedPageCount = Number(action.expectedPageCount)
-          const updates = action.updates && typeof action.updates === 'object' ? action.updates : null
-          if (!updates || !Number.isFinite(Number(updates.bundleSize)) || !updates.mtime ||
-            (action.expectedPageCount !== null && action.expectedPageCount !== undefined && !Number.isFinite(expectedPageCount))) {
-            return { valid: false, error: 'LOCAL_SCAN_REPAIR_INVALID' }
-          }
-          try {
-            const health = await inspectBookHealth(
-              { filepath: action.filepath, type: action.bookType },
-              { sevenZipPath: path.join(getRootPath(), 'resources/extraResources/7z.exe') }
-            )
-            if (action.expectedPageCount !== null && action.expectedPageCount !== undefined && health.pageCount !== expectedPageCount) {
-              return {
-                valid: false,
-                error: 'LOCAL_SCAN_PAGE_COUNT_CHANGED',
-                detail: { expectedPageCount, actualPageCount: health.pageCount }
-              }
-            }
-            return {
-              valid: true,
-              localUpdates: {
-                ...updates,
-                ...(action.expectedPageCount !== null && action.expectedPageCount !== undefined
-                  ? { pageCount: health.pageCount }
-                  : {})
-              }
-            }
-          } catch (error) {
-            return {
-              valid: false,
-              error: 'LOCAL_SCAN_REPAIR_INVALID',
-              detail: { inspectionError: error.message }
-            }
-          }
-        }
-        if (action.type === 'repair-url' && extractMetadataSourceIdentity(action.newUrl)?.provider === 'nhentai') {
-          return await verifyNhentaiSourceAction({ action, setting, storePath: STORE_PATH })
-        }
-        return await withEhentaiAvailabilityCache(async cache => {
-        if (action.type === 'repair-ehviewer') {
-          const currentIdentity = extractEhentaiIdentity(action.currentUrl)
-          if (!currentIdentity || currentIdentity.gid !== String(action.identity?.gid) || currentIdentity.token !== String(action.identity?.token || '').toLowerCase()) {
-            return { valid: false, error: 'EHVIEWER_RECOVERY_IDENTITY_CHANGED' }
-          }
-          let currentGdata = await getEhentaiGdata({ ...currentIdentity, setting })
-          if (['network-error', 'service-unavailable', 'unknown'].includes(currentGdata.status)) {
-            await wait(1000)
-            currentGdata = await getEhentaiGdata({ ...currentIdentity, setting })
-          }
-          if (currentGdata.status !== 'available') {
-            return {
-              valid: false,
-              error: 'EHVIEWER_RECOVERY_GDATA_UNAVAILABLE',
-              detail: { gdataStatus: currentGdata.status, gdataError: currentGdata.error || null }
-            }
-          }
-          return { valid: true, identity: currentIdentity }
-        }
-        const candidateIdentity = extractEhentaiIdentity(action.newUrl)
-        if (!candidateIdentity) return { valid: false, error: 'INVALID_REPAIR_CANDIDATE_URL' }
-        const candidateCheck = await checkRepairCandidate({ url: action.newUrl, setting, cache })
-        if (!candidateCheck.valid) return candidateCheck
-        const candidate = candidateCheck.candidate
-        const currentIdentity = extractEhentaiIdentity(action.currentUrl)
-        const identityChanged = currentIdentity && (
-          currentIdentity.gid !== candidateIdentity.gid || currentIdentity.token !== candidateIdentity.token
-        )
-        let verifiedCandidateGdata = null
-        if (currentIdentity && !identityChanged) {
-          const currentSite = getEhentaiSiteFromUrl(action.currentUrl)
-          const targetSite = getEhentaiSiteFromUrl(action.newUrl)
-          const currentSiteStatus = candidate.sites?.[currentSite]?.status
-          const targetSiteStatus = candidate.sites?.[targetSite]?.status
-          if (action.repairKind !== 'manual-source-selection' && currentSiteStatus === 'available') {
-            return {
-              valid: false,
-              error: 'CURRENT_SITE_IS_AVAILABLE',
-              detail: { currentSite, currentSiteStatus, targetSite, targetSiteStatus }
-            }
-          }
-          if (action.repairKind !== 'manual-source-selection' && !isConclusiveSiteUnavailable(currentSiteStatus)) {
-            return {
-              valid: false,
-              error: 'CURRENT_SITE_AVAILABILITY_UNCERTAIN',
-              detail: { currentSite, currentSiteStatus, targetSite, targetSiteStatus }
-            }
-          }
-          if (action.repairKind !== 'manual-source-selection' && targetSiteStatus !== 'available') {
-            return describeAvailabilityFailure(candidate, [targetSite])
-          }
-        } else if (identityChanged && action.repairKind === 'gallery-version-upgrade') {
-          const fetchVersionGdata = async identity => {
-            let result = await getEhentaiGdata({ ...identity, setting })
-            if (['network-error', 'service-unavailable', 'unknown'].includes(result.status)) {
-              await wait(1000)
-              result = await getEhentaiGdata({ ...identity, setting })
-            }
-            return result
-          }
-          const [currentGdata, candidateGdata] = await Promise.all([
-            fetchVersionGdata(currentIdentity),
-            fetchVersionGdata(candidateIdentity)
-          ])
-          if (currentGdata.status !== 'available' || candidateGdata.status !== 'available') {
-            return {
-              valid: false,
-              error: 'GALLERY_VERSION_GDATA_UNAVAILABLE',
-              detail: { currentGdataStatus: currentGdata.status, candidateGdataStatus: candidateGdata.status }
-            }
-          }
-          const versionRelation = getGalleryVersionRelation({
-            currentMetadata: currentGdata.metadata,
-            candidateMetadata: candidateGdata.metadata,
-            currentIdentity,
-            candidateIdentity
-          })
-          if (versionRelation.status !== 'candidate-latest') {
-            return { valid: false, error: 'GALLERY_VERSION_RELATION_CHANGED', detail: { versionStatus: versionRelation.status } }
-          }
-          verifiedCandidateGdata = candidateGdata
-        } else if (identityChanged && action.repairKind !== 'manual-source-selection') {
-          const current = await checkGallerySites({
-            ...currentIdentity,
-            preferredSite: getEhentaiSiteFromUrl(action.currentUrl) || 'exhentai',
-            strategy: 'both',
-            force: true,
-            setting,
-            cache
-          })
-          if (isIdentityWebAvailable(current) || hasUncertainSiteStatus(current)) {
-            return { valid: false, error: 'CURRENT_GALLERY_IS_AVAILABLE_OR_UNCERTAIN' }
-          }
-        }
-        let metadataResult = verifiedCandidateGdata
-          ? { ...candidate, gdata: verifiedCandidateGdata }
-          : await getEhentaiGalleryMetadata({
-               ...candidateIdentity,
-               preferredSite: candidate.preferredSite,
-               forceAvailability: false,
-               forceGdata: true,
-               setting,
-               cache
-            })
-        if (['network-error', 'service-unavailable', 'unknown'].includes(metadataResult.gdata.status)) {
-          await wait(1000)
-          metadataResult = await getEhentaiGalleryMetadata({
-             ...candidateIdentity,
-             preferredSite: candidate.preferredSite,
-             forceAvailability: false,
-             forceGdata: true,
-             setting,
-             cache
-          })
-        }
-        if (metadataResult.gdata.status !== 'available') {
-          return {
-            valid: false,
-            error: 'REPAIR_GDATA_UNAVAILABLE',
-            detail: {
-              gdataStatus: metadataResult.gdata.status,
-              gdataError: metadataResult.gdata.error || null
-            }
-          }
-        }
-        return {
-          valid: true,
-          newUrl: metadataResult.preferredUrl,
-          metadata: toEhentaiManagerMetadata(metadataResult.gdata.metadata)
-        }
-        })
-      }
-    })
-  }, { sourceTaskType: taskType, reportId })
-  collectionList = result.collectionList
-  const libraryChanged = taskType !== 'anomaly' || Number(result.repairedCount || 0) > 0
-  if (taskType === 'anomaly') {
-    await auditWorkspaceManager.markAnomaliesResolved(reportId, result.repairedAnomalyIds || [])
-    await auditWorkspaceManager.saveReview('anomaly', { reportId, actionIds: [] })
-  } else {
-    const dedupeReview = await auditWorkspaceManager.getReview('dedupe')
-    await auditWorkspaceManager.saveReview('dedupe', { reportId, selections: {},
-      decisions: Object.fromEntries(Object.entries(dedupeReview?.decisions || {}).filter(([, decision]) => decision.disposition !== 'duplicate')),
-      quarantineRoot: dedupeReview?.quarantineRoot || '' })
-  }
-  if (libraryChanged) {
-    await auditWorkspaceManager.markReportsStale(`${taskType}-execution:${result.taskType || taskType}`)
-    safeSend(mainWindow, 'audit:library-changed', { rendererState: result.rendererState })
-    bookDetailService.invalidateTagCatalog()
-    notifyLibraryChanged({ sourceWebContents: mainWindow?.webContents })
-  }
-  return result
+  return await appService.executeApproved(request)
 })
 
 ipcMain.handle('audit:show-file', async (event, filepath) => {
@@ -2935,10 +2312,8 @@ const sortLANBrowsingMangas = (mangaList, sortKey, ascending) => {
   return mangaList.sort((a, b) => compareItems(a, b, sortKey, ascending))
 }
 
-ipcMain.handle('update-tag-translation', async (event, _tagTranslation) => {
-  tagTranslation = _tagTranslation
-  bookDetailWindowRegistry.broadcast('book-detail:translation-changed', tagTranslation || {})
-})
+ipcMain.handle('load-tag-translation', async () => desktopLibrary.operation('load-tag-translation'))
+ipcMain.handle('update-tag-translation', async (event, value) => desktopLibrary.operation('update-tag-translation', [value]))
 
 LANBrowsing.get('/api/categories', async (req, res) => {
   try {
@@ -3067,7 +2442,7 @@ LANBrowsing.get('/api/archives/:hash/files', async (req, res) => {
 
     await clearFolder(lanViewerPath)
     await clearFolder(staticFilePath)
-    const imageList = await getImageListByBook(manga.filepath, manga.type, lanViewerPath)
+    const imageList = await getImageListByBook(manga.filepath, manga.type, lanViewerPath, { sevenZipPath: desktopRuntime.paths.sevenZipPath })
 
     existBook = {
       hash: manga.hash,
@@ -3106,7 +2481,7 @@ LANBrowsing.get('/api/archives/:hash/page', async (req, res) => {
     } else {
       await clearFolder(lanViewerPath)
       await clearFolder(staticFilePath)
-      imageList = await getImageListByBook(manga.filepath, manga.type, lanViewerPath)
+      imageList = await getImageListByBook(manga.filepath, manga.type, lanViewerPath, { sevenZipPath: desktopRuntime.paths.sevenZipPath })
       imageList = imageList.map(p => p.absolutePath)
       existBook.hash = manga.hash
       existBook.imageList = imageList

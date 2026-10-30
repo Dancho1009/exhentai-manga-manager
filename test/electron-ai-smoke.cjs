@@ -21,6 +21,7 @@ app.setPath('sessionData', path.join(fixtureRoot, 'browser-session'))
 require('../modules/utils.js').getRootPath = () => projectRoot
 const { prepareSetting } = require('../modules/init_folder_setting.js')
 const { prepareMangaModel, prepareMetadataModel } = require('../modules/database.js')
+const { DEDUPE_REPORT_RULES_VERSION } = require('../modules/audit/dedupe_title.js')
 const { archive } = require('./fixtures/dedupe-fixture.cjs')
 const { AiCredentialStore } = require('../modules/ai_credentials.js')
 
@@ -401,12 +402,12 @@ const run = async () => {
   assert.equal(calls.length, beforeFormatFailure + 1, 'Unsupported format fails once without an automatic format fallback')
   assert.equal((await mainEvaluate('window.aiApi.testConnection(' + JSON.stringify({ config: { ...unsupportedConfig, responseMode: 'json_object' } }) + ')')).ok, true,
     'Explicit JSON object selection succeeds with the same endpoint and model')
-  const publicSetting = await mainEvaluate("window.ipcRenderer.invoke('load-setting')")
+  const publicSetting = await mainEvaluate('window.appApi.loadSetting()')
   assert.ok(!JSON.stringify(publicSetting).includes(secret), 'Normal settings exclude the credential')
   const stored = fs.readFileSync(path.join(fixtureRoot, 'ai-credentials.json'), 'utf8')
   assert.ok(!stored.includes(secret), 'Credential file is encrypted')
   assert.ok(JSON.parse(stored).encryptedKey)
-  await mainEvaluate("window.ipcRenderer.invoke('audit:open-window')")
+  await mainEvaluate('window.appApi.library.openAudit()')
   audit = await waitUntil(async () => {
     const win = BrowserWindow.getAllWindows().find(item => item.webContents.getURL().includes('audit.html'))
     return win && await win.webContents.executeJavaScript('Boolean(window.auditApi?.ai)') ? win : null
@@ -535,7 +536,7 @@ const run = async () => {
   await evaluate("window.auditApi.startDedupe({scanMode:'full',forceRecompute:true})")
   await waitUntil(async () => await evaluate("window.auditApi.getWorkspaceState().then(value=>!value.activeTask && value.channels.dedupe.status==='completed')"), 'deterministic scan')
   const report = await evaluate("window.auditApi.getReport('dedupe')")
-  assert.equal(report.dedupeRulesVersion, 3)
+  assert.equal(report.dedupeRulesVersion, DEDUPE_REPORT_RULES_VERSION)
   const group = report.groups.find(value => value.items.some(book => book.id === 'a') && value.items.some(book => book.id === 'b'))
   assert.ok(group?.equivalenceClasses.some(value => value.eligible && value.memberIds.includes('a') && value.memberIds.includes('b')), 'Content proof exists before AI')
   assert.ok(!report.groups.some(value => value.items.some(book => book.id === 'e') && value.items.some(book => book.id === 'f')), 'Cross-language pair is initially absent')
@@ -656,7 +657,7 @@ const run = async () => {
   requestDelay = 0
   const oldId = audit.id
   audit.destroy()
-  await mainEvaluate("window.ipcRenderer.invoke('audit:open-window')")
+  await mainEvaluate('window.appApi.library.openAudit()')
   audit = await waitUntil(async () => {
     const win = BrowserWindow.getAllWindows().find(item => item.id !== oldId && item.webContents.getURL().includes('audit.html'))
     return win && await win.webContents.executeJavaScript('Boolean(window.auditApi?.ai)') ? win : null
