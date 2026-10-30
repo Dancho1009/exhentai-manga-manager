@@ -5,7 +5,6 @@ const sharp = require('sharp')
 const { getFolderlist, solveBookTypeFolder, getImageListFromFolder, deleteImageFromFolder } = require('./folder.js')
 const { getArchivelist, solveBookTypeArchive, getImageListFromArchive, deleteImageFromArchive } = require('./archive.js')
 const { getZipFilelist, solveBookTypeZip } = require('./zip.js')
-const { TEMP_PATH, COVER_PATH, VIEWER_PATH } = require('../modules/init_folder_setting.js')
 
 const getBookFilelist = async (library) => {
   const folderList = await getFolderlist(library)
@@ -19,8 +18,9 @@ const getBookFilelist = async (library) => {
 }
 
 const geneCover = async (filepath, type, options = {}) => {
-  const tempPath = options.tempPath || TEMP_PATH
-  const coverPathRoot = options.coverPath || COVER_PATH
+  const defaults = options.tempPath && options.coverPath ? null : require('../modules/init_folder_setting.js')
+  const tempPath = options.tempPath || defaults.TEMP_PATH
+  const coverPathRoot = options.coverPath || defaults.COVER_PATH
   let targetFilePath, coverPath, tempCoverPath, pageCount, bundleSize, mtime
   switch (type) {
     case 'folder':
@@ -28,14 +28,14 @@ const geneCover = async (filepath, type, options = {}) => {
       break
     case 'zip':
       try {
-        ;({ targetFilePath, coverPath, tempCoverPath, pageCount, bundleSize, mtime } = await solveBookTypeArchive(filepath, tempPath, coverPathRoot))
+;({ targetFilePath, coverPath, tempCoverPath, pageCount, bundleSize, mtime } = await solveBookTypeArchive(filepath, tempPath, coverPathRoot, options))
       } catch (e) {
         console.warn(`7z cover extraction failed for ${filepath}; retrying with adm-zip: ${e?.message || e}`)
         ;({ targetFilePath, coverPath, tempCoverPath, pageCount, bundleSize, mtime } = await solveBookTypeZip(filepath, tempPath, coverPathRoot))
       }
       break
     case 'archive':
-      ;({ targetFilePath, coverPath, tempCoverPath, pageCount, bundleSize, mtime } = await solveBookTypeArchive(filepath, tempPath, coverPathRoot))
+;({ targetFilePath, coverPath, tempCoverPath, pageCount, bundleSize, mtime } = await solveBookTypeArchive(filepath, tempPath, coverPathRoot, options))
       break
   }
 
@@ -53,27 +53,28 @@ const geneCover = async (filepath, type, options = {}) => {
   return { targetFilePath, targetHash, coverPath, pageCount, bundleSize, mtime, coverHash }
 }
 
-const getImageListByBook = async (filepath, type, viewerPath = VIEWER_PATH) => {
+const getImageListByBook = async (filepath, type, viewerPath, options = {}) => {
+  viewerPath ||= require('../modules/init_folder_setting.js').VIEWER_PATH
   switch (type) {
     case 'folder':
       return await getImageListFromFolder(filepath, viewerPath)
     case 'zip':
     case 'archive':
-      return await getImageListFromArchive(filepath, viewerPath)
+      return await getImageListFromArchive(filepath, viewerPath, options)
     default:
-      return await getImageListFromArchive(filepath, viewerPath)
+      return await getImageListFromArchive(filepath, viewerPath, options)
   }
 }
 
-const deleteImageFromBook = async (filename, filepath, type) => {
+const deleteImageFromBook = async (filename, filepath, type, options = {}) => {
   switch (type) {
     case 'folder':
-      return await deleteImageFromFolder(filename, filepath)
+      return await deleteImageFromFolder(filename, filepath, options)
     case 'zip':
     case 'archive':
-      return await deleteImageFromArchive(filename, filepath)
+      return await deleteImageFromArchive(filename, filepath, options)
     default:
-      return await deleteImageFromArchive(filename, filepath)
+      return await deleteImageFromArchive(filename, filepath, options)
   }
 }
 

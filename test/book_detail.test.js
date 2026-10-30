@@ -150,6 +150,23 @@ test('book detail service resolves effective data and builds a compact tag catal
   assert.deepEqual(catalog.language, ['chinese'])
 })
 
+test('book detail service normalizes SQLite JSON tag strings at its boundary', async () => {
+  const Manga = {
+    findAll: async options => options.attributes
+      ? [{ tags: '{"artist":["local-artist"]}' }]
+      : [{ id: '7', hash: 'abc', filepath: 'book.zip', tags: '{"artist":["local-artist"]}' }],
+    findByPk: async () => null
+  }
+  const Metadata = {
+    findAll: async () => [{ tags: '{"language":["chinese"]}' }],
+    findByPk: async () => null
+  }
+  const service = createBookDetailService({ Manga, getMetadata: () => Metadata })
+
+  assert.deepEqual((await service.getEffectiveBooks())[0].tags, { artist: ['local-artist'] })
+  assert.deepEqual(await service.getTagCatalog(), { artist: ['local-artist'], language: ['chinese'] })
+})
+
 test('matches the local detail-window filters used by cards and tags', () => {
   const book = {
     category: 'Doujinshi',

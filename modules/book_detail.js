@@ -1,5 +1,6 @@
 const path = require('path')
 const { safeSend } = require('./electron_window_messenger.js')
+const { parseTags } = require('./audit/utils.js')
 
 const MAX_BOOK_ID_LENGTH = 128
 const MAX_NAVIGATION_ITEMS = 20000
@@ -140,8 +141,9 @@ const mergeEffectiveBook = ({ manga, metadata, hashPeers = [] }) => {
 }
 
 const appendTags = (catalog, tags) => {
-  if (!tags || typeof tags !== 'object' || Array.isArray(tags)) return
-  for (const [namespace, values] of Object.entries(tags)) {
+  const parsedTags = parseTags(tags)
+  if (!parsedTags || typeof parsedTags !== 'object' || Array.isArray(parsedTags)) return
+  for (const [namespace, values] of Object.entries(parsedTags)) {
     if (!Array.isArray(values)) continue
     if (!catalog.has(namespace)) catalog.set(namespace, new Set())
     const target = catalog.get(namespace)
@@ -152,7 +154,10 @@ const appendTags = (catalog, tags) => {
   }
 }
 
-const toPlainRow = row => row?.toJSON ? row.toJSON() : { ...row }
+const toPlainRow = row => {
+  const value = row?.toJSON ? row.toJSON() : { ...row }
+  return { ...value, tags: parseTags(value.tags) }
+}
 
 const matchesBookSearch = (book, request = {}) => {
   if (request.readCount !== undefined) {

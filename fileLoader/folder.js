@@ -2,7 +2,6 @@ const path = require('path')
 const { globIterate, globSync } = require('glob')
 const { nanoid } = require('nanoid')
 const { readdir, stat } = require('fs/promises')
-const { shell } = require('electron')
 const fs = require('fs')
 const { Op } = require("sequelize")
 
@@ -28,7 +27,7 @@ const getFolderlist = async (libraryPath) => {
     absolute: true
   })
   let list = new Set()
-  for await (image of imageList) {
+  for await (const image of imageList) {
     list.add(path.dirname(image))
   }
   list = [...list]
@@ -66,11 +65,12 @@ const getImageListFromFolder = async (folderpath, VIEWER_PATH) => {
   }))
 }
 
-const deleteImageFromFolder = async (filename, folderpath) => {
+const deleteImageFromFolder = async (filename, folderpath, options = {}) => {
   const filepath = path.join(folderpath, filename)
   try {
     try {
-      await shell.trashItem(filepath)
+      const trashItem = options.trashItem || (target => require('electron').shell.trashItem(target))
+      await trashItem(filepath)
     } catch {
       await fs.promises.rm(filepath, { recursive: true, force: true })
     }

@@ -4,10 +4,11 @@ const { globSync } = require('glob')
 const { nanoid } = require('nanoid')
 const { spawn } = require('child_process')
 const _ = require('lodash')
-const { getRootPath } = require('../modules/utils.js')
 const { readEhviewerBuffer } = require('./ehviewer.js')
 
-const _7z = path.join(getRootPath(), 'resources/extraResources/7z.exe')
+const getSevenZipPath = options => options.sevenZipPath || options.runtime?.paths?.sevenZipPath || process.env.SEVEN_ZIP_PATH || (process.platform === 'win32'
+  ? path.join(process.versions.electron ? require('../modules/utils.js').getRootPath() : path.resolve(__dirname, '..'), 'resources/extraResources/7z.exe')
+  : '/usr/bin/7zz')
 const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.avif', '.gif'])
 
 const pickEhviewerEntryName = (entryNames) => {
@@ -29,7 +30,8 @@ const get7zPathList = (output, excludeMacosx = false) => {
     .map(line => line.slice('Path = '.length))
 }
 
-const extractArchiveEntry = async (filepath, tempFolder, entryName) => {
+const extractArchiveEntry = async (filepath, tempFolder, entryName, options = {}) => {
+  const _7z = getSevenZipPath(options)
   const output = await spawnPromise(_7z, ['x', '-o' + tempFolder, '-p123456', '--', filepath, entryName])
   const extractedFilePath = path.join(tempFolder, entryName)
 
@@ -54,7 +56,8 @@ const getArchivelist = async (libraryPath) => {
   return list
 }
 
-const solveBookTypeArchive = async (filepath, TEMP_PATH, COVER_PATH) => {
+const solveBookTypeArchive = async (filepath, TEMP_PATH, COVER_PATH, options = {}) => {
+  const _7z = getSevenZipPath(options)
   const tempFolder = path.join(TEMP_PATH, nanoid(8))
   const output = await spawnPromise(_7z, ['l', filepath, '-slt', '-sccUTF-8', '-p123456'])
   const pathlist = get7zPathList(output, true)
@@ -75,10 +78,10 @@ const solveBookTypeArchive = async (filepath, TEMP_PATH, COVER_PATH) => {
   } else {
     throw new Error('compression package does not include a supported image')
   }
-  targetFilePath = await extractArchiveEntry(filepath, tempFolder, targetFile)
+  targetFilePath = await extractArchiveEntry(filepath, tempFolder, targetFile, options)
   tempCoverPath = coverFile === targetFile
     ? targetFilePath
-    : await extractArchiveEntry(filepath, tempFolder, coverFile)
+    : await extractArchiveEntry(filepath, tempFolder, coverFile, options)
 
   coverPath = path.join(COVER_PATH, nanoid() + '.webp')
 
@@ -86,7 +89,8 @@ const solveBookTypeArchive = async (filepath, TEMP_PATH, COVER_PATH) => {
   return {targetFilePath, tempCoverPath, coverPath, pageCount: imageList.length, bundleSize: fileStat?.size, mtime: fileStat?.mtime}
 }
 
-const getImageListFromArchive = async (filepath, VIEWER_PATH) => {
+const getImageListFromArchive = async (filepath, VIEWER_PATH, options = {}) => {
+  const _7z = getSevenZipPath(options)
   const tempFolder = path.join(VIEWER_PATH, nanoid(8))
   await spawnPromise(_7z, ['x', filepath, '-o' + tempFolder, '-p123456'], 2 * 60 * 1000)
   let list = globSync('**/*.@(jpg|jpeg|png|webp|avif|gif)', {
@@ -101,12 +105,14 @@ const getImageListFromArchive = async (filepath, VIEWER_PATH) => {
   }))
 }
 
-const deleteImageFromArchive = async (filename, filepath) => {
+const deleteImageFromArchive = async (filename, filepath, options = {}) => {
+  const _7z = getSevenZipPath(options)
   await spawnPromise(_7z, ['d', '-p123456', '--', filepath, filename])
   return true
 }
 
-const getEhviewerDataFromArchive = async (filepath, TEMP_PATH) => {
+const getEhviewerDataFromArchive = async (filepath, TEMP_PATH, options = {}) => {
+  const _7z = getSevenZipPath(options)
   const tempFolder = path.join(TEMP_PATH, nanoid(8))
   try {
     const output = await spawnPromise(_7z, ['l', filepath, '-slt', '-sccUTF-8', '-p123456'])
@@ -115,7 +121,7 @@ const getEhviewerDataFromArchive = async (filepath, TEMP_PATH) => {
     const targetEntry = pickEhviewerEntryName(pathlist)
     if (!targetEntry) return null
 
-    const extractedFilePath = await extractArchiveEntry(filepath, tempFolder, targetEntry)
+    const extractedFilePath = await extractArchiveEntry(filepath, tempFolder, targetEntry, options)
     const fileContent = await fs.promises.readFile(extractedFilePath)
     return readEhviewerBuffer(fileContent)
   } catch (error) {
