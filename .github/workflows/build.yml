@@ -1,0 +1,147 @@
+name: Build and test desktop and web
+on:
+  push:
+  pull_request:
+permissions:
+  contents: write
+jobs:
+  shared-core:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: 1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm run test:audit
+      - run: npm run build
+      - run: npm run build:web
+  desktop-package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm run build:desktop
+      - name: Electron startup smoke
+        shell: pwsh
+        run: node test/electron-startup-smoke.cjs "$env:RUNNER_TEMP\emm-startup-smoke"
+      - name: Electron AI smoke
+        shell: pwsh
+        run: npx electron test/electron-ai-smoke.cjs "$env:RUNNER_TEMP\emm-ai-smoke" packaged
+      - name: Build release installers
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: npx electron-builder --win nsis zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-unpacked
+          path: |
+            out/win-unpacked
+            out/*.exe
+            out/*.zip
+  web-image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: emm-web:test
+      - name: Verify Node-only server startup
+        shell: bash
+        run: |
+          docker run -d --name emm-web -p 8080:8080 -e WEB_AUTH_TOKEN=test-only-password emm-web:test
+          SMOKE_BASE_URL=http://127.0.0.1:8080 WEB_AUTH_TOKEN=test-only-password SMOKE_ATTEMPTS=30 SMOKE_INTERVAL_MS=2000 node scripts/docker-smoke.cjs
+          docker exec emm-web node -e "try { require.resolve('electron'); process.exit(1) } catch(e) { if(e.code !== 'MODULE_NOT_FOUND') throw e }"
+          docker exec emm-web /usr/bin/7zz i
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            image_tag="exhentai-manga-manager-web:${GITHUB_REF_NAME#v}"
+            docker tag emm-web:test "$image_tag"
+            docker save "$image_tag" | gzip > "exhentai-manga-manager-web-${GITHUB_REF_NAME#v}.tar.gz"
+          else
+            docker save emm-web:test | gzip > exhentai-manga-manager-web.tar.gz
+          fi
+      - name: Verify compose configuration
+        shell: bash
+        run: WEB_AUTH_TOKEN=test-only-password docker compose config --quiet
+      - if: always()
+        run: docker logs emm-web
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: web-image
+          path: exhentai-manga-manager-web*.tar.gz
+      - if: always()
+        run: docker rm -f emm-web || true
+  browser-smoke:
+    runs-on: ubuntu-latest
+    needs: shared-core
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm run build:web
+      - name: Start Vite browser test server
+        shell: bash
+        run: |
+          nohup npm run dev -- --host 127.0.0.1 --port 4173 > "$RUNNER_TEMP/emm-vite-browser.log" 2>&1 &
+      - name: Run browser smoke fixtures
+        run: node scripts/browser-smoke.cjs --base-url http://127.0.0.1:4173 --output "$RUNNER_TEMP/emm-browser"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-smoke-artifacts
+          path: |
+            ${{ runner.temp }}/emm-browser
+            ${{ runner.temp }}/emm-vite-browser.log
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [shared-core, desktop-package, web-image, browser-smoke]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm run build:web
+      - name: Package WebUI source
+        shell: bash
+        run: tar -czf "exhentai-manga-manager-web-${GITHUB_REF_NAME#v}.tar.gz" dist server modules scripts package.json package-lock.json Dockerfile docker-compose.yml .dockerignore
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-unpacked
+          path: release-assets/desktop
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-image
+          path: release-assets/web-image
+      - name: Collect release assets
+        shell: bash
+        run: |
+          mkdir -p release-assets/final
+          find release-assets/desktop -maxdepth 1 -type f \( -name '*.exe' -o -name '*.zip' \) -exec cp {} release-assets/final/ \;
+          cp "exhentai-manga-manager-web-${GITHUB_REF_NAME#v}.tar.gz" release-assets/final/
+          cp release-assets/web-image/*.tar.gz release-assets/final/
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/final/*

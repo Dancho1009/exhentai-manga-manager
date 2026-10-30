@@ -1,0 +1,26 @@
+services:
+  exhentai-manga-manager:
+    build: .
+    image: emm-reader-web-smoke:20261030-bookdetail-context1
+    restart: unless-stopped
+    ports:
+      - "${WEB_PORT:-8080}:8080"
+    environment:
+      APP_MODE: web
+      WEB_AUTH_TOKEN: ${WEB_AUTH_TOKEN:?Set WEB_AUTH_TOKEN in .env before starting}
+      DATA_DIR: /data
+      LIBRARY_DIR: /library
+      METADATA_PATH: /metadata/metadata.sqlite
+      QUARANTINE_DIR: /quarantine
+      READ_ONLY: ${READ_ONLY:-false}
+      ENABLE_LANRARAGI_COMPAT: ${ENABLE_LANRARAGI_COMPAT:-false}
+      LIBRARY_KEY: ${LIBRARY_KEY:-default}
+      CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY:-}
+      HOST: 0.0.0.0
+      PORT: 8080
+      TZ: Asia/Shanghai
+    volumes:
+      - ${DATA_DIR_HOST:-./data}:/data
+      - ${LIBRARY_DIR_HOST:-./library}:/library
+      - ${METADATA_DIR_HOST:-./metadata}:/metadata
+      - ${QUARANTINE_DIR_HOST:-./quarantine}:/quarantine
