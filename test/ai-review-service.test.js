@@ -245,6 +245,115 @@ test('one bad quote saves valid books and retries only the affected member withi
   assert.equal(fixture.calls.length, boundary)
 })
 
+test('an unknown normalization id preserves valid members and retries only the missing book', async t => {
+  const fixture = await fixtureFor(t, { count: 5, tracing: true, config: { normalizationBatchSize: 5, concurrency: 1 },
+    analyze: ({ payload }) => {
+      const response = responseFor(payload)
+      if (payload.task === 'normalize' && payload.books.length === 5) {
+        response.value.books[3].id = 'D'
+        response.value.books[3].evidenceRefs[0].bookId = 'D'
+      }
+      return response
+    } })
+  const state = await run(fixture.service, { task: 'discovery' })
+  const normalization = fixture.calls.filter(call => call.payload.task === 'normalize')
+  assert.deepEqual(normalization.map(call => call.payload.books.map(book => book.id)), [['a', 'b', 'c', 'd', 'e'], ['d']])
+  assert.equal(state.normalizationFirstPassSaved, 4)
+  assert.equal(state.normalizationRetrySaved, 1)
+  assert.equal(state.normalizationSucceeded, 5)
+  assert.equal(state.normalizationMissing, 0)
+  assert.equal(state.normalizationFailedBooks, 0)
+  assert.equal(state.normalizationRetryPending, 0)
+  assert.equal(state.partial, false)
+  const { batches } = await fixture.traceStore.snapshot({ runId: state.runId })
+  const parent = batches.find(batch => batch.batchId === 'normalize-1')
+  assert.equal(parent.returnedCount, 5)
+  assert.equal(parent.validatedCount, 4)
+  assert.equal(parent.savedCount, 4)
+  assert.equal(parent.effectiveSavedCount, 5)
+  assert.equal(parent.status, 'recovered')
+})
+
+test('a persistently unknown id stays unresolved and restart continues only that book', async t => {
+  let corrupt = true
+  const fixture = await fixtureFor(t, { count: 5, config: { normalizationBatchSize: 5, concurrency: 1 },
+    analyze: ({ payload }) => {
+      const response = responseFor(payload)
+      if (corrupt && payload.task === 'normalize') {
+        const book = response.value.books.find(book => book.id === 'd')
+        if (book) {
+          book.id = 'D'
+          book.evidenceRefs[0].bookId = 'D'
+        }
+      }
+      return response
+    } })
+  const first = await run(fixture.service, { task: 'discovery' })
+  assert.equal(first.normalizationSaved, 4)
+  assert.equal(first.normalizationMissing, 1)
+  assert.equal(first.partial, true)
+  assert.deepEqual(fixture.calls.filter(call => call.payload.task === 'normalize').map(call => call.payload.books.map(book => book.id)),
+    [['a', 'b', 'c', 'd', 'e'], ['d']])
+  assert.equal(fixture.calls.some(call => call.payload.task === 'dedupe'), false)
+  const cache = await AuditCache.open(path.join(fixture.root, 'audit'))
+  const missing = (await fixture.loadBooks()).find(book => book.id === 'd')
+  assert.equal(await cache.getAiResult(stableId('ai-semantic-v4', bookSnapshotKey(missing), AI_PROMPT_VERSION)), null)
+  await cache.close()
+  corrupt = false
+  const boundary = fixture.calls.length
+  const restarted = new AiReviewService(fixture.options)
+  await restarted.initialize()
+  t.after(() => restarted.interruptForExit())
+  const second = await run(restarted, { task: 'discovery' })
+  assert.equal(second.normalizationCached, 4)
+  assert.equal(second.normalizationRequested, 1)
+  assert.equal(second.normalizationSucceeded, 5)
+  assert.equal(second.partial, false)
+  assert.deepEqual(fixture.calls.slice(boundary).filter(call => call.payload.task === 'normalize').map(call => call.payload.books.map(book => book.id)), [['d']])
+})
+
+test('unknown-id recovery keeps pre-fix A semantic cache entries usable without rewriting them', async t => {
+  const fixture = await fixtureFor(t, { count: 7, config: { normalizationBatchSize: 5, concurrency: 1 },
+    analyze: ({ payload }) => {
+      const response = responseFor(payload)
+      if (payload.task === 'normalize' && payload.books.length === 5) {
+        const book = response.value.books.find(book => book.id === 'f')
+        book.id = 'F'
+        book.evidenceRefs[0].bookId = 'F'
+      }
+      return response
+    } })
+  const cached = (await fixture.loadBooks()).slice(0, 2).map(book => {
+    const snapshotKey = bookSnapshotKey(book)
+    return { key: stableId('ai-semantic-v4', snapshotKey, 6), value: {
+      kind: 'book-semantic', version: 3, snapshotKey, promptVersion: 6, rulesVersion: 5,
+      value: responseFor(buildRelationRequest({ task: 'normalize', books: [book], pairs: [] })).value.books[0],
+      source: { provider: 'chatgpt-account', model: 'gpt-6-luna', runId: 'pre-fix-A' }, createdAt: '2026-11-02T06:17:18.680Z'
+    } }
+  })
+  const cache = await AuditCache.open(path.join(fixture.root, 'audit'))
+  for (const entry of cached) await cache.putAiResult(entry.key, entry.value)
+  await cache.close()
+  const state = await run(fixture.service, { task: 'discovery' })
+  assert.equal(state.normalizationCached, 2)
+  assert.equal(state.normalizationRequested, 5)
+  assert.equal(state.normalizationSaved, 5)
+  assert.equal(state.partial, false)
+  assert.deepEqual(fixture.calls.filter(call => call.payload.task === 'normalize').map(call => call.payload.books.map(book => book.id)),
+    [['c', 'd', 'e', 'f', 'g'], ['f']])
+  const reopened = await AuditCache.open(path.join(fixture.root, 'audit'))
+  for (const entry of cached) assert.deepEqual(await reopened.getAiResult(entry.key), entry.value)
+  await reopened.close()
+  const boundary = fixture.calls.length
+  const restarted = new AiReviewService(fixture.options)
+  await restarted.initialize()
+  t.after(() => restarted.interruptForExit())
+  const resumed = await run(restarted, { task: 'discovery' })
+  assert.equal(resumed.normalizationCached, 7)
+  assert.equal(resumed.normalizationRequested, 0)
+  assert.equal(fixture.calls.slice(boundary).filter(call => call.payload.task === 'normalize').length, 0)
+})
+
 test('evidence validation failures split batches and use the repair prompt', async t => {
   const fixture = await fixtureFor(t, { count: 4, tracing: true, config: { normalizationBatchSize: 4, concurrency: 1 },
     analyze: ({ payload }) => {

@@ -377,9 +377,16 @@ class AiReviewService extends EventEmitter {
           try { value = validate(remaining, payload); break }
           catch (error) {
             const bookId = error.validation?.bookId
-            if (payload.task !== 'normalize' || error.code !== 'AI_RESULT_INVALID' ||
-                !payload.books.some(book => book.id === bookId) || !Array.isArray(remaining?.books) ||
-                !remaining.books.some(book => book.id === bookId)) throw error
+            if (payload.task !== 'normalize' || error.code !== 'AI_RESULT_INVALID' || !Array.isArray(remaining?.books)) throw error
+            if (error.validation.reason === 'UNKNOWN_BOOK' && bookId === undefined) {
+              // Discard the unrequested ID; the missing requested member will
+              // use the existing single-book retry without guessing its ID.
+              const unknownId = remaining.books.find(book => !payload.books.some(input => input.id === book.id)).id
+              remaining = { ...remaining, books: remaining.books.filter(book => book.id !== unknownId) }
+              returnedIds.delete(unknownId)
+              continue
+            }
+            if (!payload.books.some(book => book.id === bookId) || !remaining.books.some(book => book.id === bookId)) throw error
             rejectedBooks.push({ bookId, errorCode: publicError(error), errorDetail: publicErrorDetail(error, payload.books) })
             remaining = { ...remaining, books: remaining.books.filter(book => book.id !== bookId) }
           }
