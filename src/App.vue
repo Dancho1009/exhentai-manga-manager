@@ -1637,15 +1637,23 @@ export default defineComponent({
       }
       this.collectionList = await runtimeApi.library.getCollections()
 
-      // 创建查找映射表，避免重复遍历
-      const bookMap = new Map(bookList.flatMap(book => [[book.hash, book], [book.id, book]]))
+      // Keep hash references compatible, but resolve a hash only when it identifies one Manga.
+      const booksById = new Map(bookList.map(book => [String(book.id), book]))
+      const booksByHash = new Map()
+      bookList.forEach(book => {
+        if (!book.hash) return
+        if (!booksByHash.has(book.hash)) booksByHash.set(book.hash, [])
+        booksByHash.get(book.hash).push(book)
+      })
 
       _.forEach(this.collectionList, collection => {
         let collectBook = _.compact(collection.list.map(hash_id => {
-          return bookMap.get(hash_id)
+          const byId = booksById.get(String(hash_id))
+          if (byId) return byId
+          const matches = booksByHash.get(hash_id) || []
+          return matches.length === 1 ? matches[0] : null
         }))
         collectBook = _.flatten(collectBook)
-        collection.list = [...new Set(collectBook.map(book => book.hash))]
         collectBook.forEach(book => book.collectionHide = true)
         const date = _.last(_.compact(_.sortBy(collectBook.map(book => book.date))))
         const posted = _.last(_.compact(_.sortBy(collectBook.map(book => book.posted))))
@@ -1686,7 +1694,10 @@ export default defineComponent({
       this.closeBookCoverPreview()
       this.drawerVisibleCollection = true
       this.openCollectionBookList = _.compact(_.flatten(collection.list.map(hash_id => {
-        return _.filter(this.bookList, book => book.id === hash_id || book.hash === hash_id)
+        const byId = this.bookList.find(book => String(book.id) === String(hash_id))
+        if (byId) return [byId]
+        const matches = this.bookList.filter(book => book.hash === hash_id)
+        return matches.length === 1 ? matches : []
       })))
       this.openCollectionTitle = collection.title
       this.$refs.EditViewRef.selectCollection = collection.id

@@ -10,6 +10,24 @@ const createLanraragiRouter = runtime => {
   const router = express.Router()
   const sessions = new Map()
   const getBooks = () => runtime.books.getEffectiveBooks()
+  const selectBook = (books, hash, request) => {
+    const matches = books.filter(item => item.hash === hash)
+    if (matches.length === 0) return { book: null, ambiguous: false }
+    const mangaId = first(request.query.mangaId)
+    if (matches.length > 1 && !mangaId) return { book: null, ambiguous: true }
+    return { book: matches.find(item => !mangaId || String(item.id) === String(mangaId)) || null, ambiguous: false }
+  }
+  const sendSelectedBook = (response, selection, missingMessage = 'Manga not found') => {
+    if (selection.ambiguous) {
+      response.status(409).send('Manga hash is ambiguous; mangaId is required')
+      return false
+    }
+    if (!selection.book) {
+      response.status(404).send(missingMessage)
+      return false
+    }
+    return true
+  }
   const formatTags = tags => Object.entries(tags && typeof tags === 'object' ? tags : {})
     .flatMap(([namespace, values]) => (Array.isArray(values) ? values : [values]).filter(Boolean).map(value => `${namespace}:${value}`))
     .join(',')
@@ -60,40 +78,49 @@ const createLanraragiRouter = runtime => {
       recordsFiltered: data.length, recordsTotal: books.length })
   }))
   router.get('/archives/:hash/metadata', asyncRoute(async (request, response) => {
-    const book = (await getBooks()).find(item => item.hash === request.params.hash)
-    if (!book) return response.status(404).send('Manga not found')
+    const selection = selectBook(await getBooks(), request.params.hash, request)
+    if (!sendSelectedBook(response, selection)) return
+    const book = selection.book
     response.json(toArchive(book))
   }))
   router.delete('/archives/:hash/isnew', (_request, response) => response.status(204).end())
   router.get('/archives/:hash/thumbnail', asyncRoute(async (request, response) => {
-    const book = (await getBooks()).find(item => item.hash === request.params.hash)
-    if (!book?.coverPath) return response.status(404).send('Cover not found')
+    const selection = selectBook(await getBooks(), request.params.hash, request)
+    if (!sendSelectedBook(response, selection, 'Cover not found')) return
+    const book = selection.book
+    if (!book.coverPath) return response.status(404).send('Cover not found')
     response.sendFile(path.resolve(book.coverPath))
   }))
   router.get('/archives/:hash/files', asyncRoute(async (request, response) => {
-    const book = (await getBooks()).find(item => item.hash === request.params.hash)
-    if (!book) return response.status(404).send('Manga not found')
+    const selection = selectBook(await getBooks(), request.params.hash, request)
+    if (!sendSelectedBook(response, selection)) return
+    const book = selection.book
     const reader = await runtime.library.reader({ bookId: book.id, ownerId: 'lanraragi' })
-    sessions.set(book.hash, reader.images)
-    response.json({ job: Date.now(), pages: reader.images.map((_image, index) => `/api/archives/${book.hash}/page?path=${index + 1}`) })
+    const sessionKey = `${book.hash}:${book.id}`
+    sessions.set(sessionKey, reader.images)
+    response.json({ job: Date.now(), pages: reader.images.map((_image, index) => `/api/archives/${book.hash}/page?path=${index + 1}&mangaId=${encodeURIComponent(book.id)}`) })
   }))
   router.get('/archives/:hash/page', asyncRoute(async (request, response) => {
     const page = Number.parseInt(first(request.query.path), 10)
     if (!Number.isInteger(page) || page < 1) return response.status(400).send('Invalid page number')
-    let images = sessions.get(request.params.hash)
+    const selection = selectBook(await getBooks(), request.params.hash, request)
+    if (!sendSelectedBook(response, selection, 'File not found')) return
+    const book = selection.book
+    const sessionKey = `${book.hash}:${book.id}`
+    let images = sessions.get(sessionKey)
     if (!images) {
-      const book = (await getBooks()).find(item => item.hash === request.params.hash)
-      if (!book) return response.status(404).send('File not found')
       images = (await runtime.library.reader({ bookId: book.id, ownerId: 'lanraragi' })).images
-      sessions.set(book.hash, images)
+      sessions.set(sessionKey, images)
     }
     const image = images[page - 1]
     if (!image?.filepath) return response.status(404).send('Image not found')
     response.sendFile(fileURLToPath(image.filepath))
   }))
   router.get('/reader', asyncRoute(async (request, response) => {
-    const book = (await getBooks()).find(item => item.hash === request.query.id)
-    if (!book?.url) return response.status(404).send('Manga not found')
+    const selection = selectBook(await getBooks(), request.query.id, request)
+    if (!sendSelectedBook(response, selection)) return
+    const book = selection.book
+    if (!book.url) return response.status(404).send('Manga not found')
     response.redirect(book.url.replace('exhentai', 'e-hentai'))
   }))
   return router

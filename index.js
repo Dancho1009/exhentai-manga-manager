@@ -1103,6 +1103,30 @@ const createBookFromCoverData = (filepath, type, coverData) => {
 
 
 // library and metadata
+const selectLANManga = (list, hash, mangaId) => {
+  const matches = list.filter(item => item.hash === hash)
+  if (matches.length > 1 && !mangaId) return { book: null, ambiguous: true }
+  return { book: matches.find(item => !mangaId || String(item.id) === String(mangaId)) || null, ambiguous: false }
+}
+
+const findLANManga = async (hash, mangaId) => {
+  const matches = await Manga.findAll({ where: { hash }, raw: true })
+  if (matches.length > 1 && !mangaId) return { book: null, ambiguous: true }
+  return { book: matches.find(item => !mangaId || String(item.id) === String(mangaId)) || null, ambiguous: false }
+}
+
+const sendLANManga = (res, selection, missingMessage = 'Manga not found') => {
+  if (selection.ambiguous) {
+    res.status(409).send('Manga hash is ambiguous; mangaId is required')
+    return false
+  }
+  if (!selection.book) {
+    res.status(404).send(missingMessage)
+    return false
+  }
+  return true
+}
+
 const handleLoadBookList = async scan => {
   if (scan) {
     sendMessageToWebContents('Start loading library')
@@ -2355,11 +2379,9 @@ LANBrowsing.get('/api/archives/:hash/metadata', async (req, res) => {
     const mangaHash = req.params.hash
 
     if (_.isEmpty(mangas)) mangas = await loadBookListFromDatabase()
-    const manga = mangas.find(manga => manga.hash === mangaHash)
-
-    if (!manga) {
-      return res.status(404).send('Manga not found')
-    }
+    const selection = selectLANManga(mangas, mangaHash, getQueryValue(req.query.mangaId))
+    if (!sendLANManga(res, selection)) return
+    const manga = selection.book
 
     res.json(mangaToLANraragiArchive(manga))
   } catch (error) {
@@ -2374,10 +2396,10 @@ LANBrowsing.delete('/api/archives/:hash/isnew', async (req, res) => {
 // 处理封面图片请求
 LANBrowsing.get('/api/archives/:hash/thumbnail', async (req, res) => {
   const hash = req.params.hash
-  const manga = await Manga.findOne({where: {hash: hash}})
-  if (!manga || !manga.coverPath) {
-    return res.status(404).send('Cover not found')
-  }
+  const selection = await findLANManga(hash, getQueryValue(req.query.mangaId))
+  if (!sendLANManga(res, selection, 'Cover not found')) return
+  const manga = selection.book
+  if (!manga.coverPath) return res.status(404).send('Cover not found')
   const coverFilePath = path.join(staticFilePath, path.basename(manga.coverPath))
   await fs.promises.copyFile(manga.coverPath, coverFilePath)
   if (fs.existsSync(coverFilePath)) {
@@ -2389,6 +2411,7 @@ LANBrowsing.get('/api/archives/:hash/thumbnail', async (req, res) => {
 
 let existBook = {
   hash: null,
+  mangaId: null,
   imageList: []
 }
 const lanViewerPath = path.join(VIEWER_PATH, 'lan')
@@ -2397,13 +2420,9 @@ const lanViewerPath = path.join(VIEWER_PATH, 'lan')
 LANBrowsing.get('/api/archives/:hash/files', async (req, res) => {
   try {
     const mangaHash = req.params.hash
-
-    // 从数据库找到对应的漫画
-    const manga = await Manga.findOne({where: {hash: mangaHash}})
-
-    if (!manga) {
-      return res.status(404).send('Manga not found')
-    }
+    const selection = await findLANManga(mangaHash, getQueryValue(req.query.mangaId))
+    if (!sendLANManga(res, selection)) return
+    const manga = selection.book
 
     await clearFolder(lanViewerPath)
     await clearFolder(staticFilePath)
@@ -2411,12 +2430,13 @@ LANBrowsing.get('/api/archives/:hash/files', async (req, res) => {
 
     existBook = {
       hash: manga.hash,
+      mangaId: manga.id,
       imageList: imageList.map(p => p.absolutePath)
     }
     // 构造响应数据
     const responseFiles = {
       job: Date.now(), // 示例中的 job 可以是一个随机数或时间戳
-      pages: imageList.map((file, index) => `/api/archives/${manga.hash}/page?path=${index + 1}`)
+      pages: imageList.map((file, index) => `/api/archives/${manga.hash}/page?path=${index + 1}&mangaId=${encodeURIComponent(manga.id)}`)
     }
 
     res.json(responseFiles)
@@ -2433,15 +2453,15 @@ LANBrowsing.get('/api/archives/:hash/page', async (req, res) => {
     return res.status(400).send('Invalid page number')
   }
 
-  const manga = await Manga.findOne({where: {hash: hash}})
-  if (!manga || !manga.filepath) {
-    return res.status(404).send('File not found')
-  }
+  const selection = await findLANManga(hash, getQueryValue(req.query.mangaId))
+  if (!sendLANManga(res, selection, 'File not found')) return
+  const manga = selection.book
+  if (!manga.filepath) return res.status(404).send('File not found')
 
   // 获取章节图片列表
   try {
     let imageList
-    if (manga.hash === existBook.hash) {
+    if (manga.hash === existBook.hash && String(manga.id) === String(existBook.mangaId)) {
       imageList = existBook.imageList
     } else {
       await clearFolder(lanViewerPath)
@@ -2449,6 +2469,7 @@ LANBrowsing.get('/api/archives/:hash/page', async (req, res) => {
       imageList = await getImageListByBook(manga.filepath, manga.type, lanViewerPath, { sevenZipPath: desktopRuntime.paths.sevenZipPath })
       imageList = imageList.map(p => p.absolutePath)
       existBook.hash = manga.hash
+      existBook.mangaId = manga.id
       existBook.imageList = imageList
     }
     const imageFilePath = imageList[page - 1]
@@ -2476,7 +2497,9 @@ LANBrowsing.get('/api/archives/:hash/page', async (req, res) => {
 // 处理webview请求
 LANBrowsing.get('/reader', async (req, res) => {
   const id = req.query.id
-  const manga = await Manga.findOne({where: {hash: id}})
+  const selection = await findLANManga(id, getQueryValue(req.query.mangaId))
+  if (!sendLANManga(res, selection)) return
+  const manga = selection.book
 
   // 重定向至manga.url
   if (manga && manga.url) {
