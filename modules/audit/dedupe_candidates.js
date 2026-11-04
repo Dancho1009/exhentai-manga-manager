@@ -105,9 +105,9 @@ const keeper = members => {
 const buildDuplicateClassification = (wrappedBooks, { semanticPairs = [], coveragePairs = [] } = {}) => {
   const candidates = collectDuplicateCandidates(wrappedBooks)
   const byId = new Map(wrappedBooks.map(item => [String(item.raw.id), item]))
-  for (const { leftId, rightId } of semanticPairs) {
+  for (const { leftId, rightId, relation } of semanticPairs) {
     const left = byId.get(String(leftId)), right = byId.get(String(rightId))
-    if (left && right && left !== right) candidates.push({ kind: 'ai-semantic', items: [left, right] })
+    if (left && right && left !== right) candidates.push({ kind: 'ai-semantic', relation, items: [left, right] })
   }
   const parent = new Map(wrappedBooks.map(item => [String(item.raw.id), String(item.raw.id)]))
   const find = id => { const p = parent.get(id); if (p !== id) parent.set(id, find(p)); return parent.get(id) }
@@ -119,7 +119,7 @@ const buildDuplicateClassification = (wrappedBooks, { semanticPairs = [], covera
       left.inspection.imageSignature && left.inspection.imageSignature === right.inspection.imageSignature &&
       left.inspection.ancillarySignature === right.inspection.ancillarySignature &&
       (!contentProof(left.inspection) || contentProof(left.inspection) === contentProof(right.inspection)))
-  const addCoverage = (left, right, scope, source) => {
+  const addCoverage = (left, right, scope, source, aiRelation = null) => {
     const [a, b] = String(left.raw.id) < String(right.raw.id) ? [left, right] : [right, left]
     const key = pairKey(left, right)
     const normalized = a === left ? scope : scope === 'left_contains_right' ? 'right_contains_left'
@@ -132,10 +132,12 @@ const buildDuplicateClassification = (wrappedBooks, { semanticPairs = [], covera
     const declaredRelation = ['left_contains_right', 'right_contains_left', 'overlap'].includes(localScope) ? localScope : normalized
     const contentRelation = contentRelationOf(comparison)
     const previous = coverage.get(key)
+    const aiRelations = [...new Set([...(previous?.aiRelations || []), ...(aiRelation ? [aiRelation] : [])])]
     coverage.set(key, { leftId: String(a.raw.id), rightId: String(b.raw.id),
-      leftTitle: a.effective.title || a.raw.title || String(a.raw.id), rightTitle: b.effective.title || b.raw.title || String(b.raw.id),
+      leftTitle: a.effective.title || String(a.raw.id), rightTitle: b.effective.title || String(b.raw.id),
       relation: declaredRelation, declaredRelation, contentRelation, category: 'coverage',
       sources: [...new Set([...(previous?.sources || []), source])],
+      ...(aiRelations.length ? { aiRelations } : {}),
       metadataConflict: Boolean(previous?.metadataConflict || pageScope && ['left_contains_right', 'right_contains_left'].includes(localScope) && pageScope !== localScope),
       verified: comparison?.verified || false, matchedPages: comparison?.matchedCount || 0,
       leftPages: comparison?.leftPageCount || 0, rightPages: comparison?.rightPageCount || 0,
@@ -167,7 +169,7 @@ const buildDuplicateClassification = (wrappedBooks, { semanticPairs = [], covera
       }
       if (!exact && scope === 'disjoint' && bucket.kind !== 'database-path') continue
       if (exact && !['equal', 'unknown'].includes(scope)) metadataConflicts.add(pairKey(left, right))
-      candidateEdges.push({ kind: bucket.kind, items: [left, right] })
+      candidateEdges.push({ kind: bucket.kind, relation: bucket.relation || null, items: [left, right] })
     }
   }
   for (const pair of coveragePairs) {
@@ -175,7 +177,7 @@ const buildDuplicateClassification = (wrappedBooks, { semanticPairs = [], covera
     if (!left || !right || left === right) continue
     const scope = { same_work_left_contains_right: 'left_contains_right', same_work_right_contains_left: 'right_contains_left',
       same_work_partial_overlap: 'overlap' }[pair.relation]
-    if (scope && !exactProof(left, right)) addCoverage(left, right, scope, 'ai-semantic')
+    if (scope && !exactProof(left, right)) addCoverage(left, right, scope, 'ai-semantic', pair.relation)
   }
   const sameWholeBook = (left, right) => {
     if (exactProof(left, right) || normalizePath(left.raw.filepath) === normalizePath(right.raw.filepath)) return true
@@ -206,7 +208,7 @@ const buildDuplicateClassification = (wrappedBooks, { semanticPairs = [], covera
   const rememberPair = edge => {
     if (distinctWholeIssues(...edge.items)) return
     const key = pairKey(...edge.items)
-    if (!pairCandidates.has(key)) pairCandidates.set(key, { items: edge.items })
+    if (!pairCandidates.has(key)) pairCandidates.set(key, { items: edge.items, aiRelation: edge.relation || null })
   }
   candidateEdges.sort((a, b) => Number(exactProof(...b.items)) - Number(exactProof(...a.items)) ||
     Number(bookCoverageRelation(...b.items.map(item => item.semantic || {})) === 'equal') -
@@ -254,13 +256,20 @@ const buildDuplicateClassification = (wrappedBooks, { semanticPairs = [], covera
       const previous = direct.get(key)
       if (previous) {
         previous.sources = [...new Set([...previous.sources, edge.kind])]
+        if (edge.relation) previous.aiRelation = edge.relation
+        if (edge.relation === 'same_work_different_edition') previous.versionEvidenceUncertain = Boolean(
+          Boolean(a.semantic?.versions?.length) !== Boolean(b.semantic?.versions?.length))
         continue
       }
       const comparison = a.inspection && b.inspection ? compareBookEvidence(a.inspection, b.inspection) : null
       const declaredRelation = bookCoverageRelation(a.semantic || {}, b.semantic || {})
+      const versionEvidenceUncertain = edge.relation === 'same_work_different_edition' &&
+        Boolean(a.semantic?.versions?.length) !== Boolean(b.semantic?.versions?.length)
       direct.set(key, { leftId, rightId,
-        leftTitle: a.effective.title || a.raw.title || leftId, rightTitle: b.effective.title || b.raw.title || rightId,
+        leftTitle: a.effective.title || leftId, rightTitle: b.effective.title || rightId,
         relation: declaredRelation, declaredRelation, contentRelation: contentRelationOf(comparison), category: 'duplicate',
+        ...(edge.relation ? { aiRelation: edge.relation } : {}),
+        ...(versionEvidenceUncertain ? { versionEvidenceUncertain: true } : {}),
         sources: [edge.kind], metadataConflict: metadataConflicts.has(key), verified: comparison?.verified || false,
         matchedPages: comparison?.matchedCount || 0, leftPages: comparison?.leftPageCount || 0, rightPages: comparison?.rightPageCount || 0,
         leftUniquePages: comparison?.onlyLeft.length ?? null, rightUniquePages: comparison?.onlyRight.length ?? null,
@@ -302,8 +311,8 @@ const buildDuplicateClassification = (wrappedBooks, { semanticPairs = [], covera
     const eligible = classes.some(item => item.eligible)
     const potentialBytes = classes.filter(item => item.eligible).reduce((sum, group) => sum + items.filter(item => group.memberIds.includes(item.id) && item.id !== group.suggestedKeepId).reduce((bytes, item) => bytes + Number(item.transferBytes || 0), 0), 0)
     const evidenceRevision = stableId(DEDUPE_REPORT_RULES_VERSION, items.map(item => [item.id, item.libraryKey || 'default', item.relativePath || item.filepath, item.archiveSha256, item.contentProof, item.folderFingerprint, item.size, item.mtimeMs, item.sourceEvidence.fingerprint, item.metadataFingerprint, item.nestedBookIds.slice().sort()]),
-      relations.map(({ leftId, rightId, declaredRelation, contentRelation, matchedPages, leftPages, rightPages, sources }) =>
-        [leftId, rightId, declaredRelation, contentRelation, matchedPages, leftPages, rightPages, sources]))
+      relations.map(({ leftId, rightId, declaredRelation, contentRelation, aiRelation, versionEvidenceUncertain, matchedPages, leftPages, rightPages, sources, aiRelations }) =>
+        [leftId, rightId, declaredRelation, contentRelation, aiRelation, versionEvidenceUncertain, aiRelations, matchedPages, leftPages, rightPages, sources]))
     groups.push({ id: stableId(component.reviewShape === 'whole-book' ? 'dedupe-group' : 'dedupe-pair', items.map(item => item.id).sort()),
       reviewShape: component.reviewShape, kind, eligible, actionable: true,
       severity: eligible ? 'medium' : 'high', items, equivalenceClasses: classes, reasons, relations, evidenceRevision,

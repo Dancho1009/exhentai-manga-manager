@@ -22,6 +22,21 @@ test('AI discovery requests overlapping and contained chapters but skips disjoin
   assert.ok(!ids(found).some(pair => pair.join(':') === 'a:c'))
 })
 
+test('neutral part coverage recalls collection containment and excludes disjoint bare parts', () => {
+  const collection = book('collection', '异世界精灵发情的魔眼 1-6 + 5.5 总集编')
+  const chapter = book('chapter', '异世界精灵发情的魔眼5〜时间停止编〜')
+  const part11 = book('part11', 'ボクの理想の异世界生活 11 [中国翻译]')
+  const part5 = book('part5', 'ボクの理想の异世界生活 5 [中国翻译]')
+  const contained = collectSemanticCandidates([collection, chapter])
+  assert.deepEqual(ids(contained), [['chapter', 'collection']])
+  assert.ok(contained.pairs[0].reasons.includes('work-part-containment'))
+  assert.deepEqual(ids(collectSemanticCandidates([part11, part5])), [])
+  assert.deepEqual(ids(collectSemanticCandidates([
+    { ...part11, aiSemantic: { workTitle: 'ボクの理想の异世界生活', partCoverage: null } },
+    { ...part5, aiSemantic: { workTitle: 'ボクの理想の异世界生活', partCoverage: null } }
+  ])), [])
+})
+
 test('bilingual aliases and normalized creator/work names recall across scripts', () => {
   const books = [book('a', '[Alice] Moon Flower 第1話 | 月花 第1話', { tags: { artist: ['Alice'] } }),
     book('b', '[アリス] 月花 Ch.1', { tags: { artist: ['アリス'] } })]

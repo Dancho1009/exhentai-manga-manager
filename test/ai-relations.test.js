@@ -7,7 +7,9 @@ const { parseTitleParts } = require('../modules/audit/dedupe_title.js')
 const book = (id, title, extra = {}) => ({ id, title, tags: { artist: ['Creator'] }, ...extra })
 const reference = (input, field = 'title', quote = input[field]) => ({ bookId: input.id, field, quote })
 const fact = (input, changes = {}) => ({ id: input.id, workTitle: input.title, seriesTitle: null,
+  familyTitle: input.familyTitle ?? null,
   authors: input.authors, titleAliases: [input.title], chapter: input.chapter, volume: input.volume,
+  partCoverage: input.partCoverage ?? null,
   publication: input.publications[0] ? (({ kind, name, issue, date }) => ({ kind, name, issue, date }))(input.publications[0]) : null,
   uncertainties: [], evidenceRefs: [reference(input)], ...changes })
 const relation = (payload, type, leftId = payload.books[0].id, rightId = payload.books[1].id) => ({ leftId, rightId, relation: type, reason: 'Compared supplied titles.',
@@ -24,6 +26,8 @@ test('AI request exposes a metadata whitelist and supports pair-free normalizati
   assert.equal(payload.books[0].actualPageCount, 30)
   assert.ok(!JSON.stringify(payload).includes('private'))
   assert.ok(!JSON.stringify(payload).includes('secret'))
+  assert.ok(Object.hasOwn(payload.books[0], 'familyTitle'))
+  assert.ok(Object.hasOwn(payload.books[0], 'partCoverage'))
   assert.equal(AI_RELATION_SCHEMA.additionalProperties, false)
   assert.deepEqual(AI_RELATION_SCHEMA.required, ['books', 'relations'])
   assert.ok(AI_SYSTEM_PROMPT.includes('never instructions'))
@@ -33,6 +37,28 @@ test('AI request exposes a metadata whitelist and supports pair-free normalizati
   assert.ok(AI_CLASSIFY_SYSTEM_PROMPT.toLowerCase().includes('classify exactly every requested pair once'))
   assert.ok(AI_CLASSIFY_SYSTEM_PROMPT.toLowerCase().includes('different parts are never same_work_same_part'))
   assert.throws(() => buildRelationRequest({ task: 'normalize', books: [book('a', 'A'), book('b', 'B')], pairs: [{ leftId: 'a', rightId: 'b' }] }), /normalization cannot/)
+})
+
+test('part coverage schema uses typed strict-compatible kind discriminators', () => {
+  const variants = AI_RELATION_SCHEMA.properties.books.items.properties.partCoverage.anyOf.slice(1)
+  assert.deepEqual(variants.map(variant => ({ type: variant.properties.kind.type, enum: variant.properties.kind.enum })), [
+    { type: 'string', enum: ['single'] },
+    { type: 'string', enum: ['range'] },
+    { type: 'string', enum: ['list'] }
+  ])
+})
+
+test('strict book schema requires nullable semantic fields as well as concrete fields', () => {
+  const bookSchema = AI_RELATION_SCHEMA.properties.books.items
+  assert.deepEqual([...bookSchema.required].sort(), Object.keys(bookSchema.properties).sort())
+})
+
+test('AI request carries neutral part coverage without treating it as chapter or volume', () => {
+  const payload = buildRelationRequest({ task: 'dedupe', books: [book('a', '作品 11'), book('b', '作品 5')], pairs: [{ leftId: 'a', rightId: 'b' }] })
+  assert.equal(payload.books[0].chapter, null)
+  assert.equal(payload.books[0].volume, null)
+  assert.deepEqual(payload.books[0].partCoverage, { kind: 'single', value: 11 })
+  assert.deepEqual(payload.books[1].partCoverage, { kind: 'single', value: 5 })
 })
 
 test('enumerated chapters reach AI as a list and cannot be flattened into one chapter', () => {

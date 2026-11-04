@@ -299,7 +299,7 @@ const createAppService = (options = {}) => {
     const requestedPairs = Array.isArray(request.semanticPairs)
       ? request.semanticPairs
         .filter(pair => pair && pair.leftId != null && pair.rightId != null && String(pair.leftId) !== String(pair.rightId))
-        .map(pair => ({ leftId: String(pair.leftId), rightId: String(pair.rightId) }))
+        .map(pair => ({ leftId: String(pair.leftId), rightId: String(pair.rightId), ...(pair.relation ? { relation: String(pair.relation) } : {}) }))
       : request.aiRunId ? await aiReviewService.getValidCandidatePairs({ runId: String(request.aiRunId) }) : []
     const coveragePairs = Array.isArray(request.coveragePairs)
       ? request.coveragePairs.filter(pair => pair && pair.leftId != null && pair.rightId != null && String(pair.leftId) !== String(pair.rightId))

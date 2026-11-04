@@ -476,7 +476,13 @@
       "mode_shared-move": "Another selected record moves this shared file once",
       "collection_remap": "Map collection reference to keeper",
       "collection_remove": "Remove this book's collection reference; keeper state stays",
-      "reason_ai-semantic": "AI-discovered semantic relationship"
+      "reason_ai-semantic": "AI-discovered semantic relationship",
+      "relation_same_work_same_part": "Same work and part",
+      "relation_same_work_different_edition": "Same work, different edition",
+      "relation_same_work_left_contains_right": "Left work contains right part",
+      "relation_same_work_right_contains_left": "Right work contains left part",
+      "relation_same_work_partial_overlap": "Partial overlap in the same work",
+      "versionEvidenceUncertain": "Incomplete edition evidence; human review required"
     },
     "title": "Library Anomaly Check and Deduplication",
     "onlineScopeConflicts": "Conflicts",

@@ -701,7 +701,7 @@ class AiReviewService extends EventEmitter {
     const seen = new Set()
     return (await this.getResults({ task: 'discovery' })).filter(result => !result.stale && result.status === 'completed' && (!runId || result.runId === runId))
       .flatMap(result => result.relations.filter(relation => ['same_work_same_part', 'same_work_different_edition'].includes(relation.relation)))
-      .map(({ leftId, rightId }) => ({ leftId, rightId }))
+      .map(({ leftId, rightId, relation }) => ({ leftId, rightId, relation }))
       .filter(pair => {
         const key = JSON.stringify([pair.leftId, pair.rightId].sort())
         if (seen.has(key)) return false

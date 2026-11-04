@@ -10,7 +10,7 @@ const { AiReviewService } = require('../modules/audit/ai_review_service.js')
 const { loadAiBooks, bookSnapshotKey, legacyBookSnapshotKey } = require('../modules/audit/ai_snapshot.js')
 const { LibraryTaskCoordinator } = require('../modules/audit/task_coordinator.js')
 const { DEFAULT_AI_CONFIG, createAiService } = require('../modules/ai_service.js')
-const { AI_PROMPT_VERSION } = require('../modules/audit/ai_relation_contract.js')
+const { AI_PROMPT_VERSION, buildRelationRequest } = require('../modules/audit/ai_relation_contract.js')
 const { DEDUPE_RULES_VERSION } = require('../modules/audit/dedupe_title.js')
 const { createAiLogger } = require('../modules/ai_logger.js')
 const { AiTraceStore } = require('../modules/ai_trace_store.js')
@@ -26,8 +26,8 @@ const deferred = () => {
 const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds))
 const responseFor = (payload, relation = 'same_work_same_part') => {
   const books = payload.books.map(book => ({
-      id: book.id, workTitle: 'Fixture edition', seriesTitle: null, authors: book.authors,
-      titleAliases: [], chapter: null, volume: null, publication: null, uncertainties: [],
+      id: book.id, workTitle: 'Fixture edition', seriesTitle: null, familyTitle: null, authors: book.authors,
+      titleAliases: [], chapter: null, volume: null, partCoverage: null, publication: null, uncertainties: [],
       evidenceRefs: [{ bookId: book.id, field: 'title', quote: book.title }]
     }))
   const relations = payload.pairs.map(pair => ({ leftId: pair.leftId, rightId: pair.rightId, relation, reason: 'Fixture semantic relationship.' }))
@@ -84,6 +84,26 @@ test('full-library AI sends contained chapters to coverage results rather than d
   assert.deepEqual(await fixture.service.getValidCandidatePairs({ runId: state.runId }), [])
   assert.deepEqual(await fixture.service.getValidCoveragePairs({ runId: state.runId }),
     [{ leftId: 'a', rightId: 'b', relation: 'same_work_left_contains_right' }])
+})
+
+test('AI same-work edition candidates retain their relation for human review', async t => {
+  const fixture = await fixtureFor(t, { count: 2, analyze: ({ payload }) => {
+    const response = responseFor(payload, 'same_work_different_edition')
+    return response
+  } })
+  const state = await run(fixture.service, { task: 'discovery' })
+  assert.equal(state.status, 'completed')
+  assert.deepEqual(await fixture.service.getValidCandidatePairs({ runId: state.runId }), [
+    { leftId: 'a', rightId: 'b', relation: 'same_work_different_edition' }
+  ])
+})
+
+test('AI unknown neutral coverage does not erase local disjoint bare parts', async t => {
+  const fixture = await fixtureFor(t, { count: 2, titles: ['ボクの理想の异世界生活 11 [中国翻译]', 'ボクの理想の异世界生活 5 [中国翻译]'] })
+  const state = await run(fixture.service, { task: 'discovery' })
+  assert.equal(state.status, 'completed')
+  assert.equal(state.candidateCount, 0)
+  assert.equal(fixture.calls.filter(call => call.payload.task === 'dedupe').length, 0)
 })
 
 test('starting after terminal state waits for the previous run final save instead of reporting already running', async t => {
@@ -504,7 +524,7 @@ test('library discovery joins supported work aliases across normalization batche
   assert.deepEqual(classification[0].payload.pairs.map(({ leftId, rightId }) => [leftId, rightId]), [['a', 'i']])
   assert.ok(!classification[0].systemPrompt.includes('TASK normalize'))
   assert.equal(first.normalizationSucceeded, 9)
-  assert.deepEqual(await fixture.service.getValidCandidatePairs({ runId: first.runId }), [{ leftId: 'a', rightId: 'i' }])
+  assert.deepEqual(await fixture.service.getValidCandidatePairs({ runId: first.runId }), [{ leftId: 'a', rightId: 'i', relation: 'same_work_same_part' }])
 
   const callCount = fixture.calls.length
   const second = await run(fixture.service, { task: 'discovery' })
@@ -749,7 +769,7 @@ test('AI discovery exports only fresh same-work advice from all six relationship
     await assert.rejects(fixture.service.getCandidatePairs([byRelation.get(type).id]), /AI_CANDIDATES_MISSING/)
   }
   assert.deepEqual(await fixture.service.getValidCandidatePairs({ runId: state.runId }), [
-    { leftId: 'b', rightId: 'c' }, { leftId: 'b', rightId: 'd' }
+    { leftId: 'b', rightId: 'c', relation: 'same_work_same_part' }, { leftId: 'b', rightId: 'd', relation: 'same_work_different_edition' }
   ])
   const sameWork = byRelation.get('same_work_same_part')
   assert.deepEqual(await fixture.service.getCandidatePairs([sameWork.id]), [{ leftId: 'b', rightId: 'c' }])

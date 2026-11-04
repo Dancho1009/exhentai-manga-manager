@@ -27,24 +27,32 @@ const describe = book => {
     : [...(semantic.publications || []), ...parts.flatMap(part => part.publications || [])]
   const wholeIssues = publications.filter(item => item.kind === 'whole-issue')
   const authors = distinct([...list(semantic.artists), ...list(tags.artist), ...list(tags.group), ...parts.map(part => part.creator), ...list(inferred.authors)].map(normalizeTitle))
-  const rawTitles = distinct(parts.flatMap(part => titleVariants(part.body + (part.qualifiers || []).map(value => `(${value})`).join(''))))
+  const rawTitles = distinct(parts.flatMap(part => [part.familyTitle, part.body + (part.qualifiers || []).map(value => `(${value})`).join('')].flatMap(titleVariants)))
   const aiTitles = distinct([
+    inferred.familyTitle,
     ...titleVariants(inferred.workTitle),
     // Aliases may retain the original chapter suffix. Keep the exact alias
     // and a supplemental local retrieval variant; neither supplies ordinals.
-    ...list(inferred.titleAliases).flatMap(value => [...titleVariants(value), ...titleVariants(parseTitleParts(value).body)])
+    ...list(inferred.titleAliases).flatMap(value => {
+      const parsed = parseTitleParts(value)
+      return [...titleVariants(value), ...titleVariants(parsed.familyTitle), ...titleVariants(parsed.body)]
+    })
   ])
   const effectiveCoverage = field => {
     if (wholeIssues.length) return null
-    const local = semantic[`${field}Coverage`] || parts.map(part => part[`${field}Coverage`]).find(Boolean)
+    const local = field === 'part'
+      ? semantic.partCoverage || parts.map(part => part.partCoverage).find(Boolean)
+      : semantic[`${field}Coverage`] || parts.map(part => part[`${field}Coverage`]).find(Boolean)
     if (local?.kind === 'list') return local
+    if (field === 'part') return inferred.partCoverage || local || null
     return Object.hasOwn(inferred, field) ? ordinalCoverage(inferred[field]) : local || null
   }
   return { id: String(book.id), authors, rawTitles, aiTitles,
+    familyTitle: inferred.familyTitle || semantic.familyTitle || parts.find(part => part.familyTitle)?.familyTitle || null,
     seriesTitles: distinct([inferred.seriesTitle].filter(Boolean).flatMap(titleVariants)),
     chapter: wholeIssues.length ? null : Object.hasOwn(inferred, 'chapter') ? inferred.chapter : semantic.chapter || oneOrdinal(parts, 'chapter') || null,
     volume: wholeIssues.length ? null : Object.hasOwn(inferred, 'volume') ? inferred.volume : semantic.volume || oneOrdinal(parts, 'volume') || null,
-    chapterCoverage: effectiveCoverage('chapter'), volumeCoverage: effectiveCoverage('volume'),
+    chapterCoverage: effectiveCoverage('chapter'), volumeCoverage: effectiveCoverage('volume'), partCoverage: effectiveCoverage('part'),
     wholeIssue: wholeIssues.length > 0, issueKeys: distinct(wholeIssues.map(publicationKey)) }
 }
 
@@ -96,7 +104,7 @@ function * iterateSemanticCandidateChunks(books, { task = 'dedupe', chunkSize = 
         const reasons = [bucket.reason, ...(authorOverlap ? ['author-or-author-alias'] : []),
           ...(['left_contains_right', 'right_contains_left'].includes(scope) ? ['work-part-containment'] : []),
           ...(scope === 'overlap' ? ['work-part-overlap'] : []),
-          ...(['chapter', 'volume'].some(field => Boolean(left[field]) !== Boolean(right[field])) ? ['work-ordinal-unmarked'] : []),
+          ...(['chapter', 'volume'].some(field => Boolean(left[field]) !== Boolean(right[field])) || Boolean(left.partCoverage) !== Boolean(right.partCoverage) ? ['work-ordinal-unmarked'] : []),
           ...shared.slice(1).map(([, reason]) => reason)]
         const [leftId, rightId] = [left.id, right.id].sort()
         chunk.push({ leftId, rightId, reasons: distinct(reasons) })

@@ -46,7 +46,7 @@ const coverageRelation = (left, right) => {
 }
 
 const bookCoverageRelation = (left, right) => {
-  const relations = ['volume', 'chapter'].map(field => coverageRelation(
+  const relations = ['volume', 'chapter', 'part'].map(field => coverageRelation(
     left[`${field}Coverage`] || ordinalCoverage(left[field]),
     right[`${field}Coverage`] || ordinalCoverage(right[field])
   )).filter(value => value !== 'unknown')

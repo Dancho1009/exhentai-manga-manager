@@ -11,28 +11,34 @@ const AI_VALIDATION_REASONS = Object.freeze(['INVALID_STRUCTURE', 'INVALID_VALUE
 const RELATIONS = ['same_work_same_part', 'same_work_different_edition', 'same_work_left_contains_right',
   'same_work_right_contains_left', 'same_work_partial_overlap', 'same_series_different_part',
   'same_publication_different_issue', 'unrelated', 'unknown']
-const REFERENCE_FIELDS = ['title', 'title_jpn', 'authors', 'languages', 'chapter', 'volume', 'publications', 'versions']
+const REFERENCE_FIELDS = ['title', 'title_jpn', 'familyTitle', 'authors', 'languages', 'chapter', 'volume', 'partCoverage', 'publications', 'versions']
 const requiredText = { type: 'string', minLength: 1, maxLength: 4096 }
 const nullableText = { type: ['string', 'null'], maxLength: 4096, description: 'Use null for unknown or blank text.' }
 const ordinalSchema = { anyOf: [{ type: 'null' }, { type: 'object', additionalProperties: false,
   description: 'Single part: end is null. Range: end is greater than or equal to start. Never infer an unmarked part.',
   required: ['start', 'end'], properties: { start: { type: 'number', minimum: 0 }, end: { type: ['number', 'null'], minimum: 0 } } }] }
+const coverageSchema = { anyOf: [{ type: 'null' },
+  { type: 'object', additionalProperties: false, required: ['kind', 'value'], properties: { kind: { type: 'string', enum: ['single'] }, value: { type: 'number', minimum: 0 } } },
+  { type: 'object', additionalProperties: false, required: ['kind', 'start', 'end'], properties: { kind: { type: 'string', enum: ['range'] }, start: { type: 'number', minimum: 0 }, end: { type: 'number', minimum: 0 } } },
+  { type: 'object', additionalProperties: false, required: ['kind', 'values'], properties: { kind: { type: 'string', enum: ['list'] }, values: { type: 'array', minItems: 2, maxItems: 128, items: { type: 'number', minimum: 0 } } } }
+] }
 const textArray = { type: 'array', maxItems: 64, items: requiredText }
 const evidenceSchema = { type: 'array', maxItems: 64, items: { type: 'object', additionalProperties: false,
   required: ['bookId', 'field', 'quote'], properties: { bookId: requiredText, field: { type: 'string', enum: REFERENCE_FIELDS }, quote: requiredText } } }
 const bookProperties = {
-  id: requiredText, workTitle: nullableText, seriesTitle: nullableText,
+  id: requiredText, workTitle: nullableText, seriesTitle: nullableText, familyTitle: nullableText,
   authors: textArray, titleAliases: textArray,
-  chapter: ordinalSchema, volume: ordinalSchema,
+  chapter: ordinalSchema, volume: ordinalSchema, partCoverage: coverageSchema,
   publication: { anyOf: [{ type: 'null' }, { type: 'object', additionalProperties: false,
     required: ['kind', 'name', 'issue', 'date'], properties: { kind: { type: 'string', enum: ['embedded', 'whole-issue'] },
       name: requiredText, issue: nullableText, date: { ...nullableText, description: 'Publication year and month in YYYY-MM format, or null when unknown.' } } }] },
   uncertainties: textArray, evidenceRefs: evidenceSchema
 }
+const requiredBookFields = Object.keys(bookProperties)
 const relationProperties = { leftId: requiredText, rightId: requiredText, relation: { type: 'string', enum: RELATIONS },
   reason: requiredText, evidenceRefs: evidenceSchema }
 const AI_RELATION_SCHEMA = { type: 'object', additionalProperties: false, required: ['books', 'relations'], properties: {
-  books: { type: 'array', items: { type: 'object', additionalProperties: false, required: Object.keys(bookProperties), properties: bookProperties } },
+  books: { type: 'array', items: { type: 'object', additionalProperties: false, required: requiredBookFields, properties: bookProperties } },
   relations: { type: 'array', items: { type: 'object', additionalProperties: false, required: Object.keys(relationProperties), properties: relationProperties } }
 } }
 // Normalization needs book-level semantics and source references. Pair review
@@ -92,6 +98,14 @@ const pairKey = (left, right) => JSON.stringify([left, right].sort())
 const validOrdinal = value => object(value) && Number.isFinite(value.start) && value.start >= 0 &&
   (value.end === null || (Number.isFinite(value.end) && value.end >= value.start))
 const ordinal = value => validOrdinal(value) ? { start: value.start, end: value.end === value.start ? null : value.end } : null
+const validCoverage = value => object(value) && (
+  value.kind === 'single' && Number.isFinite(value.value) && value.value >= 0 ||
+  value.kind === 'range' && Number.isFinite(value.start) && Number.isFinite(value.end) && value.start >= 0 && value.end >= value.start ||
+  value.kind === 'list' && Array.isArray(value.values) && value.values.length > 1 && value.values.every(item => Number.isFinite(item) && item >= 0)
+)
+const coverage = value => validCoverage(value) ? value.kind === 'single' ? { kind: 'single', value: value.value }
+  : value.kind === 'range' ? { kind: 'range', start: value.start, end: value.end }
+    : { kind: 'list', values: [...new Set(value.values)].sort((a, b) => a - b) } : null
 const sameOrdinal = (left, right) => {
   const a = ordinal(left), b = ordinal(right)
   return Boolean(a && b && a.start === b.start && a.end === b.end)
@@ -112,9 +126,12 @@ const priorAiHints = value => {
   if (!object(value)) return null
   const publication = object(value.publication) && ['embedded', 'whole-issue'].includes(value.publication.kind)
     ? { kind: value.publication.kind, name: text(value.publication.name), issue: text(value.publication.issue) || null, date: text(value.publication.date) || null } : null
-  return { workTitle: text(value.workTitle) || null, seriesTitle: text(value.seriesTitle) || null,
+  const hints = { workTitle: text(value.workTitle) || null, seriesTitle: text(value.seriesTitle) || null,
     authors: strings(value.authors), titleAliases: strings(value.titleAliases), chapter: ordinal(value.chapter), volume: ordinal(value.volume),
     publication, uncertainties: strings(value.uncertainties) }
+  if (Object.hasOwn(value, 'familyTitle')) hints.familyTitle = text(value.familyTitle) || null
+  if (Object.hasOwn(value, 'partCoverage')) hints.partCoverage = coverage(value.partCoverage)
+  return hints
 }
 
 const buildRelationRequest = ({ task, books, pairs = [] }) => {
@@ -129,9 +146,11 @@ const buildRelationRequest = ({ task, books, pairs = [] }) => {
     const publications = Array.isArray(semantic.publications) ? semantic.publications : parts.flatMap(part => part.publications)
     return {
       id, title: text(book.title), title_jpn: text(book.title_jpn),
+      familyTitle: text(semantic.familyTitle) || parts.find(part => part.familyTitle)?.familyTitle || null,
       authors: strings([...(semantic.artists || []), ...strings(tags.artist), ...strings(tags.group), ...parts.map(part => part.creator)]),
       languages: strings([...(semantic.languages || []), ...strings(tags.language)]),
       chapter: ordinal(semantic.chapter) || aggregateOrdinal(parts, 'chapter'), volume: ordinal(semantic.volume) || aggregateOrdinal(parts, 'volume'),
+      partCoverage: coverage(semantic.partCoverage) || parts.find(part => part.partCoverage)?.partCoverage || null,
       ...(semantic.chapterCoverage?.kind === 'list' ? { chapterCoverage: semantic.chapterCoverage } : {}),
       ...(semantic.volumeCoverage?.kind === 'list' ? { volumeCoverage: semantic.volumeCoverage } : {}),
       ordinalConflict: Boolean(semantic.ordinalConflict || parts.some(part => part.ordinalConflict) ||
@@ -155,8 +174,8 @@ const buildRelationRequest = ({ task, books, pairs = [] }) => {
   return { schemaVersion: 1, task, books: sanitized, pairs: requestedPairs }
 }
 
-const assertKeys = (value, required, label) => {
-  if (!object(value) || Object.keys(value).some(key => !required.includes(key)) || required.some(key => !Object.hasOwn(value, key))) fail(label + ' fields', 'INVALID_STRUCTURE', label)
+const assertKeys = (value, required, label, allowed = required) => {
+  if (!object(value) || Object.keys(value).some(key => !allowed.includes(key)) || required.some(key => !Object.hasOwn(value, key))) fail(label + ' fields', 'INVALID_STRUCTURE', label)
 }
 const assertText = (value, label, nullable = false) => {
   if (nullable && value === null) return null
@@ -212,6 +231,12 @@ const validateRefs = (refs, allowedIds, inputs) => {
         !sameOrdinal(parsed, inputs.get(ref.bookId)[ref.field])) fail('reference is not supplied evidence', 'EVIDENCE_MISMATCH', 'quote')
       return { bookId: ref.bookId, field: ref.field, quote: JSON.stringify(ordinal(parsed)) }
     }
+    if (ref.field === 'partCoverage') {
+      let parsed
+      try { parsed = JSON.parse(quote) } catch { fail('reference is not supplied evidence', 'EVIDENCE_MISMATCH', 'quote') }
+      if (!validCoverage(parsed) || !isDeepStrictEqual(coverage(parsed), coverage(inputs.get(ref.bookId).partCoverage))) fail('reference is not supplied evidence', 'EVIDENCE_MISMATCH', 'quote')
+      return { bookId: ref.bookId, field: ref.field, quote: JSON.stringify(coverage(parsed)) }
+    }
     const source = inputs.get(ref.bookId)[ref.field]
     let supplied = typeof source === 'string' && normalizedText(source).includes(normalizedText(quote))
     if (typeof source !== 'string') {
@@ -239,7 +264,7 @@ const normalizePublicationDate = value => {
   if (!match || month < 1 || month > 12) fail('publication date must be a valid year and month', 'INVALID_DATE', 'publication.date')
   return `${match[1]}-${String(month).padStart(2, '0')}`
 }
-const fallbackBook = id => ({ id, workTitle: null, seriesTitle: null, authors: [], titleAliases: [], chapter: null, volume: null,
+const fallbackBook = id => ({ id, workTitle: null, seriesTitle: null, familyTitle: null, authors: [], titleAliases: [], chapter: null, volume: null, partCoverage: null,
   publication: null, uncertainties: ['AI omitted this book; its semantics remain unknown.'], evidenceRefs: [] })
 const wholePublication = input => input.publications.find(item => item.kind === 'whole-issue')
 const publicationNameKey = publication => normalizeTitle(publication.name)
@@ -279,6 +304,8 @@ const validateClassificationResult = (value, payload) => {
     }
     if (['same_work_same_part', 'same_work_different_edition'].includes(modelRelation.relation)) {
       if (['chapter', 'volume'].some(field => left[field] && right[field] && !sameOrdinal(left[field], right[field]))) addWarning('AI same-work relation conflicts with locally parsed work ordinals.')
+      if (left.partCoverage && right.partCoverage && bookCoverageRelation({ partCoverage: left.partCoverage }, { partCoverage: right.partCoverage }) === 'disjoint') addWarning('AI same-work relation conflicts with locally parsed work-part coverage.')
+      if (modelRelation.relation === 'same_work_different_edition' && Boolean(left.versions?.length) !== Boolean(right.versions?.length)) addWarning('Version evidence appears on only one member; human review is required.')
       const leftPublication = wholePublication(left), rightPublication = wholePublication(right)
       if (leftPublication && rightPublication && (leftPublication.issue || leftPublication.date) !== (rightPublication.issue || rightPublication.date)) addWarning('AI same-work relation conflicts with locally parsed magazine issues.')
     }
@@ -316,14 +343,17 @@ const validateRelationResult = (value, payload, options = {}) => {
   if (value.books.length > inputs.size || value.relations.length > payload.pairs.length) fail('unexpected result count')
   const normalized = new Map()
   for (const [index, book] of value.books.entries()) atPath(`books[${index}]`, inputs.has(book?.id) ? book.id : undefined, () => {
-    assertKeys(book, Object.keys(bookProperties), '')
+    assertKeys(book, requiredBookFields, '', Object.keys(bookProperties))
     if (!inputs.has(book.id) || normalized.has(book.id)) fail('unknown or duplicate book id', 'UNKNOWN_BOOK', 'id')
     const refs = validateRefs(book.evidenceRefs, new Set([book.id]), inputs)
     const input = inputs.get(book.id)
     const result = { id: book.id, workTitle: assertText(book.workTitle, 'workTitle', true), seriesTitle: assertText(book.seriesTitle, 'seriesTitle', true),
+      familyTitle: assertText(book.familyTitle ?? null, 'familyTitle', true),
       authors: assertStrings(book.authors, 'authors'), titleAliases: assertStrings(book.titleAliases, 'titleAliases'),
       chapter: validateOrdinal(book.chapter, 'chapter'), volume: validateOrdinal(book.volume, 'volume'),
+      partCoverage: book.partCoverage === undefined ? null : coverage(book.partCoverage),
       publication: null, uncertainties: assertStrings(book.uncertainties, 'uncertainties'), evidenceRefs: refs }
+    if (book.partCoverage !== undefined && book.partCoverage !== null && !validCoverage(book.partCoverage)) fail('partCoverage shape', 'INVALID_VALUE', 'partCoverage')
     for (const field of ['chapter', 'volume']) if (input[`${field}Coverage`]?.kind === 'list' && result[field]) {
       result[field] = null
       warn(result, `Explicitly listed ${field} parts remain a list, not a single part or inferred range.`)
@@ -334,7 +364,7 @@ const validateRelationResult = (value, payload, options = {}) => {
       result.publication = { kind: book.publication.kind, name: assertText(book.publication.name, 'publication.name'),
         issue: assertText(book.publication.issue, 'publication.issue', true), date: normalizePublicationDate(book.publication.date) }
     }
-    if ((result.workTitle || result.seriesTitle || result.authors.length || result.titleAliases.length || result.chapter || result.volume || result.publication) && !refs.length) fail('book claims lack evidence', 'EVIDENCE_MISMATCH', 'evidenceRefs')
+    if ((result.workTitle || result.seriesTitle || result.familyTitle || result.authors.length || result.titleAliases.length || result.chapter || result.volume || result.partCoverage || result.publication) && !refs.length) fail('book claims lack evidence', 'EVIDENCE_MISMATCH', 'evidenceRefs')
     for (const field of ['chapter', 'volume']) if (input[field] && result[field] && !sameOrdinal(input[field], result[field])) {
       warn(result, `AI ${field} differs from the supplied local ${field}; review the original title.`)
     }
@@ -362,6 +392,8 @@ const validateRelationResult = (value, payload, options = {}) => {
     const warnPair = message => { warn(normalized.get(pair.leftId), message); warn(normalized.get(pair.rightId), message) }
     if (['same_work_same_part', 'same_work_different_edition'].includes(relation.relation)) {
       if (['chapter', 'volume'].some(field => left[field] && right[field] && !sameOrdinal(left[field], right[field]))) warnPair('AI same-work relation conflicts with locally parsed work ordinals.')
+      if (left.partCoverage && right.partCoverage && bookCoverageRelation({ partCoverage: left.partCoverage }, { partCoverage: right.partCoverage }) === 'disjoint') warnPair('AI same-work relation conflicts with locally parsed work-part coverage.')
+      if (relation.relation === 'same_work_different_edition' && Boolean(left.versions?.length) !== Boolean(right.versions?.length)) warnPair('Version evidence appears on only one member; human review is required.')
       if (leftPublication && rightPublication && (leftPublication.issue || leftPublication.date) !== (rightPublication.issue || rightPublication.date)) warnPair('AI same-work relation conflicts with locally parsed magazine issues.')
     }
     if (relation.relation === 'same_series_different_part' && (leftPublication || rightPublication)) warnPair('Local metadata identifies whole magazine issues; AI series relation needs review.')

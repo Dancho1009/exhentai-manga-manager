@@ -476,7 +476,13 @@
       "mode_shared-move": "共用檔案由另一隔離項移動一次",
       "collection_remap": "收藏關聯映射至保留本",
       "collection_remove": "移除隔離本收藏關聯；保留本狀態不變",
-      "reason_ai-semantic": "AI 探索的語意關聯"
+      "reason_ai-semantic": "AI 探索的語意關聯",
+      "relation_same_work_same_part": "同作品同部分",
+      "relation_same_work_different_edition": "同作品不同版本",
+      "relation_same_work_left_contains_right": "左側作品包含右側部分",
+      "relation_same_work_right_contains_left": "右側作品包含左側部分",
+      "relation_same_work_partial_overlap": "同作品部分重疊",
+      "versionEvidenceUncertain": "版本依據不完整，交由人工判斷"
     },
     "title": "漫畫庫異常檢查與去重",
     "onlineScopeConflicts": "衝突項",
