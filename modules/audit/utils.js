@@ -84,6 +84,29 @@ const extractMetadataSourceIdentity = value => {
   return match ? { provider, id: match[1], token: match[2]?.toLowerCase() || null } : null
 }
 
+const extractMetadataSourceKey = value => {
+  let url
+  try {
+    url = new URL(String(value || '').trim())
+  } catch {
+    return null
+  }
+  if (!['http:', 'https:'].includes(url.protocol)) return null
+
+  const hostname = url.hostname.toLowerCase()
+  if (hostname === 'exhentai.org' || hostname === 'e-hentai.org') {
+    const match = url.pathname.match(/^\/g\/([1-9]\d*)\/([0-9a-z]+)\/?$/i)
+    if (!match) return null
+    const site = hostname === 'exhentai.org' ? 'exhentai' : 'ehentai'
+    return `${site}:${match[1]}:${match[2].toLowerCase()}`
+  }
+  if (hostname === 'nhentai.net') {
+    const match = url.pathname.match(/^\/g\/([1-9]\d*)\/?$/)
+    return match ? `nhentai:${match[1]}` : null
+  }
+  return null
+}
+
 const isSameMetadataSource = (left, right) => Boolean(left && right &&
   left.provider === right.provider && left.id === right.id && left.token === right.token)
 
@@ -130,6 +153,7 @@ module.exports = {
   extractGalleryIdentity,
   getMetadataSourceProvider,
   extractMetadataSourceIdentity,
+  extractMetadataSourceKey,
   isSameMetadataSource,
   isAutomaticSourceReplacementBlocked,
   extractFilenameIdentity,

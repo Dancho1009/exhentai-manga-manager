@@ -13,6 +13,7 @@ const prepareMangaModel = (databasePath) => {
       allowNull: false,
       primaryKey: true
     },
+    metadataKey: DataTypes.TEXT,
     title: DataTypes.TEXT,
     coverPath: DataTypes.TEXT,
     hash: DataTypes.TEXT,
@@ -56,6 +57,8 @@ const prepareMangaModel = (databasePath) => {
       type: DataTypes.BOOLEAN,
       defaultValue: true
     }
+  }, {
+    indexes: [{ name: 'Mangas_metadataKey_idx', fields: ['metadataKey'] }]
   })
   let pathSchemaReady
   const ensurePathSchema = async () => {
@@ -115,10 +118,13 @@ const prepareMetadataModel = (databasePath) => {
     logging: false
   })
   const Metadata = sequelize.define('Metadata', {
-    hash: {
+    sourceKey: {
       type: DataTypes.TEXT,
       allowNull: false,
       primaryKey: true
+    },
+    hash: {
+      type: DataTypes.TEXT
     },
     title: DataTypes.TEXT,
     status: DataTypes.TEXT,
@@ -136,7 +142,9 @@ const prepareMetadataModel = (databasePath) => {
     mark: {
       type: DataTypes.BOOLEAN,
       defaultValue: false
-    },
+    }
+  }, {
+    indexes: [{ name: 'Metadata_hash_idx', fields: ['hash'] }]
   })
   return Metadata
 }
