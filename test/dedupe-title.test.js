@@ -162,7 +162,7 @@ test('actual content and archive copies remain candidates despite contradictory 
 
 test('daily worker verifies same-issue editions without artist overlap and excludes other chapters and issues', async t => {
   const titles = ['Dascomi Vol.35 [Colorized]', 'ダスコミ Vol.35 [DL版]', 'Dascomi Vol.38', 'Title Ch.1', 'Title Ch.2']
-  const fixture = await createFixture(titles.map((title, index) => ({ id: String(index), title, tags: {}, url: '', hash: null,
+  const fixture = await createFixture(titles.map((title, index) => ({ id: String(index), title, tags: {}, metadataKey: `exhentai:${350 + index}:fixture${index}`, url: `https://exhentai.org/g/${350 + index}/fixture${index}/`, hash: null,
     entries: { '01.jpg': 'different'.repeat(index + 1) } })))
   t.after(fixture.cleanup)
   const report = await scan(fixture)
