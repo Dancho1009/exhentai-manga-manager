@@ -7,7 +7,7 @@ const createAiApplication = ({ getSetting, persistSetting, credentials, oauth, s
   const getConfig = async () => {
     const config = normalizeAiConfig(getSetting().ai)
     const resolved = resolveAiConfig(config)
-    const auth = config.provider === 'compatible' ? null : await oauth.getState(config.provider)
+    const auth = ['compatible', 'deepseek'].includes(config.provider) ? null : await oauth.getState(config.provider)
     const missing = []
     if (!resolved.baseUrl) missing.push('baseUrl')
     if (!resolved.model) missing.push('model')
@@ -36,9 +36,15 @@ const createAiApplication = ({ getSetting, persistSetting, credentials, oauth, s
     getAuthState: request => oauth.getState(request.provider || normalizeAiConfig(getSetting().ai).provider),
     refreshUsage: request => oauth.refreshUsage(request.provider || normalizeAiConfig(getSetting().ai).provider),
     importOAuthJson: request => coordinator.runMutation('import-ai-credential', () => oauth.importJson(request.json)),
-    startLogin: async request => {
+    startLogin: async ({ provider = 'chatgpt-account', ...options } = {}) => {
+      if (provider !== 'chatgpt-account') throw Object.assign(new Error('不支持的 AI 登录方式。'), { code: 'AI_INVALID_PROVIDER' })
       await review.interruptForExit()
-      return coordinator.runMutation('start-ai-login', () => oauth.startLogin(request))
+      const config = normalizeAiConfig(getSetting().ai)
+      if (config.provider !== provider) {
+        getSetting().ai = normalizeAiConfig({ ...config, provider })
+        await persistSetting()
+      }
+      return oauth.startLogin(options)
     },
     reopenLogin: () => oauth.reopenLogin(),
     completeLogin: request => oauth.completeLogin(request),

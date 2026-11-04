@@ -309,7 +309,10 @@ class AiOAuthManager extends EventEmitter {
             })
             bound = true
             break
-          } catch (error) { if (error.code !== 'EADDRINUSE') throw error }
+          } catch (error) {
+            if (error.code === 'EACCES') throw fail('AI_OAUTH_CALLBACK_UNAVAILABLE', '无法监听 ChatGPT 登录回调端口，请检查 1455/1457 端口权限或占用情况后重试。')
+            if (error.code !== 'EADDRINUSE') throw error
+          }
         }
         if (!bound) throw fail('AI_OAUTH_CALLBACK_BUSY', 'ChatGPT 登录回调端口正被其他程序占用，请完成或取消其他登录后重试。')
         attempt.redirectUri = `http://127.0.0.1:${server.address().port}/auth/callback`

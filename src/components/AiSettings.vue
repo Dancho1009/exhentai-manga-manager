@@ -6,15 +6,17 @@
       <el-form-item :label="t('ai.provider')">
         <el-select v-model="config.provider" :aria-label="t('ai.provider')" data-testid="ai-provider">
           <el-option :label="t('ai.providerCompatible')" value="compatible" />
+          <el-option :label="t('ai.providerDeepseek')" value="deepseek" />
           <el-option label="ChatGPT (JSON)" value="chatgpt-json" />
           <el-option label="ChatGPT (Account)" value="chatgpt-account" />
         </el-select>
       </el-form-item>
       <template v-if="compatible">
-        <el-form-item :label="t('ai.baseUrl')"><el-input v-model="config.baseUrl" placeholder="https://api.example.com/v1" data-testid="ai-base-url" /></el-form-item>
+        <el-form-item v-if="config.provider === 'compatible'" :label="t('ai.baseUrl')"><el-input v-model="config.baseUrl" placeholder="https://api.example.com/v1" data-testid="ai-base-url" /></el-form-item>
         <el-form-item :label="t('ai.apiKey')">
           <el-input v-model="apiKey" type="password" show-password autocomplete="new-password" :placeholder="t(hasApiKey ? 'ai.keyStored' : 'ai.keyPlaceholder')" data-testid="ai-key" />
         </el-form-item>
+        <p v-if="config.provider === 'deepseek'" class="ai-help">{{ t('ai.deepseekChannelHelp') }}</p>
       </template>
       <div v-else class="ai-auth-panel" data-testid="ai-auth-panel" aria-live="polite">
         <div class="ai-auth-heading"><strong>{{ t('ai.account') }}</strong><el-tag :type="authTagType">{{ authStatusText }}</el-tag></div>
@@ -27,7 +29,7 @@
               <span class="ai-account-secondary" data-testid="ai-account-date">{{ accountDateText }}</span>
             </div>
           </div>
-          <div class="ai-usage-windows" data-testid="ai-usage-windows">
+          <div v-if="usageWindows.length" class="ai-usage-windows" data-testid="ai-usage-windows">
             <div v-for="window in usageWindows" :key="window.key" class="ai-usage-window" :data-testid="'ai-usage-' + window.key">
               <span class="ai-usage-label">{{ window.label }}</span>
               <div class="ai-usage-track" role="progressbar" :aria-label="window.label" :aria-valuenow="window.remaining ?? undefined" aria-valuemin="0" aria-valuemax="100" :aria-valuetext="window.remaining == null ? t('ai.usageNotFetched') : t('ai.usageRemaining', { value: window.remaining })"><span v-if="window.remaining != null" :style="{ width: window.remaining + '%' }" /></div>
@@ -124,7 +126,7 @@
         <p class="ai-help ai-request-note ai-stream-note">{{ t(compatible ? 'ai.streamingHelp' : 'ai.streamingRequired') }}</p>
       </el-form-item>
       <div class="ai-settings-grid">
-        <el-form-item v-if="compatible" :label="t('ai.responseMode')">
+        <el-form-item v-if="config.provider === 'compatible'" :label="t('ai.responseMode')">
           <el-select v-model="config.responseMode" :aria-label="t('ai.responseMode')" data-testid="ai-response-mode"><el-option :label="t('ai.schemaMode')" value="json_schema" :disabled="jsonObjectOnly" /><el-option :label="t('ai.objectMode')" value="json_object" /></el-select>
           <p v-if="jsonObjectOnly" class="ai-help ai-format-note">{{ t('ai.deepseekObjectMode') }}</p>
         </el-form-item>
@@ -161,15 +163,16 @@ const emit = defineEmits(['saved'])
 const { t, te } = useI18n()
 const api = computed(() => props.api || runtimeApi.ai)
 const webLogin = runtimeApi.runtime === 'web'
-const config = reactive({ enabled: false, provider: 'compatible', baseUrl: '', model: '', chatgptJsonModel: '', chatgptAccountModel: '', reasoningEffort: 'medium', compatibleReasoningProtocol:'deepseek', compatibleThinkingMode:'inherit', compatibleReasoningEffort:'low', compatibleOutputTokenField:'max_tokens', compatibleMaxOutputTokens:null, chatgptJsonReasoningEffort: 'medium', chatgptAccountReasoningEffort: 'medium', responseMode: 'json_schema', stream: false, timeoutMs: 30000, normalizationBatchSize: 8, concurrency: 2, dedupeEnabled: true, seriesEnabled: true })
+const config = reactive({ enabled: false, provider: 'compatible', baseUrl: '', model: '', deepseekModel: '', chatgptJsonModel: '', chatgptAccountModel: '', reasoningEffort: 'medium', compatibleReasoningProtocol:'deepseek', compatibleThinkingMode:'inherit', compatibleReasoningEffort:'low', compatibleOutputTokenField:'max_tokens', compatibleMaxOutputTokens:null, chatgptJsonReasoningEffort: 'medium', chatgptAccountReasoningEffort: 'medium', responseMode: 'json_schema', stream: false, timeoutMs: 30000, normalizationBatchSize: 8, concurrency: 2, dedupeEnabled: true, seriesEnabled: true })
 const compatibleLevels = computed(() => compatibleReasoningEfforts[config.compatibleReasoningProtocol] || [])
-const compatible = computed(() => config.provider === 'compatible')
-const modelField = computed(() => compatible.value ? 'model' : config.provider === 'chatgpt-json' ? 'chatgptJsonModel' : 'chatgptAccountModel')
+const compatible = computed(() => ['compatible', 'deepseek'].includes(config.provider))
+const modelField = computed(() => config.provider === 'compatible' ? 'model' : config.provider === 'deepseek' ? 'deepseekModel' : config.provider === 'chatgpt-json' ? 'chatgptJsonModel' : 'chatgptAccountModel')
 const selectedModel = computed({ get: () => config[modelField.value], set: value => { config[modelField.value] = value } })
 const reasoningLevels = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']
 const reasoningField = computed(() => compatible.value ? 'reasoningEffort' : config.provider === 'chatgpt-json' ? 'chatgptJsonReasoningEffort' : 'chatgptAccountReasoningEffort')
 const selectedReasoningEffort = computed({ get: () => config[reasoningField.value], set: value => { config[reasoningField.value] = value } })
 const jsonObjectOnly = computed(() => {
+  if (config.provider === 'deepseek') return true
   try { return jsonObjectOnlyHosts.includes(new URL(config.baseUrl).hostname) } catch { return false }
 })
 watch([jsonObjectOnly, () => config.responseMode], ([required, mode]) => {
@@ -196,16 +199,16 @@ const accountDateText = computed(() => {
   return formatted ? t(account.loggedInAt ? 'ai.accountLoggedInAt' : 'ai.accountImportedAt', { value: formatted }) : t('ai.accountDateUnknown')
 })
 const remainingPercent = value => typeof value === 'number' && Number.isFinite(value) ? Math.round(Math.min(100, Math.max(0, value)) * 10) / 10 : null
-const usageWindowLabel = (key, window) => {
+const usageWindowLabel = window => {
   const seconds = window?.windowSeconds
-  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return t(key === 'primary' ? 'ai.usageFiveHours' : 'ai.usageWeekly')
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return t('ai.usageUnknownWindow')
   if (seconds === 604800) return t('ai.usageWeekly')
   return t('ai.usageWindow', { value: durationText(seconds * 1000) })
 }
-const usageWindows = computed(() => [
-  { key: 'primary', label: usageWindowLabel('primary', auth.value.usage?.primary), remaining: remainingPercent(auth.value.usage?.primary?.remainingPercent), resetsAt: auth.value.usage?.primary?.resetsAt },
-  { key: 'secondary', label: usageWindowLabel('secondary', auth.value.usage?.secondary), remaining: remainingPercent(auth.value.usage?.secondary?.remainingPercent), resetsAt: auth.value.usage?.secondary?.resetsAt }
-])
+const usageWindows = computed(() => ['primary', 'secondary'].flatMap(key => {
+  const window = auth.value.usage?.[key]
+  return window ? [{ key, label: usageWindowLabel(window), remaining: remainingPercent(window.remainingPercent), resetsAt: window.resetsAt }] : []
+}))
 const durationText = milliseconds => {
   const minutes = Math.max(1, Math.ceil(milliseconds / 60000))
   const days = Math.floor(minutes / 1440), hours = Math.floor(minutes % 1440 / 60), rest = minutes % 60
@@ -324,7 +327,9 @@ const importJson = () => run('import', async () => {
   oauthJson.value = ''; editingJson.value = false
   message.value = t('ai.jsonImported'); messageType.value = 'success'
 }, true)
-const startLogin = () => run('login', async () => { applyAuth(await api.value.startLogin(hasAuth.value ? { newAccount: true } : undefined)) }, true)
+const startLogin = () => run('login', async () => {
+  applyAuth(await api.value.startLogin({ provider: config.provider, ...(hasAuth.value ? { newAccount: true } : {}) }))
+}, true)
 const reopenLogin = () => run('reopen', async () => { applyAuth(await api.value.reopenLogin()) }, true)
 const completeLogin = () => run('completeLogin', async () => {
   applyAuth(await api.value.completeLogin({ url: callbackUrl.value.trim() }))
@@ -359,6 +364,7 @@ onMounted(async () => {
       for (const value of values) { if (value.status === 'fulfilled') applyAuth(value.value); else { message.value = formatAuthError(value.reason); messageType.value = 'error' } }
     }
   } catch (error) { showError(error) } finally { loading.value = false }
+  if (!unmounted && !compatible.value && authReady.value && api.value.refreshUsage) void refreshUsage()
 })
 onBeforeUnmount(() => { unmounted = true; unsubscribeAuth?.(); clearInterval(clockTimer); oauthJson.value = ''; callbackUrl.value = ''; loginUrl.value = '' })
 </script>

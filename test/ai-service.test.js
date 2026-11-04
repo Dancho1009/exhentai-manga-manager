@@ -1,7 +1,7 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const http = require('node:http')
-const { DEFAULT_AI_CONFIG, normalizeAiConfig, createAiService } = require('../modules/ai_service.js')
+const { DEFAULT_AI_CONFIG, normalizeAiConfig, resolveAiConfig, createAiService } = require('../modules/ai_service.js')
 
 const schema = { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'], additionalProperties: false }
 const completion = (value = { ok: true }, extra = {}) => ({
@@ -116,6 +116,35 @@ test('AI config has bounded defaults and does not copy secrets', () => {
   assert.equal('maxRequests' in normalized, false, 'legacy per-run budgets are discarded')
   assert.equal(normalized.timeoutMs, 1000)
   assert.equal('apiKey' in normalized, false)
+})
+
+test('DeepSeek is a separate API provider with its own model and official endpoint', () => {
+  const normalized = normalizeAiConfig({ provider: 'deepseek', deepseekModel: ' deepseek-chat ', baseUrl: 'https://custom.example/v1', model: 'old-model' })
+  assert.equal(normalized.provider, 'deepseek')
+  assert.equal(normalized.deepseekModel, 'deepseek-chat')
+  assert.equal(normalized.model, 'old-model')
+  const resolved = resolveAiConfig(normalized)
+  assert.equal(resolved.baseUrl, 'https://api.deepseek.com')
+  assert.equal(resolved.model, 'deepseek-chat')
+  assert.equal(resolved.responseMode, 'json_object')
+})
+
+test('DeepSeek channel uses the official chat completions endpoint and JSON object mode', async t => {
+  const target = await mockService(t, (_req, res, record) => {
+    assert.equal(record.body.response_format.type, 'json_object')
+    respond(res)
+  })
+  const config = { ...target.config, provider: 'deepseek', deepseekModel: 'deepseek-chat', baseUrl: 'https://custom.example/v1', model: 'old-model', responseMode: 'json_schema' }
+  const upstreamUrls = []
+  const service = createAiService({ getConfig: () => config, getApiKey: () => 'private-test-key', fetchImpl: (url, options) => {
+    upstreamUrls.push(url)
+    const localUrl = new URL(target.config.baseUrl)
+    localUrl.pathname = new URL(url).pathname
+    return require('node-fetch')(localUrl.toString(), options)
+  } })
+  await service.testConnection()
+  assert.deepEqual(upstreamUrls, ['https://api.deepseek.com/chat/completions'])
+  assert.equal(target.requests[0].headers.authorization, 'Bearer private-test-key')
 })
 
 test('AI selects JSON object mode only for exact known provider hosts', () => {

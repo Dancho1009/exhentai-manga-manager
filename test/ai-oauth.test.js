@@ -5,6 +5,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { Readable } = require('node:stream')
 const http = require('node:http')
+const { EventEmitter } = require('node:events')
 const { generateKeyPairSync, sign, randomBytes, createCipheriv, createDecipheriv, createHash } = require('node:crypto')
 const fetch = require('node-fetch')
 const { Response } = fetch
@@ -224,6 +225,21 @@ test('remote web login uses the supplied public callback instead of a loopback l
   const result = await f.manager.completeLogin({ url: callback.toString() })
   assert.equal(result.status, 'signed-in')
   assert.equal((await f.manager.getCredential('chatgpt-account')).accountId, 'fixture-account')
+})
+
+test('loopback callback permission errors keep a safe actionable OAuth code', async t => {
+  const f = await fixture(t)
+  t.mock.method(http, 'createServer', () => {
+    const server = new EventEmitter()
+    server.requestTimeout = 0
+    server.headersTimeout = 0
+    server.listen = () => process.nextTick(() => server.emit('error', Object.assign(new Error('listen EACCES'), { code: 'EACCES' })))
+    server.close = callback => callback?.()
+    server.closeIdleConnections = () => {}
+    return server
+  })
+
+  await assert.rejects(f.manager.startLogin(), error => error.code === 'AI_OAUTH_CALLBACK_UNAVAILABLE' && error.message.includes('回调端口'))
 })
 
 for (const failure of ['account', 'nonce', 'signature', 'subject', 'audience']) {

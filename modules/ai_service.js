@@ -7,11 +7,13 @@ const { MAX_STREAM_BYTES, responseLimit } = require('./ai_response_limits.js')
 const { normalizeAiJsonText } = require('./ai_json_parser.js')
 const { tokensPerSecond } = require('./ai_tps.js')
 
+const DEEPSEEK_BASE_URL = 'https://api.deepseek.com'
 const DEFAULT_AI_CONFIG = Object.freeze({
   enabled: false,
   provider: 'compatible',
   baseUrl: '',
   model: '',
+  deepseekModel: '',
   chatgptJsonModel: '',
   chatgptAccountModel: '',
   reasoningEffort: 'medium',
@@ -32,6 +34,7 @@ const DEFAULT_AI_CONFIG = Object.freeze({
 })
 const MAX_REQUEST_BYTES = 128 * 1024
 const RETRYABLE_STATUS = new Set([429, 502, 503, 504])
+const isApiProvider = provider => provider === 'compatible' || provider === 'deepseek'
 
 const aiError = (code, message, status) => {
   const error = new Error(message)
@@ -59,9 +62,10 @@ const normalizeAiConfig = value => {
   }
   return {
     enabled: source.enabled === true,
-    provider: ['chatgpt-json', 'chatgpt-account'].includes(source.provider) ? source.provider : 'compatible',
+    provider: ['deepseek', 'chatgpt-json', 'chatgpt-account'].includes(source.provider) ? source.provider : 'compatible',
     baseUrl,
     model: typeof source.model === 'string' ? source.model.trim() : '',
+    deepseekModel: typeof source.deepseekModel === 'string' ? source.deepseekModel.trim() : '',
     chatgptJsonModel: typeof source.chatgptJsonModel === 'string' ? source.chatgptJsonModel.trim() : '',
     chatgptAccountModel: typeof source.chatgptAccountModel === 'string' ? source.chatgptAccountModel.trim() : '',
     reasoningEffort: reasoningEfforts.includes(source.reasoningEffort) ? source.reasoningEffort : 'medium',
@@ -102,6 +106,9 @@ const truncatedError = (truncationReason, finishReason) => Object.assign(aiError
 const resolveAiConfig = value => {
   const current = normalizeAiConfig(value)
   if (current.provider === 'compatible') return current
+  if (current.provider === 'deepseek') {
+    return { ...current, baseUrl: DEEPSEEK_BASE_URL, model: current.deepseekModel, responseMode: 'json_object' }
+  }
   return {
     ...current,
     baseUrl: SIWC_BASE_URL,
@@ -314,10 +321,10 @@ const createAiService = ({ getConfig = () => DEFAULT_AI_CONFIG, getApiKey = () =
     try {
       const current = resolveAiConfig(options.config ?? await getConfig())
       Object.assign(trace.details, { provider: current.provider, model: current.model,
-        timeoutMs: current.timeoutMs, timeoutMode: task !== 'models' && (current.provider !== 'compatible' || current.stream) ? 'stream_idle' : 'request_total',
-        ...(task !== 'models' ? { stream: current.provider !== 'compatible' || current.stream } : {}),
-        ...(current.provider !== 'compatible' ? { reasoningEffort: current.reasoningEffort } : {}) })
-      if (current.provider === 'compatible' && task !== 'models') {
+        timeoutMs: current.timeoutMs, timeoutMode: task !== 'models' && (!isApiProvider(current.provider) || current.stream) ? 'stream_idle' : 'request_total',
+        ...(task !== 'models' ? { stream: isApiProvider(current.provider) ? current.stream : true } : {}),
+        ...(isApiProvider(current.provider) ? {} : { reasoningEffort: current.reasoningEffort }) })
+      if (isApiProvider(current.provider) && task !== 'models') {
         const options = buildCompatibleRequestOptions(current)
         Object.assign(trace.details, { reasoningProtocol: current.compatibleReasoningProtocol,
           thinkingMode: current.compatibleThinkingMode, reasoningEffort: options.reasoning_effort,
@@ -419,12 +426,12 @@ const createAiService = ({ getConfig = () => DEFAULT_AI_CONFIG, getApiKey = () =
 
   const request = async ({ payload, systemPrompt, schema, signal, apiKey }, allowDisabled, current, trace) => {
     if (!allowDisabled && !current.enabled) throw aiError('AI_DISABLED', '请先在设置中启用 AI 辅助判断。')
-    const url = current.provider === 'compatible' ? completionUrl(current.baseUrl) : null
+    const url = isApiProvider(current.provider) ? completionUrl(current.baseUrl) : null
     if (!current.model) throw aiError('AI_MODEL_REQUIRED', '请填写 AI 模型名称。')
     if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
       throw aiError('AI_SCHEMA_REQUIRED', '本次分析缺少 JSON 结果格式定义。')
     }
-    if (current.provider !== 'compatible') return responses.analyze({ current, payload, systemPrompt, schema, signal, trace })
+    if (!isApiProvider(current.provider)) return responses.analyze({ current, payload, systemPrompt, schema, signal, trace })
     let body
     try {
       const systemContent = `${String(systemPrompt || '')}\nReturn one JSON object only.` +
@@ -459,7 +466,7 @@ const createAiService = ({ getConfig = () => DEFAULT_AI_CONFIG, getApiKey = () =
       (current, trace) => request(options, false, current, trace)),
     listModels: (options = {}) => loggedRequest('models', options, async (current, trace) => {
       const { apiKey, signal } = options
-      if (current.provider !== 'compatible') return responses.listModels({ current, signal, trace })
+      if (!isApiProvider(current.provider)) return responses.listModels({ current, signal, trace })
       const url = new URL(completionUrl(current.baseUrl))
       url.pathname = url.pathname.replace(/\/chat\/completions$/, '/models')
       const key = typeof apiKey === 'string' && apiKey.trim() ? apiKey : undefined
