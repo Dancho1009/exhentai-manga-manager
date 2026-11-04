@@ -15,7 +15,7 @@ const { loadSourceConfirmations, confirmationKey, matchesSourceConfirmation } = 
 const { describeAvailabilityFailure } = require('../modules/audit/repair_availability.js')
 const { buildSnapshot } = require('../modules/audit/library_snapshot.js')
 const { EhentaiAvailabilityCache } = require('../modules/ehentai_availability_cache.js')
-const { atomicWriteJson, normalizePath, metadataFingerprint } = require('../modules/audit/utils.js')
+const { atomicWriteJson, normalizePath, metadataFingerprint, extractMetadataSourceKey } = require('../modules/audit/utils.js')
 const { analyzeEntityAnomalies } = require('../modules/audit/anomaly_analyzer.js')
 const { analyzeImageSequence, inspectBookContent, inspectEhviewerIdentity, inspectBookHealth } = require('../modules/audit/archive_inspector.js')
 const { executeApprovedActions } = require('../modules/audit/action_executor.js')
@@ -84,36 +84,37 @@ const createDatabases = async (root, books) => {
   const metadata = await open({ filename: metadataPath, driver: sqlite3.Database })
   await database.exec(`
     CREATE TABLE Mangas (
-      id TEXT PRIMARY KEY, title TEXT, coverPath TEXT, hash TEXT, filepath TEXT, type TEXT,
+      id TEXT PRIMARY KEY, metadataKey TEXT, title TEXT, coverPath TEXT, hash TEXT, filepath TEXT, type TEXT,
       pageCount INTEGER, bundleSize INTEGER, mtime TEXT, coverHash TEXT, status TEXT,
       date INTEGER, rating REAL, tags TEXT, title_jpn TEXT, filecount INTEGER,
       posted INTEGER, filesize INTEGER, category TEXT, url TEXT, mark INTEGER,
       hiddenBook INTEGER, readCount INTEGER, exist INTEGER,
-      createdAt DATETIME, updatedAt DATETIME
+      createdAt DATETIME, updatedAt DATETIME, relativePath TEXT, libraryKey TEXT
     )
   `)
   await metadata.exec(`
     CREATE TABLE Metadata (
-      hash TEXT PRIMARY KEY, title TEXT, status TEXT, rating REAL, tags TEXT,
+      sourceKey TEXT PRIMARY KEY, hash TEXT, title TEXT, status TEXT, rating REAL, tags TEXT,
       title_jpn TEXT, filecount INTEGER, posted INTEGER, filesize INTEGER,
       category TEXT, url TEXT, mark INTEGER,
       createdAt DATETIME, updatedAt DATETIME
     )
   `)
   for (const book of books) {
+    const sourceKey = extractMetadataSourceKey(book.url) || `fixture:${book.hash}`
     await database.run(`
-      INSERT INTO Mangas(id, title, coverPath, hash, filepath, type, pageCount, bundleSize, mtime,
+      INSERT INTO Mangas(id, metadataKey, title, coverPath, hash, filepath, type, pageCount, bundleSize, mtime,
         coverHash, status, date, tags, filecount, category, url, mark, hiddenBook, readCount, exist)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 1)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 1)
     `, [
-      book.id, book.title, book.coverPath || '', book.hash, book.filepath, book.type || 'zip',
+      book.id, sourceKey, book.title, book.coverPath || '', book.hash, book.filepath, book.type || 'zip',
       book.pageCount, book.bundleSize, book.mtime, book.coverHash, book.status || 'tagged',
       Date.now(), JSON.stringify(book.tags || {}), book.filecount, book.category || 'Doujinshi', book.url || ''
     ])
     await metadata.run(`
-      INSERT OR REPLACE INTO Metadata(hash, title, status, tags, filecount, category, url, mark)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 0)
-    `, [book.hash, book.title, book.status || 'tagged', JSON.stringify(book.tags || {}), book.filecount, book.category || 'Doujinshi', book.url || ''])
+      INSERT OR REPLACE INTO Metadata(sourceKey, hash, title, status, tags, filecount, category, url, mark)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
+    `, [sourceKey, book.hash, book.title, book.status || 'tagged', JSON.stringify(book.tags || {}), book.filecount, book.category || 'Doujinshi', book.url || ''])
   }
   await database.close()
   await metadata.close()
@@ -380,6 +381,7 @@ test('nHentai approval execution preserves records on failure, rejects legacy re
   await fs.promises.writeFile(filepath, bytes)
   const stat = await fs.promises.stat(filepath)
   const url = 'https://nhentai.net/g/599555/'
+  const sourceKey = 'nhentai:599555'
   const databases = await createDatabases(root, [{ id: 'nh-book', title: 'Old title', hash: 'nh-hash', filepath,
     pageCount: 1, bundleSize: stat.size, mtime: stat.mtime.toISOString(), filecount: 1, url }])
   const Manga = prepareMangaModel(databases.databasePath)
@@ -395,14 +397,14 @@ test('nHentai approval execution preserves records on failure, rejects legacy re
     anomalyReview: { reportId: report.reportId, actionIds: [anomaly.id], manualActions: { [anomaly.id]: action } },
     executionId: 'nh-execution', executionDir, auditStorePath, Manga, Metadata, ...databases, library, collectionList: [], rendererState: {} }
   const originalBook = await Manga.findByPk('nh-book', { raw: true })
-  const originalMetadata = await Metadata.findByPk('nh-hash', { raw: true })
+  const originalMetadata = await Metadata.findByPk(sourceKey, { raw: true })
   for (const message of ['NHENTAI_API_KEY_MISSING', 'socket hang up']) {
     const failed = await executeApprovedActions({ ...common, verifyRepairAction: candidate => verifyNhentaiSourceAction({ action: candidate,
       fetchMetadata: async () => { throw new Error(message) } }) })
     assert.equal(failed.repairedCount, 0)
     assert.equal(failed.skippedCount, 1)
     assert.deepEqual(await Manga.findByPk('nh-book', { raw: true }), originalBook)
-    assert.deepEqual(await Metadata.findByPk('nh-hash', { raw: true }), originalMetadata)
+    assert.deepEqual(await Metadata.findByPk(sourceKey, { raw: true }), originalMetadata)
     assert.equal((await loadSourceConfirmations(auditStorePath)).size, 0)
   }
   const legacyAction = { ...action, repairKind: 'identity-replacement', newUrl: 'https://exhentai.org/g/3981890/533feb3a94/' }
@@ -415,12 +417,15 @@ test('nHentai approval execution preserves records on failure, rejects legacy re
     fetchMetadata: async () => ({ title: 'Fresh NH title', title_jpn: 'Fresh Japanese title', url, filecount: 59, category: 'Manga', tags: { artist: ['nh artist'] }, status: 'tagged' }) }) })
   assert.equal(result.repairedCount, 1)
   assert.equal(result.skippedCount, 0)
-  for (const record of [await Manga.findByPk('nh-book', { raw: true }), await Metadata.findByPk('nh-hash', { raw: true })]) {
-    assert.equal(record.url, url)
-    assert.equal(record.title, 'Fresh NH title')
-    assert.equal(record.filecount, 59)
-    assert.deepEqual(typeof record.tags === 'string' ? JSON.parse(record.tags) : record.tags, { artist: ['nh artist'] })
-  }
+  const repairedManga = await Manga.findByPk('nh-book', { raw: true })
+  const repairedMetadata = await Metadata.findByPk(sourceKey, { raw: true })
+  assert.equal(repairedManga.url, url)
+  assert.equal(repairedManga.title, 'Old title')
+  assert.equal(repairedManga.filecount, 1)
+  assert.deepEqual(typeof repairedManga.tags === 'string' ? JSON.parse(repairedManga.tags) : repairedManga.tags, {})
+  assert.equal(repairedMetadata.title, 'Fresh NH title')
+  assert.equal(repairedMetadata.filecount, 59)
+  assert.deepEqual(typeof repairedMetadata.tags === 'string' ? JSON.parse(repairedMetadata.tags) : repairedMetadata.tags, { artist: ['nh artist'] })
   assert.equal((await Manga.findByPk('nh-book', { raw: true })).pageCount, 1)
   assert.equal((await loadSourceConfirmations(auditStorePath)).size, 1)
   assert.deepEqual(await fs.promises.readFile(filepath), bytes)
@@ -547,7 +552,7 @@ test('failed metadata transactions never save a source confirmation', async t =>
   }), /FIXTURE_DATABASE_WRITE_FAILED/)
   assert.equal((await loadSourceConfirmations(auditStorePath)).size, 0)
   assert.equal((await Manga.findByPk('book', { raw: true })).title, 'Original')
-  assert.equal((await Metadata.findByPk('hash', { raw: true })).title, 'Original')
+  assert.equal((await Metadata.findByPk('exhentai:3379429:156e2a74f0', { raw: true })).title, 'Original')
 })
 
 test('anomaly worker restores pending page recovery from the audit store path', async t => {
@@ -1115,8 +1120,9 @@ test('orphan metadata produces a batchable delete approval and deletes only the 
     await fs.promises.rm(root, { recursive: true, force: true })
   })
 
+  const orphanSourceKey = 'exhentai:999999:fffffffffff'
   const orphan = await Metadata.create({
-    hash: 'orphan-hash', title: 'orphan metadata', status: 'tagged',
+    sourceKey: orphanSourceKey, hash: 'orphan-hash', title: 'orphan metadata', status: 'tagged',
     tags: { artist: ['orphan'] }, filecount: 12, category: 'Doujinshi', url: 'https://exhentai.org/g/999999/fffffffffff/'
   })
   const orphanAnomalies = analyzeEntityAnomalies({
@@ -1133,7 +1139,7 @@ test('orphan metadata produces a batchable delete approval and deletes only the 
   assert.equal(preview.selectedCount, 1)
   assert.equal(preview.orphanMetadataCount, 1)
   assert.equal(preview.identityReplacementCount, 0)
-  const reloadedOrphan = await Metadata.findByPk('orphan-hash', { raw: true })
+  const reloadedOrphan = await Metadata.findByPk(orphanSourceKey, { raw: true })
   assert.equal(metadataFingerprint(reloadedOrphan), orphanAnomalies[0].action.expectedFingerprint)
 
   const result = await executeApprovedActions({
@@ -1144,8 +1150,8 @@ test('orphan metadata produces a batchable delete approval and deletes only the 
     setProgress: async () => {}
   })
   assert.equal(result.repairedCount, 1)
-  assert.equal(await Metadata.findByPk('orphan-hash'), null)
-  assert.notEqual(await Metadata.findByPk('book-hash'), null)
+  assert.equal(await Metadata.findByPk(orphanSourceKey), null)
+  assert.notEqual(await Metadata.findByPk('exhentai:123456:abcdef1234'), null)
   assert.equal(await Manga.count(), 1)
 })
 
@@ -1458,14 +1464,6 @@ test('online audit promotes .ehviewer source recovery into the original approvab
     pageCount: 1, bundleSize: stat.size, mtime: stat.mtime.toISOString(), filecount: 1,
     status: 'tagged', tags: { artist: ['local'] }, url: ''
   }])
-  // Metadata is authoritative for the audit snapshot, even when Manga.url
-  // contains a stale value left by an earlier partial metadata update.
-  const mangaDatabase = await open({ filename: databases.databasePath, driver: sqlite3.Database })
-  await mangaDatabase.run(
-    'UPDATE Mangas SET url = ? WHERE id = ?',
-    ['https://exhentai.org/g/4049796/bc7704fe8b/', 'source-book']
-  )
-  await mangaDatabase.close()
   const availabilityCache = await EhentaiAvailabilityCache.open(auditStorePath)
   await availabilityCache.set({
     site: 'ehentai', gid: '4049796', token: 'bc7704fe8b', status: 'available', httpStatus: 200,
@@ -1538,13 +1536,15 @@ test('online audit promotes .ehviewer source recovery into the original approvab
     }
   })
   const repaired = await Manga.findByPk('source-book')
-  const shared = await Metadata.findByPk('source-hash')
+  const shared = await Metadata.findByPk('ehentai:4049796:bc7704fe8b', { raw: true })
   assert.equal(result.repairedCount, 1)
   assert.equal(repaired.url, 'https://e-hentai.org/g/4049796/bc7704fe8b/')
-  assert.equal(repaired.title, 'Recovered online title')
-  assert.equal(repaired.filecount, 24)
+  assert.equal(repaired.title, 'Local title')
+  assert.equal(repaired.filecount, 1)
+  assert.equal(repaired.metadataKey, 'ehentai:4049796:bc7704fe8b')
   assert.equal(shared.url, repaired.url)
-  assert.equal(shared.title, repaired.title)
+  assert.equal(shared.title, 'Recovered online title')
+  assert.equal(shared.filecount, 24)
 })
 
 test('source recovery repairs one book independently when another book shares its hash', async t => {
@@ -1637,7 +1637,7 @@ test('source recovery repairs one book independently when another book shares it
     verifyRepairAction: verifySharedRepair
   })
   const repairedBooks = await Manga.findAll({ where: { hash: 'shared-source-hash' }, raw: true })
-  const shared = await Metadata.findByPk('shared-source-hash', { raw: true })
+  const shared = await Metadata.findByPk('ehentai:4049796:bc7704fe8b', { raw: true })
   assert.equal(result.repairedCount, 1)
   assert.equal(repairedBooks.find(item => item.id === recoveries[0].bookId).url, 'https://e-hentai.org/g/4049796/bc7704fe8b/')
   assert.equal(repairedBooks.find(item => item.id !== recoveries[0].bookId).url, '')
@@ -1812,11 +1812,13 @@ test('online audit makes an unavailable current identity replaceable when the .e
     })
   })
   const repairedBook = await Manga.findByPk('replacement-book', { raw: true })
-  const repairedMetadata = await Metadata.findByPk('replacement-hash', { raw: true })
+  const repairedMetadata = await Metadata.findByPk('exhentai:3000000:cccccccccc', { raw: true })
   assert.equal(result.repairedCount, 1)
   assert.equal(repairedBook.url, 'https://exhentai.org/g/3000000/cccccccccc/')
-  assert.equal(repairedBook.title, 'Candidate online title')
+  assert.equal(repairedBook.title, 'Candidate title')
+  assert.equal(repairedBook.metadataKey, 'exhentai:3000000:cccccccccc')
   assert.equal(repairedMetadata.url, repairedBook.url)
+  assert.equal(repairedMetadata.title, 'Candidate online title')
 
   const rescanned = await writeWorkerReport({
     workerFilename: 'anomaly_worker.js', root, jobId: 'identity-replacement-rescan',
@@ -1912,7 +1914,9 @@ test('online audit makes a newer .ehviewer gallery version approvable and the re
   const repairedBook = await Manga.findByPk('version-book', { raw: true })
   assert.equal(result.repairedCount, 1)
   assert.equal(repairedBook.url, 'https://exhentai.org/g/4055722/d7df36ff21/')
-  assert.equal(repairedBook.title, 'Latest title')
+  assert.equal(repairedBook.title, 'Historical title')
+  assert.equal(repairedBook.metadataKey, 'exhentai:4055722:d7df36ff21')
+  assert.equal((await Metadata.findByPk('exhentai:4055722:d7df36ff21', { raw: true })).title, 'Latest title')
 
   const rescanned = await writeWorkerReport({
     workerFilename: 'anomaly_worker.js', root, jobId: 'version-upgrade-rescan',
@@ -2045,12 +2049,11 @@ test('approved duplicate execution quarantines one file and preserves merged use
   })
   await Promise.all([Manga.sync(), Metadata.sync()])
   await Manga.bulkCreate([
-    { id: 'keep', title: 'keep', hash: 'hash-keep', filepath: first, type: 'zip', pageCount: 1, bundleSize: firstStat.size, mtime: firstStat.mtime.toISOString(), coverHash: 'cover', status: 'tagged', url: 'https://exhentai.org/g/123456/abcdef1234/', readCount: 2, mark: false, hiddenBook: true },
-    { id: 'remove', title: 'remove', hash: 'hash-remove', filepath: second, type: 'zip', pageCount: 1, bundleSize: secondStat.size, mtime: secondStat.mtime.toISOString(), coverHash: 'cover', status: 'tagged', url: 'https://exhentai.org/g/123456/abcdef1234/', readCount: 7, mark: true, hiddenBook: false }
+    { id: 'keep', metadataKey: 'exhentai:123456:abcdef1234', title: 'keep', hash: 'hash-keep', filepath: first, type: 'zip', pageCount: 1, bundleSize: firstStat.size, mtime: firstStat.mtime.toISOString(), coverHash: 'cover', status: 'tagged', url: 'https://exhentai.org/g/123456/abcdef1234/', readCount: 2, mark: false, hiddenBook: true },
+    { id: 'remove', metadataKey: 'exhentai:123456:abcdef1234', title: 'remove', hash: 'hash-remove', filepath: second, type: 'zip', pageCount: 1, bundleSize: secondStat.size, mtime: secondStat.mtime.toISOString(), coverHash: 'cover', status: 'tagged', url: 'https://exhentai.org/g/123456/abcdef1234/', readCount: 7, mark: true, hiddenBook: false }
   ])
   await Metadata.bulkCreate([
-    { hash: 'hash-keep', title: 'keep', status: 'tagged', url: 'https://exhentai.org/g/123456/abcdef1234/' },
-    { hash: 'hash-remove', title: 'remove', status: 'tagged', url: 'https://exhentai.org/g/123456/abcdef1234/' }
+    { sourceKey: 'exhentai:123456:abcdef1234', hash: 'hash-keep', title: 'keep', status: 'tagged', url: 'https://exhentai.org/g/123456/abcdef1234/' }
   ])
   const reportId = 'dedupe:dedupe-report'
   const dedupeReport = {
@@ -2127,12 +2130,12 @@ test('duplicate execution restores files, databases, and collections when collec
   })
   await Promise.all([Manga.sync(), Metadata.sync()])
   await Manga.bulkCreate([
-    { id: 'keep', title: 'keep', hash: 'hash-keep', filepath: first, type: 'zip', pageCount: 1, bundleSize: firstStat.size, mtime: firstStat.mtime.toISOString(), coverHash: 'cover', status: 'tagged' },
-    { id: 'remove', title: 'remove', hash: 'hash-remove', filepath: second, type: 'zip', pageCount: 1, bundleSize: secondStat.size, mtime: secondStat.mtime.toISOString(), coverHash: 'cover', status: 'tagged' }
+    { id: 'keep', metadataKey: 'fixture:hash-keep', title: 'keep', hash: 'hash-keep', filepath: first, type: 'zip', pageCount: 1, bundleSize: firstStat.size, mtime: firstStat.mtime.toISOString(), coverHash: 'cover', status: 'tagged' },
+    { id: 'remove', metadataKey: 'fixture:hash-remove', title: 'remove', hash: 'hash-remove', filepath: second, type: 'zip', pageCount: 1, bundleSize: secondStat.size, mtime: secondStat.mtime.toISOString(), coverHash: 'cover', status: 'tagged' }
   ])
   await Metadata.bulkCreate([
-    { hash: 'hash-keep', title: 'keep', status: 'tagged' },
-    { hash: 'hash-remove', title: 'remove', status: 'tagged' }
+    { sourceKey: 'fixture:hash-keep', hash: 'hash-keep', title: 'keep', status: 'tagged' },
+    { sourceKey: 'fixture:hash-remove', hash: 'hash-remove', title: 'remove', status: 'tagged' }
   ])
   const reportId = 'dedupe:rollback-report'
   const collectionWrites = []
@@ -2207,12 +2210,12 @@ test('repair execution skips stale approvals and continues valid repairs atomica
   const secondOldUrl = 'https://exhentai.org/g/333333/oldtoken2/'
   const secondNewUrl = 'https://e-hentai.org/g/444444/newtoken2/'
   await Manga.bulkCreate([
-    { id: 'repair-book', title: 'Old title', hash: 'repair-hash', filepath, type: 'zip', pageCount: 1, bundleSize: stat.size, mtime: stat.mtime.toISOString(), coverHash: 'cover', status: 'tagged', url: oldUrl },
-    { id: 'second-repair-book', title: 'Second old title', hash: 'second-repair-hash', filepath: secondFilepath, type: 'zip', pageCount: 1, bundleSize: secondStat.size, mtime: secondStat.mtime.toISOString(), coverHash: 'cover-2', status: 'tagged', url: secondOldUrl }
+    { id: 'repair-book', metadataKey: extractMetadataSourceKey(oldUrl), title: 'Old title', hash: 'repair-hash', filepath, type: 'zip', pageCount: 1, bundleSize: stat.size, mtime: stat.mtime.toISOString(), coverHash: 'cover', status: 'tagged', url: oldUrl },
+    { id: 'second-repair-book', metadataKey: extractMetadataSourceKey(secondOldUrl), title: 'Second old title', hash: 'second-repair-hash', filepath: secondFilepath, type: 'zip', pageCount: 1, bundleSize: secondStat.size, mtime: secondStat.mtime.toISOString(), coverHash: 'cover-2', status: 'tagged', url: secondOldUrl }
   ])
   await Metadata.bulkCreate([
-    { hash: 'repair-hash', title: 'Old title', status: 'tagged', url: oldUrl },
-    { hash: 'second-repair-hash', title: 'Second old title', status: 'tagged', url: secondOldUrl }
+    { sourceKey: extractMetadataSourceKey(oldUrl), hash: 'repair-hash', title: 'Old title', status: 'tagged', url: oldUrl },
+    { sourceKey: extractMetadataSourceKey(secondOldUrl), hash: 'second-repair-hash', title: 'Second old title', status: 'tagged', url: secondOldUrl }
   ])
   const anomaly = {
     id: 'repair-anomaly',
@@ -2269,7 +2272,7 @@ test('repair execution skips stale approvals and continues valid repairs atomica
   const changedUrl = 'https://exhentai.org/g/555555/changedurl/'
   await Promise.all([
     Manga.update({ url: changedUrl }, { where: { id: 'repair-book' } }),
-    Metadata.update({ url: changedUrl }, { where: { hash: 'repair-hash' } })
+    Metadata.update({ url: changedUrl }, { where: { sourceKey: extractMetadataSourceKey(oldUrl) } })
   ])
   const repairStates = []
   const result = await executeApprovedActions({
@@ -2284,15 +2287,16 @@ test('repair execution skips stale approvals and continues valid repairs atomica
   })
   const skippedBook = await Manga.findByPk('repair-book')
   const repaired = await Manga.findByPk('second-repair-book')
-  const shared = await Metadata.findByPk('second-repair-hash')
+  const shared = await Metadata.findByPk(extractMetadataSourceKey(secondNewUrl))
   assert.equal(result.repairedCount, 1)
   assert.equal(result.skippedCount, 1)
   assert.equal(result.skippedItems[0].code, 'APPROVAL_STALE_URL')
   assert.deepEqual(result.repairedAnomalyIds, [secondAnomaly.id])
   assert.equal(skippedBook.url, changedUrl)
   assert.equal(repaired.url, secondNewUrl)
-  assert.equal(repaired.title, 'Fresh title')
-  assert.equal(repaired.filecount, 42)
+  assert.equal(repaired.title, 'Second old title')
+  assert.equal(repaired.filecount, null)
+  assert.equal(repaired.metadataKey, extractMetadataSourceKey(secondNewUrl))
   assert.equal(shared.url, secondNewUrl)
   assert.equal(shared.title, 'Fresh title')
   assert.ok(repairStates.some(state => state.currentItem?.id === 'second-repair-book' && state.currentItem.filepath === secondFilepath))

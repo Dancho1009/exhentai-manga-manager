@@ -145,19 +145,19 @@ const mergeRendererState = (rendererState, idMap, dropIds = new Set()) => {
   return next
 }
 
-const snapshotMetadataRows = async (Metadata, hashes) => {
-  const list = [...new Set([...hashes].filter(Boolean))]
+const snapshotMetadataRows = async (Metadata, sourceKeys) => {
+  const list = [...new Set([...sourceKeys].filter(Boolean))]
   if (list.length === 0) return []
-  const rows = await Metadata.findAll({ where: { hash: { [Op.in]: list } } })
+  const rows = await Metadata.findAll({ where: { sourceKey: { [Op.in]: list } } })
   return rows.map(row => row.toJSON())
 }
 
-const restoreMetadataRows = async (Metadata, hashes, rows) => {
-  const list = [...new Set([...hashes].filter(Boolean))]
+const restoreMetadataRows = async (Metadata, sourceKeys, rows) => {
+  const list = [...new Set([...sourceKeys].filter(Boolean))]
   if (list.length === 0) return
   const transaction = await Metadata.sequelize.transaction()
   try {
-    await Metadata.destroy({ where: { hash: { [Op.in]: list } }, transaction })
+    await Metadata.destroy({ where: { sourceKey: { [Op.in]: list } }, transaction })
     if (rows.length > 0) await Metadata.bulkCreate(rows, { transaction })
     await transaction.commit()
   } catch (error) {

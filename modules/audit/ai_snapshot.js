@@ -8,14 +8,9 @@ const { stableId } = require('./utils.js')
 const loadAiBooks = async ({ databasePath, metadataPath }) => {
   const snapshot = await loadDatabaseSnapshot(databasePath, metadataPath)
   if (snapshot.databaseIntegrity !== 'ok' || snapshot.metadataIntegrity !== 'ok') throw new Error('AI_DATABASE_INVALID')
-  const metadata = new Map(snapshot.metadataRows.map(row => [row.hash, row]))
-  const peers = new Map()
-  for (const book of snapshot.books) {
-    if (!peers.has(book.hash)) peers.set(book.hash, [])
-    peers.get(book.hash).push(book)
-  }
+  const metadata = new Map(snapshot.metadataRows.map(row => [row.sourceKey, row]))
   return snapshot.books.map(raw => {
-    const wrapped = { raw, effective: mergeEffectiveBook({ manga: raw, metadata: metadata.get(raw.hash), hashPeers: peers.get(raw.hash) }) }
+    const wrapped = { raw, effective: mergeEffectiveBook({ manga: raw, metadata: raw.metadataKey ? metadata.get(raw.metadataKey) : null }) }
     wrapped.semantic = parseBookSemantics(wrapped)
     return summarizeBook(wrapped)
   }).sort((a, b) => a.id.localeCompare(b.id))

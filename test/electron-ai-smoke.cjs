@@ -21,6 +21,7 @@ app.setPath('sessionData', path.join(fixtureRoot, 'browser-session'))
 require('../modules/utils.js').getRootPath = () => projectRoot
 const { prepareSetting } = require('../modules/init_folder_setting.js')
 const { prepareMangaModel, prepareMetadataModel } = require('../modules/database.js')
+const { extractMetadataSourceKey } = require('../modules/audit/utils.js')
 const { DEDUPE_REPORT_RULES_VERSION } = require('../modules/audit/dedupe_title.js')
 const { archive } = require('./fixtures/dedupe-fixture.cjs')
 const { AiCredentialStore } = require('../modules/ai_credentials.js')
@@ -117,8 +118,10 @@ const prepareFixture = async () => {
     const value = { id: descriptor.id, title: descriptor.title, title_jpn: '', hash: 'fixture-' + descriptor.id, filepath, type: 'zip',
       pageCount: count, filecount: count, coverPath: '', bundleSize: stat.size, mtime: stat.mtime.toISOString(), url: `https://exhentai.org/g/${gid}/abcdef1234/`, status: 'tagged',
       tags: { artist: [descriptor.id === 'e' || descriptor.id === 'f' ? 'creator x' : 'fixture author'], language: ['japanese'] } }
+    const sourceKey = extractMetadataSourceKey(value.url)
+    value.metadataKey = sourceKey
     await Manga.create(value)
-    await Metadata.create(Object.fromEntries(Object.keys(Metadata.rawAttributes).filter(key => value[key] !== undefined).map(key => [key, value[key]])))
+    await Metadata.create({ ...Object.fromEntries(Object.keys(Metadata.rawAttributes).filter(key => value[key] !== undefined).map(key => [key, value[key]])), sourceKey })
   }
   await Promise.all([Manga.sequelize.close(), Metadata.sequelize.close()])
   const setting = { ...prepareSetting(), library, metadataPath: fixtureRoot, language: 'zh-CN', theme: 'dark', loadOnStart: false,

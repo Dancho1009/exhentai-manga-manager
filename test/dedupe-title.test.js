@@ -47,6 +47,18 @@ test('decimal ranges and enumerated chapters preserve their actual coverage', ()
   assert.deepEqual(parseBookSemantics(book('list', 'Title 1+2+3話')).chapterCoverage, { kind: 'list', values: [1, 2, 3] })
 })
 
+test('bare work part numbers become neutral coverage while magazine issues stay publications', () => {
+  const collection = parseTitleParts('异世界精灵发情的魔眼 1-6 + 5.5 总集编')
+  const chapter = parseTitleParts('异世界精灵发情的魔眼5〜时间停止编〜')
+  const volume = parseTitleParts('ボクの理想の异世界生活 11 [中国翻译] [DL版]')
+  assert.equal(collection.familyTitle, '异世界精灵发情的魔眼')
+  assert.deepEqual(collection.partCoverage, { kind: 'list', values: [1, 2, 3, 4, 5, 5.5, 6] })
+  assert.equal(chapter.familyTitle, '异世界精灵发情的魔眼')
+  assert.deepEqual(chapter.partCoverage, { kind: 'single', value: 5 })
+  assert.equal(volume.familyTitle, 'ボクの理想の异世界生活')
+  assert.deepEqual(volume.partCoverage, { kind: 'single', value: 11 })
+})
+
 test('a chapter collection enters the review group without becoming an equivalent copy', () => {
   const classification = buildDuplicateClassification([
     book('a', 'Title Ch.1-3'), book('b', 'Title Ch.2'), book('c', 'Title Ch.2 [Digital]')
@@ -55,6 +67,16 @@ test('a chapter collection enters the review group without becoming an equivalen
   assert.deepEqual(classification.coverageRelations.map(pair => [pair.leftId, pair.rightId, pair.relation]),
     [['a', 'b', 'left_contains_right']])
   assert.ok(classification.groups.every(group => group.equivalenceClasses.every(entry => !entry.memberIds.includes('a'))))
+})
+
+test('AI edition relation remains a human review relation with one-sided version evidence', () => {
+  const classification = buildDuplicateClassification([
+    book('a', 'Title [无修正]'), book('b', 'Title')
+  ], { semanticPairs: [{ leftId: 'a', rightId: 'b', relation: 'same_work_different_edition' }] })
+  const relation = classification.groups[0].relations.find(pair => pair.leftId === 'a' && pair.rightId === 'b')
+  assert.equal(relation.aiRelation, 'same_work_different_edition')
+  assert.equal(relation.versionEvidenceUncertain, true)
+  assert.equal(classification.groups[0].actionable, true)
 })
 
 test('an unnumbered middle book does not make incompatible chapters equivalent', () => {

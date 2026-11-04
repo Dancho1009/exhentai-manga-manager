@@ -75,7 +75,9 @@ const normalizeAnomalyReview = (report, review = {}) => {
     }
     if (action.type === 'delete-orphan-metadata' && (
       anomaly.type !== 'orphan-metadata' ||
-      normalizeId(action.metadataHash) !== normalizeId(anomaly.metadataHash) ||
+      !normalizeId(action.sourceKey) ||
+      normalizeId(action.sourceKey) !== normalizeId(anomaly.sourceKey) ||
+      Object.hasOwn(action, 'metadataHash') ||
       !String(action.expectedFingerprint || '').trim()
     )) {
       throw new Error(`INVALID_ORPHAN_METADATA_ACTION: ${actionId}`)

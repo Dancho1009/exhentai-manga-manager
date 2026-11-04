@@ -14,6 +14,8 @@ const {
 } = require('./utils.js')
 
 const FILE_STAT_CONCURRENCY = 8
+const MANGA_SNAPSHOT_ATTRIBUTES = ['id', 'metadataKey', 'hash', 'filepath', 'relativePath', 'libraryKey', 'type', 'pageCount', 'bundleSize', 'mtime', 'coverPath', 'coverHash', 'status', 'date', 'rating', 'url', 'mark', 'hiddenBook', 'readCount', 'exist', 'createdAt', 'updatedAt']
+const METADATA_SNAPSHOT_ATTRIBUTES = ['sourceKey', 'title', 'status', 'rating', 'tags', 'title_jpn', 'filecount', 'posted', 'filesize', 'category', 'url', 'mark', 'createdAt', 'updatedAt']
 
 const openReadonly = filename => open({
   filename,
@@ -76,12 +78,12 @@ const loadDatabaseSnapshot = async (databasePath, metadataPath) => {
     metadata = await openReadonly(metadataPath)
     const databaseIntegrity = await database.get('PRAGMA quick_check')
     const metadataIntegrity = await metadata.get('PRAGMA quick_check')
-    const books = await database.all('SELECT * FROM Mangas')
-    const metadataRows = await metadata.all('SELECT * FROM Metadata')
+    const books = await database.all(`SELECT ${MANGA_SNAPSHOT_ATTRIBUTES.join(', ')} FROM Mangas`)
+    const metadataRows = await metadata.all(`SELECT ${METADATA_SNAPSHOT_ATTRIBUTES.join(', ')} FROM Metadata`)
     return {
       databaseIntegrity: Object.values(databaseIntegrity || {})[0],
       metadataIntegrity: Object.values(metadataIntegrity || {})[0],
-      books: books.map(book => ({ ...book, tags: parseTags(book.tags) })),
+      books: books.map(book => ({ ...book })),
       metadataRows: metadataRows.map(row => ({ ...row, tags: parseTags(row.tags) }))
     }
   } finally {
@@ -131,19 +133,12 @@ const buildSnapshot = async ({ library, databasePath, metadataPath, excludeFile,
   }, isCancelled)
   onTiming('fileStatsMs', performance.now() - statStarted)
 
-  const metadataByHash = new Map(databaseSnapshot.metadataRows.map(row => [row.hash, row]))
-  const hashPeers = new Map()
-  for (const raw of databaseSnapshot.books) {
-    if (!raw.hash) continue
-    if (!hashPeers.has(raw.hash)) hashPeers.set(raw.hash, [])
-    hashPeers.get(raw.hash).push(raw)
-  }
+  const metadataBySourceKey = new Map(databaseSnapshot.metadataRows.map(row => [row.sourceKey, row]))
   const books = databaseSnapshot.books.map(raw => ({
     raw,
     effective: mergeEffectiveBook({
       manga: raw,
-      metadata: raw.hash ? metadataByHash.get(raw.hash) : null,
-      hashPeers: raw.hash ? hashPeers.get(raw.hash) : []
+      metadata: raw.metadataKey ? metadataBySourceKey.get(raw.metadataKey) : null
     })
   }))
   onTiming('snapshotMs', performance.now() - snapshotStarted)

@@ -13,11 +13,11 @@ const { buildSourceConfirmation, saveSourceConfirmations } = require('./source_c
 const { invalidateAuditCacheEntries } = require('./cache.js')
 const { mergeEffectiveBook } = require('../book_detail.js')
 const { getAnomalyAction } = require('./review_validator.js')
-const { metadataFingerprint, isAutomaticSourceReplacementBlocked } = require('./utils.js')
+const { metadataFingerprint, extractMetadataSourceKey, isAutomaticSourceReplacementBlocked } = require('./utils.js')
 
-const selectModelFields = (model, value) => Object.fromEntries(
-  Object.keys(model.rawAttributes || {})
-    .filter(key => value[key] !== undefined)
+const selectMetadataFields = value => Object.fromEntries(
+  ['title', 'title_jpn', 'tags', 'filecount', 'posted', 'filesize', 'category', 'rating']
+    .filter(key => value?.[key] !== undefined)
     .map(key => [key, value[key]])
 )
 
@@ -81,7 +81,8 @@ const REPAIR_ERROR_MESSAGES = {
   LOCAL_SCAN_REPAIR_INVALID: '本地扫描修复数据无效，未修改数据库',
   ORPHAN_METADATA_MISSING: '孤立元数据记录已不存在，原审批已失效',
   ORPHAN_METADATA_NO_LONGER_ORPHAN: '元数据已重新关联 Manga，原删除审批已失效',
-  ORPHAN_METADATA_CHANGED: '孤立元数据内容已变化，原删除审批已失效'
+  ORPHAN_METADATA_CHANGED: '孤立元数据内容已变化，原删除审批已失效',
+  STALE_METADATA_ACTION: '旧审批只包含 hash，当前 schema 要求重新生成 sourceKey 审批'
 }
 
 const SKIPPABLE_APPROVAL_ERRORS = new Set(Object.keys(REPAIR_ERROR_MESSAGES))
@@ -176,7 +177,7 @@ const executeApprovedAnomalies = async ({
   const preparedRepairs = []
   const preparedFileRepairs = []
   const skippedItems = []
-  const affectedHashes = new Set()
+  const affectedSourceKeys = new Set()
   const sourceSnapshots = new Map()
   let databaseCommitted = false
   let metadataCommitted = false
@@ -189,33 +190,29 @@ const executeApprovedAnomalies = async ({
       const action = anomaly.action
       const currentItem = {
         id: action.bookId ? String(action.bookId) : null,
-        title: path.basename(action.filepath || '') || action.expectedTitle || action.metadataHash || String(action.bookId || ''),
+        title: path.basename(action.filepath || '') || action.expectedTitle || action.sourceKey || String(action.bookId || ''),
         filepath: action.filepath || null
       }
       await setProgress({ phase: 'validating-approvals', completed, total: approvedAnomalies.length, phaseCompleted: completed, phaseTotal: approvedAnomalies.length, currentItem })
       try {
         if (action.type === 'delete-orphan-metadata') {
-          const metadataHash = String(action.metadataHash || '')
-          const metadata = await Metadata.findByPk(metadataHash, { raw: true })
-          if (!metadata) throw new Error(`ORPHAN_METADATA_MISSING: ${metadataHash}`)
-          const mangaReferences = await Manga.count({ where: { hash: metadataHash } })
-          if (mangaReferences > 0) throw new Error(`ORPHAN_METADATA_NO_LONGER_ORPHAN: ${metadataHash}`)
+          const sourceKey = String(action.sourceKey || '')
+          if (!sourceKey) throw Object.assign(new Error('STALE_METADATA_ACTION'), { code: 'STALE_METADATA_ACTION' })
+          const metadata = await Metadata.findByPk(sourceKey, { raw: true })
+          if (!metadata) throw new Error(`ORPHAN_METADATA_MISSING: ${sourceKey}`)
+          const mangaReferences = await Manga.count({ where: { metadataKey: sourceKey } })
+          if (mangaReferences > 0) throw new Error(`ORPHAN_METADATA_NO_LONGER_ORPHAN: ${sourceKey}`)
           if (metadataFingerprint(metadata) !== action.expectedFingerprint) {
-            throw new Error(`ORPHAN_METADATA_CHANGED: ${metadataHash}`)
+            throw new Error(`ORPHAN_METADATA_CHANGED: ${sourceKey}`)
           }
-          affectedHashes.add(metadataHash)
+          affectedSourceKeys.add(sourceKey)
           preparedRepairs.push({ anomaly, action, book: null, metadata, prepared: { valid: true } })
         } else {
           await ensureExpectedFile({ filepath: action.filepath, size: action.expectedSize, mtimeMs: action.expectedMtimeMs, bookType: action.bookType })
           const book = await Manga.findByPk(action.bookId, { raw: true })
           if (!book) throw new Error(`BOOK_MISSING: ${action.bookId}`)
-          const [metadata, hashPeers] = book.hash
-            ? await Promise.all([
-                Metadata.findByPk(book.hash, { raw: true }),
-                Manga.findAll({ where: { hash: book.hash }, raw: true })
-              ])
-            : [null, []]
-          const effectiveBook = mergeEffectiveBook({ manga: book, metadata, hashPeers })
+          const metadata = book.metadataKey ? await Metadata.findByPk(book.metadataKey, { raw: true }) : null
+          const effectiveBook = mergeEffectiveBook({ manga: book, metadata })
           if (action.type !== 'repair-local-scan') {
             const effectiveUrl = normalizeApprovalUrl(effectiveBook.url)
             const approvedUrl = normalizeApprovalUrl(action.currentUrl)
@@ -230,6 +227,10 @@ const executeApprovedAnomalies = async ({
           if (!prepared?.valid) {
             throw createRepairValidationError({ anomaly, action, prepared, index: completed + 1, total: approvedAnomalies.length })
           }
+          if (!['repair-local-scan', 'repair-ehviewer'].includes(action.type)) {
+            const targetSourceKey = extractMetadataSourceKey(prepared.newUrl || action.newUrl)
+            if (targetSourceKey) affectedSourceKeys.add(targetSourceKey)
+          }
           let sourceConfirmation = null
           if (action.repairKind === 'manual-source-selection') {
             await ensureExpectedFile({ filepath: action.filepath, size: action.expectedSize, mtimeMs: action.expectedMtimeMs, bookType: action.bookType || book.type })
@@ -242,7 +243,7 @@ const executeApprovedAnomalies = async ({
               book: { ...book, url: prepared.newUrl || action.newUrl }, ...sourceSnapshots.get(book.id), executionId
             })
           }
-          if (book.hash) affectedHashes.add(book.hash)
+          if (book.metadataKey) affectedSourceKeys.add(book.metadataKey)
           preparedRepairs.push({ anomaly, action, book, prepared, sourceConfirmation })
         }
       } catch (error) {
@@ -288,7 +289,7 @@ const executeApprovedAnomalies = async ({
 
     await setProgress({ phase: 'preparing-execution', completed: 0, total: preparedRepairs.length, phaseCompleted: 0, phaseTotal: preparedRepairs.length, currentItem: null })
     await backupExecutionState({ backupDir, databasePath, metadataPath, rendererState })
-    const originalMetadataRows = await snapshotMetadataRows(Metadata, affectedHashes)
+    const originalMetadataRows = await snapshotMetadataRows(Metadata, affectedSourceKeys)
 
     for (const repair of preparedRepairs.filter(item => item.action.type === 'repair-ehviewer')) {
       assertNotCancelled()
@@ -305,15 +306,15 @@ const executeApprovedAnomalies = async ({
         assertNotCancelled()
         const currentItem = {
           id: repair.action.bookId ? String(repair.action.bookId) : null,
-          title: path.basename(repair.action.filepath || '') || repair.action.expectedTitle || repair.action.metadataHash || String(repair.action.bookId || ''),
+          title: path.basename(repair.action.filepath || '') || repair.action.expectedTitle || repair.action.sourceKey || String(repair.action.bookId || ''),
           filepath: repair.action.filepath || null
         }
         await setProgress({ phase: 'writing-metadata', completed, total: preparedRepairs.length, phaseCompleted: completed, phaseTotal: preparedRepairs.length, currentItem })
         let nextValues
         if (repair.action.type === 'delete-orphan-metadata') {
-          const deleted = await Metadata.destroy({ where: { hash: repair.action.metadataHash }, transaction: metadataTransaction })
-          if (deleted !== 1) throw new Error(`ORPHAN_METADATA_MISSING: ${repair.action.metadataHash}`)
-          nextValues = { metadataHash: repair.action.metadataHash }
+          const deleted = await Metadata.destroy({ where: { sourceKey: repair.action.sourceKey }, transaction: metadataTransaction })
+          if (deleted !== 1) throw new Error(`ORPHAN_METADATA_MISSING: ${repair.action.sourceKey}`)
+          nextValues = { sourceKey: repair.action.sourceKey }
         } else {
           const book = await Manga.findByPk(repair.action.bookId, { transaction: mangaTransaction })
           if (!book) throw new Error(`BOOK_MISSING: ${repair.action.bookId}`)
@@ -327,12 +328,13 @@ const executeApprovedAnomalies = async ({
             if (Object.keys(nextValues).length === 0) throw new Error('LOCAL_SCAN_REPAIR_INVALID')
             await book.update(nextValues, { transaction: mangaTransaction })
           } else {
-            nextValues = {
-              ...(repair.prepared.metadata || {}),
-              url: repair.prepared.newUrl || repair.action.newUrl
-            }
+            const url = repair.prepared.newUrl || repair.action.newUrl
+            const sourceKey = extractMetadataSourceKey(url)
+            if (!sourceKey) throw new Error('INVALID_METADATA_SOURCE_URL')
+            const metadataValues = selectMetadataFields(repair.prepared.metadata || {})
+            await Metadata.upsert({ sourceKey, ...metadataValues, url }, { transaction: metadataTransaction })
+            nextValues = { metadataKey: sourceKey, url }
             await book.update(nextValues, { transaction: mangaTransaction })
-            if (book.hash) await Metadata.upsert(selectModelFields(Metadata, book.toJSON()), { transaction: metadataTransaction })
           }
         }
         completed += 1
@@ -345,7 +347,7 @@ const executeApprovedAnomalies = async ({
           repairKind: repair.action.repairKind || null,
           ...(repair.sourceConfirmation ? { sourceConfirmation: repair.sourceConfirmation } : {}),
           ...(repair.action.type === 'delete-orphan-metadata'
-            ? { metadataHash: repair.action.metadataHash }
+            ? { sourceKey: repair.action.sourceKey }
             : repair.action.type === 'repair-ehviewer'
             ? {
                 filepath: repair.action.filepath,
@@ -369,7 +371,7 @@ const executeApprovedAnomalies = async ({
       if (!mangaTransaction.finished) await mangaTransaction.rollback().catch(() => {})
       if (metadataCommitted && !databaseCommitted) {
         try {
-          await restoreMetadataRows(Metadata, affectedHashes, originalMetadataRows)
+          await restoreMetadataRows(Metadata, affectedSourceKeys, originalMetadataRows)
           metadataCommitted = false
         } catch (restoreError) {
           await writeActionLog({ status: 'recovery-required', target: 'metadata.sqlite', error: restoreError.stack || restoreError.message })

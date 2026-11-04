@@ -20,13 +20,13 @@ const makeAnomaly = (type, severity, data = {}) => ({
   // Registered books keep the database id as their durable identity. For
   // unregistered files use the portable library path when a snapshot supplies
   // it, falling back to the physical path for legacy callers.
-  id: stableId(type, data.bookId || data.relativePath || data.filepath, data.libraryKey || 'default', data.groupKey, data.metadataHash),
+  id: stableId(type, data.bookId || data.relativePath || data.filepath, data.libraryKey || 'default', data.groupKey, data.sourceKey),
   type,
   severity,
   title: data.title || type,
   bookId: data.bookId || null,
   filepath: data.filepath || null,
-  metadataHash: data.metadataHash || null,
+  sourceKey: data.sourceKey || null,
   reason: data.reason || '',
   evidence: data.evidence || {},
   recommendedAction: data.recommendedAction || 'review',
@@ -57,7 +57,7 @@ const analyzeEntityAnomalies = snapshot => {
   const anomalies = []
   const actualByPath = new Map(snapshot.actualItems.map(item => [normalizePath(item.filepath), item]))
   const databasePaths = new Set(snapshot.books.map(item => normalizePath(item.raw.filepath)))
-  const metadataHashes = new Set(snapshot.metadataRows.map(row => row.hash))
+  const metadataSourceKeys = new Set(snapshot.metadataRows.map(row => row.sourceKey).filter(Boolean))
 
   for (const wrapped of snapshot.books) {
     const { raw, effective } = wrapped
@@ -94,9 +94,9 @@ const analyzeEntityAnomalies = snapshot => {
         bookId: raw.id, filepath: raw.filepath, reason: '数据库封面路径不存在', evidence: { coverPath: raw.coverPath }, recommendedAction: 'targeted-rescan'
       }))
     }
-    if (!metadataHashes.has(raw.hash)) {
+    if (raw.metadataKey && !metadataSourceKeys.has(raw.metadataKey)) {
       anomalies.push(makeAnomaly('metadata-missing', 'high', {
-        bookId: raw.id, filepath: raw.filepath, metadataHash: raw.hash, reason: 'metadata.sqlite 中没有对应 hash'
+        bookId: raw.id, filepath: raw.filepath, sourceKey: raw.metadataKey, reason: 'metadata.sqlite 中没有对应 sourceKey'
       }))
     }
     const urlNamespace = getGalleryNamespace(effective.url)
@@ -138,21 +138,21 @@ const analyzeEntityAnomalies = snapshot => {
       }))
     }
   }
-  const mangaHashes = new Set(snapshot.books.map(item => item.raw.hash))
+  const mangaSourceKeys = new Set(snapshot.books.map(item => item.raw.metadataKey).filter(Boolean))
   for (const metadata of snapshot.metadataRows) {
-    if (!mangaHashes.has(metadata.hash)) {
+    if (!mangaSourceKeys.has(metadata.sourceKey)) {
       anomalies.push(makeAnomaly('orphan-metadata', 'low', {
-        metadataHash: metadata.hash,
-        title: metadata.title || metadata.hash,
+        sourceKey: metadata.sourceKey,
+        title: metadata.title || metadata.sourceKey,
         reason: 'metadata.sqlite 记录没有对应 Manga',
         evidence: { title: metadata.title, url: metadata.url, status: metadata.status },
         recommendedAction: 'delete-orphan-metadata',
         action: {
           type: 'delete-orphan-metadata',
           repairKind: 'delete-orphan-metadata',
-          metadataHash: metadata.hash,
+          sourceKey: metadata.sourceKey,
           expectedFingerprint: metadataFingerprint(metadata),
-          expectedTitle: metadata.title || metadata.hash
+          expectedTitle: metadata.title || metadata.sourceKey
         }
       }))
     }

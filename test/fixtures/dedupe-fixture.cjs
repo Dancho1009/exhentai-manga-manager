@@ -4,6 +4,7 @@ const path = require('path')
 const AdmZip = require('adm-zip')
 const { Worker } = require('worker_threads')
 const { prepareMangaModel, prepareMetadataModel } = require('../../modules/database.js')
+const { extractMetadataSourceKey } = require('../../modules/audit/utils.js')
 
 const marker = 'VERSION2\nFixture title\n123456\nabcdef1234\n'
 const archive = (entries, comment = '') => {
@@ -16,6 +17,7 @@ const createFixture = async descriptors => {
   const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'emm-dedupe-v2-'))
   const library = path.join(root, 'Library')
   const databasePath = path.join(root, 'database.sqlite'), metadataPath = path.join(root, 'metadata.sqlite')
+  const usedSourceKeys = new Set()
   await fs.promises.mkdir(library)
   const Manga = prepareMangaModel(databasePath), Metadata = prepareMetadataModel(metadataPath)
   await Promise.all([Manga.sync(), Metadata.sync()])
@@ -35,8 +37,14 @@ const createFixture = async descriptors => {
       url: descriptor.url === undefined ? 'https://exhentai.org/g/123456/abcdef1234/' : descriptor.url,
       status: 'tagged', tags: descriptor.tags || { artist: ['fixture-artist'], language: ['japanese'] },
       readCount: descriptor.readCount || 0, mark: Boolean(descriptor.mark), hiddenBook: Boolean(descriptor.hiddenBook) }
+    const baseSourceKey = descriptor.metadataKey || (book.url ? extractMetadataSourceKey(book.url) : null)
+    const sourceKey = baseSourceKey && usedSourceKeys.has(baseSourceKey) && !descriptor.metadataKey
+      ? `${baseSourceKey}:${book.id}`
+      : baseSourceKey
+    if (sourceKey) usedSourceKeys.add(sourceKey)
+    book.metadataKey = sourceKey
     await Manga.create(book)
-    if (book.hash) await Metadata.create(Object.fromEntries(Object.keys(Metadata.rawAttributes).filter(key => book[key] !== undefined).map(key => [key, book[key]])))
+    if (sourceKey) await Metadata.create({ ...Object.fromEntries(Object.keys(Metadata.rawAttributes).filter(key => book[key] !== undefined).map(key => [key, book[key]])), sourceKey })
   }
   return { root, library, databasePath, metadataPath, Manga, Metadata, auditStorePath: path.join(root, 'audit'),
     cleanup: async () => { await Promise.all([Manga.sequelize.close(), Metadata.sequelize.close()]); await fs.promises.rm(root, { recursive: true, force: true }) } }

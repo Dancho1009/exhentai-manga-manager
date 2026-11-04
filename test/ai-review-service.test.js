@@ -38,7 +38,8 @@ const responseFor = (payload, relation = 'same_work_same_part') => {
 
 const fixtureFor = async (t, { count = 3, analyze, config = {}, logger, titles = [], tracing = false } = {}) => {
   const fixture = await createFixture(Array.from({ length: count }, (_, index) => ({
-    id: index < 26 ? String.fromCharCode(97 + index) : `book-${index}`, title: titles[index] || 'Fixture edition', url: '', entries: { '001.jpg': 'page ' + index }
+    id: index < 26 ? String.fromCharCode(97 + index) : `book-${index}`, title: titles[index] || 'Fixture edition',
+    metadataKey: `exhentai:${100000 + index}:fixture${index}`, url: `https://exhentai.org/g/${100000 + index}/fixture${index}/`, entries: { '001.jpg': 'page ' + index }
   })))
   const loadBooks = () => loadAiBooks(fixture)
   const books = await loadBooks()
@@ -68,7 +69,7 @@ const run = async (service, request = { task: 'dedupe', reportId: 'fixture-repor
 test('AI snapshot uses effective database metadata and changes its key with semantic input', async t => {
   const fixture = await fixtureFor(t, { count: 2 })
   const first = (await fixture.loadBooks())[0]
-  await fixture.Metadata.update({ title: 'Updated effective title' }, { where: { hash: first.hash } })
+  await fixture.Metadata.update({ title: 'Updated effective title' }, { where: { sourceKey: first.metadataKey } })
   const updated = (await fixture.loadBooks())[0]
   assert.equal(updated.title, 'Updated effective title')
   assert.notEqual(bookSnapshotKey(first), bookSnapshotKey(updated))
@@ -391,7 +392,7 @@ test('AI discovery reuses each unchanged book semantic cache and reprocesses onl
   await run(fixture.service, { task: 'discovery' })
   const boundary = fixture.calls.length
   const first = (await fixture.loadBooks())[0]
-  await fixture.Metadata.update({ title: 'Changed fixture title' }, { where: { hash: first.hash } })
+  await fixture.Metadata.update({ title: 'Changed fixture title' }, { where: { sourceKey: first.metadataKey } })
   const state = await run(fixture.service, { task: 'discovery' })
   assert.equal(state.status, 'completed')
   const normalizationCalls = fixture.calls.slice(boundary).filter(call => call.payload.task === 'normalize')
@@ -550,9 +551,9 @@ test('AI dedupe advice is bound to report, evidence revision, metadata, and curr
   assert.equal(await isStale(), true)
   fixture.report.stale = false
   const book = (await fixture.loadBooks())[0]
-  await fixture.Metadata.update({ title: 'Changed title' }, { where: { hash: book.hash } })
+  await fixture.Metadata.update({ title: 'Changed title' }, { where: { sourceKey: book.metadataKey } })
   assert.equal(await isStale(), true)
-  await fixture.Metadata.update({ title: book.title }, { where: { hash: book.hash } })
+  await fixture.Metadata.update({ title: book.title }, { where: { sourceKey: book.metadataKey } })
   assert.equal(await isStale(), false)
   await fs.appendFile(book.filepath, 'changed bytes')
   assert.equal(await isStale(), true)
@@ -604,7 +605,8 @@ test('AI analysis captures its selected provider and models for the entire run',
 
 test('AI refuses a stale report before sending any upstream request', async t => {
   const fixture = await fixtureFor(t, { count: 2 })
-  await fixture.Metadata.update({ title: 'Changed before analysis' }, { where: { hash: 'sample-a' } })
+  const first = (await fixture.loadBooks()).find(book => book.id === 'a')
+  await fixture.Metadata.update({ title: 'Changed before analysis' }, { where: { sourceKey: first.metadataKey } })
   const state = await run(fixture.service)
   assert.equal(state.status, 'failed')
   assert.equal(state.error, 'AI_REPORT_STALE')
@@ -751,7 +753,8 @@ test('AI discovery exports only fresh same-work advice from all six relationship
   ])
   const sameWork = byRelation.get('same_work_same_part')
   assert.deepEqual(await fixture.service.getCandidatePairs([sameWork.id]), [{ leftId: 'b', rightId: 'c' }])
-  await fixture.Metadata.update({ title: 'Evidence changed after discovery' }, { where: { hash: 'sample-b' } })
+  const changedBook = (await fixture.loadBooks()).find(book => book.id === 'b')
+  await fixture.Metadata.update({ title: 'Evidence changed after discovery' }, { where: { sourceKey: changedBook.metadataKey } })
   await assert.rejects(fixture.service.getCandidatePairs([sameWork.id]), /AI_RESULT_STALE/)
   await assert.rejects(fixture.service.getCandidatePairs(['nonexistent']), /AI_RESULT_STALE/)
 })

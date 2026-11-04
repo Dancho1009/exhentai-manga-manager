@@ -5,6 +5,7 @@ const os = require('os')
 const path = require('path')
 const AdmZip = require('adm-zip')
 const { prepareMangaModel, prepareMetadataModel } = require('../modules/database.js')
+const { extractMetadataSourceKey } = require('../modules/audit/utils.js')
 const { executeApprovedActions } = require('../modules/audit/action_executor.js')
 const { inspectEhviewerIdentity } = require('../modules/audit/archive_inspector.js')
 const {
@@ -137,8 +138,9 @@ test('approved ehviewer repair rolls back on transaction failure and only update
   })
   await Promise.all([Manga.sync(), Metadata.sync()])
   const url = 'https://exhentai.org/g/3865827/75be22627a/'
-  await Manga.create({ id: 'repair-book', title: 'Local title', hash: 'repair-hash', filepath, type: 'zip', pageCount: 1, bundleSize: stat.size, mtime: stat.mtime.toISOString(), coverHash: 'cover', status: 'tagged', url, readCount: 7, mark: true })
-  await Metadata.create({ hash: 'repair-hash', title: 'Current metadata title', status: 'tagged', url, tags: { artist: ['artist'] } })
+  const sourceKey = extractMetadataSourceKey(url)
+  await Manga.create({ id: 'repair-book', title: 'Local title', hash: 'repair-hash', metadataKey: sourceKey, filepath, type: 'zip', pageCount: 1, bundleSize: stat.size, mtime: stat.mtime.toISOString(), coverHash: 'cover', status: 'tagged', url, readCount: 7, mark: true })
+  await Metadata.create({ sourceKey, hash: 'repair-hash', title: 'Current metadata title', status: 'tagged', url, tags: { artist: ['artist'] } })
   const anomaly = {
     id: 'invalid-ehviewer',
     type: 'ehviewer-invalid',
@@ -184,7 +186,7 @@ test('approved ehviewer repair rolls back on transaction failure and only update
 
   const result = await executeApprovedActions({ ...common, executionId: 'repair-ehviewer-success' })
   const repairedBook = await Manga.findByPk('repair-book')
-  const sharedMetadata = await Metadata.findByPk('repair-hash')
+  const sharedMetadata = await Metadata.findByPk(sourceKey)
   assert.equal(result.repairedCount, 1)
   assert.deepEqual(await inspectEhviewerIdentity({ filepath, type: 'zip' }), {
     status: 'parsed',

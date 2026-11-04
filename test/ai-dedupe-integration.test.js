@@ -4,8 +4,8 @@ const { createFixture, scan, archive } = require('./fixtures/dedupe-fixture.cjs'
 
 const semanticPair = { leftId: 'a', rightId: 'b' }
 const semanticBooks = [
-  { id: 'a', title: 'A summer journey', hash: null, tags: {}, url: '', entries: { '01.jpg': 'original page' } },
-  { id: 'b', title: 'ある夏の旅', hash: null, tags: {}, url: '', entries: { 'front.png': 'translated first page', 'last.png': 'extra ending page in the translated edition' } }
+  { id: 'a', title: 'A summer journey', hash: null, metadataKey: 'exhentai:100:a', tags: {}, url: 'https://exhentai.org/g/100/a/', entries: { '01.jpg': 'original page' } },
+  { id: 'b', title: 'ある夏の旅', hash: null, metadataKey: 'exhentai:200:b', tags: {}, url: 'https://exhentai.org/g/200/b/', entries: { 'front.png': 'translated first page', 'last.png': 'extra ending page in the translated edition' } }
 ]
 const fixtureFor = async (t, descriptors) => {
   const fixture = await createFixture(descriptors)
@@ -76,9 +76,9 @@ test('AI targeted import preserves unrelated existing groups and daily scans can
 
 test('full local verification keeps contained chapters as direct pair cases without inferring indirect equivalence', async t => {
   const fixture = await fixtureFor(t, [
-    { id: 'a', title: 'Title Ch.1-3', hash: null, url: '', entries: { '01.jpg': 'one', '02.jpg': 'two', '03.jpg': 'three' } },
-    { id: 'b', title: 'Title Ch.2', hash: null, url: '', entries: { '01.jpg': 'two', '02.jpg': 'three' } },
-    { id: 'c', title: 'Title Ch.2 [Digital]', hash: null, url: '', entries: { '01.jpg': 'other', '02.jpg': 'other ending' } }
+    { id: 'a', title: 'Title Ch.1-3', hash: null, metadataKey: 'exhentai:301:a', url: 'https://exhentai.org/g/301/a/', entries: { '01.jpg': 'one', '02.jpg': 'two', '03.jpg': 'three' } },
+    { id: 'b', title: 'Title Ch.2', hash: null, metadataKey: 'exhentai:302:b', url: 'https://exhentai.org/g/302/b/', entries: { '01.jpg': 'two', '02.jpg': 'three' } },
+    { id: 'c', title: 'Title Ch.2 [Digital]', hash: null, metadataKey: 'exhentai:303:c', url: 'https://exhentai.org/g/303/c/', entries: { '01.jpg': 'other', '02.jpg': 'other ending' } }
   ])
   const report = await scan(fixture, { scanMode: 'full', semanticPairs: [
     { leftId: 'a', rightId: 'b' }, { leftId: 'b', rightId: 'c' }],

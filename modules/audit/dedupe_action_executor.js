@@ -4,7 +4,6 @@ const { Op } = require('sequelize')
 const { normalizeDedupeReview, assertQuarantineRoot, getDedupeActions } = require('./review_validator.js')
 const { verifyDedupeItem } = require('./dedupe_verification.js')
 const { atomicWriteJson } = require('./utils.js')
-const { mergeEffectiveBook } = require('../book_detail.js')
 const { planDedupeOperations, collectOwnedEntries } = require('./dedupe_execution_plan.js')
 const {
   backupExecutionState,
@@ -16,12 +15,6 @@ const {
   restoreMetadataRows,
   createExecutionContext
 } = require('./execution_common.js')
-
-const selectModelFields = (model, value) => Object.fromEntries(
-  Object.keys(model.rawAttributes || {})
-    .filter(key => value[key] !== undefined)
-    .map(key => [key, value[key]])
-)
 
 const executeApprovedDuplicates = async ({
   dedupeReport,
@@ -60,7 +53,9 @@ const executeApprovedDuplicates = async ({
   const droppedIds = new Set()
   const collectionIdTargets = new Map()
   const collectionHashTargets = new Map()
-  const affectedHashes = new Set(duplicateActions.flatMap(action => action.group.items.map(item => item.hash).filter(Boolean)))
+  const participantIds = [...new Set(duplicateActions.flatMap(action => action.group.items.map(item => item.id)))]
+  const participantBooks = await Manga.findAll({ where: { id: { [Op.in]: participantIds } }, attributes: ['id', 'metadataKey'], raw: true })
+  const affectedSourceKeys = new Set(participantBooks.map(book => book.metadataKey).filter(Boolean))
   let nextCollections = JSON.parse(JSON.stringify(collectionList || []))
   let databaseCommitted = false
   let metadataCommitted = false
@@ -101,8 +96,7 @@ const executeApprovedDuplicates = async ({
     assertNotCancelled()
     await setProgress({ phase: 'preparing-execution', completed: 0, total: totalActions, phaseCompleted: 0, phaseTotal: totalActions, currentItem: null })
     await backupExecutionState({ backupDir, databasePath, metadataPath, rendererState })
-    const originalMetadataRows = await snapshotMetadataRows(Metadata, affectedHashes)
-    const participantIds = [...new Set(duplicateActions.flatMap(action => action.group.items.map(item => item.id)))]
+    const originalMetadataRows = await snapshotMetadataRows(Metadata, affectedSourceKeys)
     const beforeState = { mangas: await Manga.findAll({ where: { id: { [Op.in]: participantIds } }, raw: true }), metadata: originalMetadataRows,
       collections: collectionList, rendererState }
     const statePath = path.join(executionDir, 'dedupe-state.json')
@@ -162,18 +156,12 @@ const executeApprovedDuplicates = async ({
             hiddenBook: allBooks.every(book => Boolean(book.hiddenBook))
           }, { transaction: mangaTransaction })
         }
-        const keepMetadata = keepBook?.hash ? await Metadata.findByPk(keepBook.hash, { transaction: metadataTransaction }) : null
-        const effectiveKeeper = keepBook ? mergeEffectiveBook({ manga: keepBook.toJSON(),
-          metadata: keepMetadata?.toJSON() || null,
-          hashPeers: keepBook.hash ? await Manga.findAll({ where: { hash: keepBook.hash }, raw: true, transaction: mangaTransaction }) : [] }) : null
         await Manga.destroy({ where: { id: { [Op.in]: quarantineIds } }, transaction: mangaTransaction })
 
-        if (keepBook?.hash && await Manga.count({ where: { hash: keepBook.hash }, transaction: mangaTransaction }) === 1) {
-          await Metadata.upsert(selectModelFields(Metadata, { ...effectiveKeeper, mark: keepBook.mark }), { transaction: metadataTransaction })
-        }
-        for (const hash of new Set(action.quarantineItems.map(item => item.hash).filter(Boolean))) {
-          if (await Manga.count({ where: { hash }, transaction: mangaTransaction }) === 0) {
-            await Metadata.destroy({ where: { hash }, transaction: metadataTransaction })
+        for (const sourceKey of new Set(removedBooks.map(book => book.metadataKey).filter(Boolean))) {
+          const referenceCount = await Manga.count({ where: { metadataKey: sourceKey }, transaction: mangaTransaction })
+          if (referenceCount === 0) {
+            await Metadata.destroy({ where: { sourceKey }, transaction: metadataTransaction })
           }
         }
         await writeActionLog({ status: 'prepared-database', type: 'dedupe', groupId: action.group.id, keepId: keepBook?.id || null, removedIds: quarantineIds })
@@ -181,7 +169,9 @@ const executeApprovedDuplicates = async ({
 
       const collectionHashMap = new Map()
       for (const [hash, targets] of collectionHashTargets) {
-        if (await Manga.count({ where: { hash }, transaction: mangaTransaction })) collectionHashMap.set(hash, hash)
+        const matches = await Manga.findAll({ where: { hash }, attributes: ['id'], raw: true, transaction: mangaTransaction })
+        if (matches.length > 1) throw new Error(`COLLECTION_HASH_AMBIGUOUS: ${hash}`)
+        if (matches.length === 1) collectionHashMap.set(hash, hash)
         else collectionHashMap.set(hash, targets.size === 1 ? [...targets][0] : null)
       }
       nextCollections = nextCollections.map(collection => ({ ...collection,
@@ -213,7 +203,7 @@ const executeApprovedDuplicates = async ({
       }
       if (metadataCommitted && !databaseCommitted) {
         try {
-          await restoreMetadataRows(Metadata, affectedHashes, originalMetadataRows)
+          await restoreMetadataRows(Metadata, affectedSourceKeys, originalMetadataRows)
           metadataCommitted = false
         } catch (restoreError) {
           await writeActionLog({ status: 'recovery-required', target: 'metadata.sqlite', error: restoreError.stack || restoreError.message })
@@ -238,7 +228,7 @@ const executeApprovedDuplicates = async ({
         source: row.item.filepath, bookId: row.item.id, keepId: row.keep?.id || null }).catch(() => {})
     }
     await atomicWriteJson(statePath, { executionId, reportId: dedupeReport.reportId, review, before: beforeState,
-      after: { mangas: await Manga.findAll({ where: { id: { [Op.in]: participantIds } }, raw: true }), metadata: await snapshotMetadataRows(Metadata, affectedHashes),
+      after: { mangas: await Manga.findAll({ where: { id: { [Op.in]: participantIds } }, raw: true }), metadata: await snapshotMetadataRows(Metadata, affectedSourceKeys),
         collections: nextCollections, rendererState: nextRendererState }, movedFiles }).catch(async error => {
       await writeActionLog({ status: 'recovery-required', target: statePath, error: error.message }).catch(() => {})
     })

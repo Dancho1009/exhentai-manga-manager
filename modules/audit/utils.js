@@ -134,7 +134,7 @@ const parseTags = value => {
 
 const metadataFingerprint = metadata => {
   const values = {}
-  for (const key of ['hash', 'title', 'status', 'rating', 'title_jpn', 'filecount', 'posted', 'filesize', 'category', 'url']) {
+  for (const key of ['sourceKey', 'title', 'status', 'rating', 'title_jpn', 'filecount', 'posted', 'filesize', 'category', 'url']) {
     values[key] = metadata?.[key] ?? null
   }
   values.mark = Boolean(metadata?.mark)

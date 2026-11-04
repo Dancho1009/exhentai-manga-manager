@@ -10,11 +10,8 @@ const verifyDedupeItem = async (item, { Manga, Metadata, sevenZipPath, isCancell
   await ensureExpectedFile(item)
   const raw = await Manga.findByPk(item.id, { raw: true })
   if (!raw || normalizePath(raw.filepath) !== normalizePath(item.filepath) || raw.hash !== item.hash) throw new Error('DEDUPE_RECORD_CHANGED: ' + item.id)
-  const [metadata, peers] = await Promise.all([
-    item.hash ? Metadata.findByPk(item.hash, { raw: true }) : null,
-    item.hash ? Manga.findAll({ where: { hash: item.hash }, raw: true }) : []
-  ])
-  const effective = mergeEffectiveBook({ manga: raw, metadata, hashPeers: peers })
+  const metadata = raw.metadataKey ? await Metadata.findByPk(raw.metadataKey, { raw: true }) : null
+  const effective = mergeEffectiveBook({ manga: raw, metadata })
   if (item.metadataFingerprint && metadataFingerprint(effective) !== item.metadataFingerprint) throw new Error('DEDUPE_METADATA_CHANGED: ' + item.id)
   let ehviewer = item.sourceEvidence?.ehviewer || {}
   if (item.archiveSha256 && item.type !== 'folder') {

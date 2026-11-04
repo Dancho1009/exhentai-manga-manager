@@ -217,12 +217,12 @@ test('different magazine issues stay separate while their direct story overlaps 
     [`${prefix}-${String(index + 1).padStart(2, '0')}.jpg`, `${prefix}-page-${index + 1}`]))
   const chapters = Array.from({ length: 7 }, (_, index) => pages(`chapter-${index + 1}`, 10))
   const fixture = await fixtureFor(t, [
-    { id: 'mag35', title: 'Dascomi Vol.35', hash: null, url: '', tags: {}, entries: { 'cover.jpg': 'mag35-cover', ...chapters[0], 'end.jpg': 'mag35-end' } },
-    { id: 'mag35-color', title: 'Dascomi Vol.35 [Colorized]', hash: null, url: '', tags: {}, entries: { 'cover.jpg': 'colored-cover', ...pages('colored', 10), 'end.jpg': 'colored-end' } },
-    { id: 'mag38', title: 'Dascomi Vol.38', hash: null, url: '', tags: {}, entries: { 'cover.jpg': 'mag38-cover', ...chapters[1], 'end.jpg': 'mag38-end' } },
-    { id: 'mag42', title: 'Dascomi Vol.42', hash: null, url: '', tags: {}, entries: { 'cover.jpg': 'mag42-cover', ...chapters[5], 'end.jpg': 'mag42-end' } },
-    { id: 'serial5', title: '[Creator] Story Ch.1-5', hash: null, url: '', tags: {}, entries: Object.assign({}, ...chapters.slice(0, 5)) },
-    { id: 'serial7', title: '[Creator] Story Ch.1-7', hash: null, url: '', tags: {}, entries: Object.assign({}, ...chapters) }
+    { id: 'mag35', title: 'Dascomi Vol.35', hash: null, metadataKey: 'exhentai:3500:mag35', url: 'https://exhentai.org/g/3500/mag35/', tags: {}, entries: { 'cover.jpg': 'mag35-cover', ...chapters[0], 'end.jpg': 'mag35-end' } },
+    { id: 'mag35-color', title: 'Dascomi Vol.35 [Colorized]', hash: null, metadataKey: 'exhentai:3500:mag35-color', url: 'https://exhentai.org/g/3500/mag35-color/', tags: {}, entries: { 'cover.jpg': 'colored-cover', ...pages('colored', 10), 'end.jpg': 'colored-end' } },
+    { id: 'mag38', title: 'Dascomi Vol.38', hash: null, metadataKey: 'exhentai:3800:mag38', url: 'https://exhentai.org/g/3800/mag38/', tags: {}, entries: { 'cover.jpg': 'mag38-cover', ...chapters[1], 'end.jpg': 'mag38-end' } },
+    { id: 'mag42', title: 'Dascomi Vol.42', hash: null, metadataKey: 'exhentai:4200:mag42', url: 'https://exhentai.org/g/4200/mag42/', tags: {}, entries: { 'cover.jpg': 'mag42-cover', ...chapters[5], 'end.jpg': 'mag42-end' } },
+    { id: 'serial5', title: '[Creator] Story Ch.1-5', hash: null, metadataKey: 'exhentai:5000:serial5', url: 'https://exhentai.org/g/5000/serial5/', tags: {}, entries: Object.assign({}, ...chapters.slice(0, 5)) },
+    { id: 'serial7', title: '[Creator] Story Ch.1-7', hash: null, metadataKey: 'exhentai:7000:serial7', url: 'https://exhentai.org/g/7000/serial7/', tags: {}, entries: Object.assign({}, ...chapters) }
   ])
   const report = await scan(fixture, { scanMode: 'full' })
   const members = group => group.items.map(item => item.id).sort().join(',')
@@ -721,14 +721,15 @@ test('execution rechecks archive bytes even when size and mtime are unchanged, p
   await fs.promises.utimes(item.filepath, stamp.atime, stamp.mtime)
   await assert.rejects(verifyDedupeItem(item, { ...fixture, isCancelled: () => false }), /DEDUPE_CONTENT_CHANGED/)
   const keeper = report.groups[0].items.find(item => item.id === 'a')
-  await fixture.Metadata.update({ url: 'https://nhentai.net/g/123456/' }, { where: { hash: keeper.hash } })
+  await fixture.Metadata.update({ title: 'Changed source title' }, { where: { sourceKey: keeper.metadataKey } })
   await assert.rejects(verifyDedupeItem(keeper, { ...fixture, isCancelled: () => false }), /DEDUPE_METADATA_CHANGED/)
 })
 
 test('new mapped approvals execute quarantine, merge user state and preserve before/after snapshots and history', async t => {
   const fixture = await fixtureFor(t, [{ id: 'a', readCount: 2, hiddenBook: true }, { id: 'b', readCount: 7, mark: true }])
-  await fixture.Metadata.update({ title: 'Effective keeper title' }, { where: { hash: 'sample-a' } })
-  const originalTags = (await fixture.Metadata.findByPk('sample-a')).tags
+  const keeperSourceKey = (await fixture.Manga.findByPk('a')).metadataKey
+  await fixture.Metadata.update({ title: 'Effective keeper title' }, { where: { sourceKey: keeperSourceKey } })
+  const originalTags = (await fixture.Metadata.findByPk(keeperSourceKey)).tags
   const report = await scan(fixture)
   const group = report.groups[0]
   const executionId = 'mapped-execution', executionDir = path.join(fixture.auditStorePath, 'executions', executionId)
@@ -743,9 +744,9 @@ test('new mapped approvals execute quarantine, merge user state and preserve bef
   const keeper = await fixture.Manga.findByPk('a')
   assert.equal(keeper.mark, true)
   assert.equal(keeper.readCount, 7)
-  assert.equal((await fixture.Metadata.findByPk('sample-a')).title, 'Effective keeper title')
-  assert.deepEqual((await fixture.Metadata.findByPk('sample-a')).tags, originalTags)
-  const storedMetadata = await fixture.Metadata.findByPk('sample-a', { raw: true })
+  assert.equal((await fixture.Metadata.findByPk(keeperSourceKey)).title, 'Effective keeper title')
+  assert.deepEqual((await fixture.Metadata.findByPk(keeperSourceKey)).tags, originalTags)
+  const storedMetadata = await fixture.Metadata.findByPk(keeperSourceKey, { raw: true })
   assert.deepEqual(JSON.parse(storedMetadata.tags), originalTags, 'Persisted tags must decode to an object after one JSON parse')
   assert.deepEqual(collections[0].list, ['sample-a'])
   const state = JSON.parse(await fs.promises.readFile(result.statePath, 'utf8'))
@@ -760,11 +761,12 @@ test('new mapped approvals execute quarantine, merge user state and preserve bef
 
 test('metadata rollback preserves structured tags without adding JSON encoding', async t => {
   const fixture = await fixtureFor(t, [{ id: 'a', tags: { artist: ['Original author'], language: ['chinese', 'translated'] } }])
-  const original = (await fixture.Metadata.findByPk('sample-a')).toJSON()
-  const rows = await snapshotMetadataRows(fixture.Metadata, ['sample-a'])
-  await fixture.Metadata.update({ tags: { artist: ['Changed author'] } }, { where: { hash: 'sample-a' } })
-  await restoreMetadataRows(fixture.Metadata, ['sample-a'], rows)
-  assert.deepEqual((await fixture.Metadata.findByPk('sample-a')).toJSON(), original)
+  const sourceKey = (await fixture.Manga.findByPk('a')).metadataKey
+  const original = (await fixture.Metadata.findByPk(sourceKey)).toJSON()
+  const rows = await snapshotMetadataRows(fixture.Metadata, [sourceKey])
+  await fixture.Metadata.update({ tags: { artist: ['Changed author'] } }, { where: { sourceKey } })
+  await restoreMetadataRows(fixture.Metadata, [sourceKey], rows)
+  assert.deepEqual((await fixture.Metadata.findByPk(sourceKey)).toJSON(), original)
 })
 
 test('dedupe workers cancel during manifest enumeration without publishing a completed report', async t => {
