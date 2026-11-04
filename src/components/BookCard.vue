@@ -49,7 +49,7 @@
         :type="book.status === 'non-tag' ? 'info' : book.status === 'tagged' ? 'success' : 'warning'"
         @click="$emit('searchFromTag', book.status)"
       >{{book.status}}</el-tag>
-      <el-rate v-model="bookRating" size="small" allow-half @change="saveBook(Object.assign({}, book, {rating: bookRating}))"/>
+      <el-rate v-model="bookRating" size="small" allow-half @change="saveBook({ id: book.id, rating: bookRating })"/>
     </div>
   </div>
 </template>

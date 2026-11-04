@@ -9,10 +9,14 @@ const { getEhviewerDataFromZip } = require('../fileLoader/zip.js')
 const { readEhviewerFile } = require('../fileLoader/ehviewer.js')
 const { findSameFile } = require('../fileLoader/folder.js')
 const { createBookDetailService } = require('./book_detail.js')
-const { atomicWriteJson } = require('./audit/utils.js')
+const { atomicWriteJson, extractMetadataSourceKey } = require('./audit/utils.js')
 const { pathIdentityKey, relativeLibraryPath } = require('./runtime/app_runtime.js')
 
 const concurrency = value => Math.max(1, Number.parseInt(value, 10) || 1)
+const LOCAL_PATCH_FIELDS = new Set(['filepath', 'relativePath', 'libraryKey', 'type', 'pageCount', 'bundleSize', 'mtime', 'coverPath', 'coverHash', 'status', 'date', 'rating', 'mark', 'hiddenBook', 'readCount', 'exist'])
+const METADATA_PATCH_FIELDS = new Set(['title', 'title_jpn', 'tags', 'filecount', 'posted', 'filesize', 'category'])
+const MANGA_SCAN_ATTRIBUTES = ['id', 'metadataKey', 'hash', 'filepath', 'relativePath', 'libraryKey', 'type', 'pageCount', 'bundleSize', 'mtime', 'coverPath', 'coverHash', 'status', 'date', 'rating', 'url', 'mark', 'hiddenBook', 'readCount', 'exist', 'createdAt', 'updatedAt']
+const pickPatch = (patch, fields) => Object.fromEntries(Object.entries(patch).filter(([key, value]) => fields.has(key) && value !== undefined))
 const normalizeLibraryLoadRequest = request => {
   const value = typeof request === 'boolean'
     ? { scan: request, mode: request ? 'deep' : 'quick' }
@@ -63,29 +67,35 @@ const createLibraryApplication = ({ runtime, Manga, getMetadata, getSetting, get
     if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error('LIBRARY_PATH_OUTSIDE_LIBRARY')
     return target
   }
-  const saveBook = async book => {
+  const saveBook = async patch => {
     assertWritable()
-    if (!book?.id) throw new Error('INVALID_BOOK_ID')
-    const previous = await Manga.findByPk(book.id, { raw: true })
+    if (!patch?.id) throw new Error('INVALID_BOOK_ID')
+    const previous = await Manga.findByPk(patch.id, { attributes: MANGA_SCAN_ATTRIBUTES, raw: true })
     if (!previous) throw new Error('BOOK_NOT_FOUND')
-    book = { ...previous, ...book, ...pathFields(book.filepath) }
-    const mangaAttributes = Manga.rawAttributes ? new Set(Object.keys(Manga.rawAttributes)) : new Set(Object.keys(previous))
-    const mangaValues = Object.fromEntries(Object.entries(book).filter(([key]) => mangaAttributes.has(key)))
-    await Manga.update(mangaValues, { where: { id: book.id } })
-    const peers = await Manga.findAll({ where: { hash: book.hash }, raw: true })
-    const identities = new Set(peers.map(item => {
-      const match = String(item.url || '').match(/\/g\/(\d+)(?:\/([0-9a-z]+))?/i)
-      if (match) return `url:${match[1]}:${match[2] || ''}`
-      const filename = path.basename(item.filepath || '').match(/^(\d{4,})\b/)
-      return filename ? `file:${filename[1]}` : ''
-    }).filter(Boolean))
+    const mangaValues = pickPatch(patch, LOCAL_PATCH_FIELDS)
+    if (Object.hasOwn(patch, 'filepath')) Object.assign(mangaValues, pathFields(patch.filepath))
+    const metadataValues = pickPatch(patch, METADATA_PATCH_FIELDS)
     const Metadata = getMetadata()
-    if (book.hash && (peers.length <= 1 || identities.size === 1)) {
-      const metadataAttributes = Metadata.rawAttributes ? new Set(Object.keys(Metadata.rawAttributes)) : new Set(['hash'])
-      await Metadata.upsert(Object.fromEntries(Object.entries(book).filter(([key]) => metadataAttributes.has(key))))
+    const hasUrl = Object.hasOwn(patch, 'url')
+    if (hasUrl) {
+      const sourceKey = extractMetadataSourceKey(patch.url)
+      if (patch.url && !sourceKey) throw Object.assign(new Error('INVALID_METADATA_SOURCE_URL'), { code: 'INVALID_METADATA_SOURCE_URL' })
+      if (sourceKey) {
+        await Metadata.upsert({ sourceKey, ...metadataValues, url: patch.url })
+        mangaValues.metadataKey = sourceKey
+        mangaValues.url = patch.url
+      } else {
+        mangaValues.metadataKey = null
+        mangaValues.url = patch.url || null
+      }
+    } else if (Object.keys(metadataValues).length) {
+      if (!previous.metadataKey) throw Object.assign(new Error('METADATA_KEY_REQUIRED'), { code: 'METADATA_KEY_REQUIRED' })
+      await Metadata.update(metadataValues, { where: { sourceKey: previous.metadataKey } })
     }
+    if (Object.keys(mangaValues).length) await Manga.update(mangaValues, { where: { id: patch.id } })
     books.invalidateTagCatalog()
-    await onBookChanged({ bookId: book.id, book })
+    const book = await books.getEffectiveBookById(patch.id)
+    await onBookChanged({ bookId: patch.id, book })
     return book
   }
   const load = async ({ scan = false, mode = 'deep' } = {}) => {
@@ -94,7 +104,7 @@ const createLibraryApplication = ({ runtime, Manga, getMetadata, getSetting, get
     const library = getSetting().library || paths.libraryPath
     // An unavailable mount is not an empty library.
     await fs.promises.access(library, fs.constants.R_OK)
-    const existing = (await Manga.findAll({ raw: true })).map(item => ({ ...item, exist: false }))
+    const existing = (await Manga.findAll({ attributes: MANGA_SCAN_ATTRIBUTES, raw: true })).map(item => ({ ...item, exist: false }))
     const byPath = new Map(existing.map(item => [pathIdentityKey(item.filepath || ''), item]))
     const exclude = getSetting().excludeFile ? new RegExp(getSetting().excludeFile) : null
     const files = (await getBookFilelist(library)).filter(file => !exclude || !exclude.test(file.filepath))
@@ -124,10 +134,13 @@ const createLibraryApplication = ({ runtime, Manga, getMetadata, getSetting, get
         }
         const cover = await readCover(file)
         // Physical refresh must not replace edited titles/tags with filenames.
-        const current = { ...(old || { id: randomUUID(), title: path.basename(file.filepath), status: 'non-tag', date: Date.now() }),
-          ...cover, ...pathFields(file.filepath), type: file.type, exist: true }
-        if (old) await Manga.update(current, { where: { id: current.id } })
-        else await Manga.create(current)
+        const updates = { ...cover, ...pathFields(file.filepath), type: file.type, exist: true }
+        if (old) {
+          await Manga.update(updates, { where: { id: old.id } })
+          return { ...old, ...updates }
+        }
+        const current = { id: randomUUID(), date: Date.now(), status: 'non-tag', ...updates }
+        await Manga.create(current)
         return current
       } catch (error) {
         emitLog(`加载 ${file.filepath} 失败：${error.message || error}`)
@@ -167,11 +180,29 @@ const createLibraryApplication = ({ runtime, Manga, getMetadata, getSetting, get
     const book = await books.getEffectiveBookById(bookId)
     if (!book) throw new Error('BOOK_NOT_FOUND')
     const updates = await readCover(book)
-    await saveBook({ ...book, ...updates })
-    return updates
+    await Manga.update(updates, { where: { id: book.id } })
+    books.invalidateTagCatalog()
+    const updated = await books.getEffectiveBookById(book.id)
+    await onBookChanged({ bookId: book.id, book: updated })
+    return updated
+  }
+
+  const refreshMetadata = async ({ bookId, url, metadata = {} } = {}) => {
+    assertWritable()
+    const previous = await Manga.findByPk(bookId, { attributes: MANGA_SCAN_ATTRIBUTES, raw: true })
+    if (!previous) throw new Error('BOOK_NOT_FOUND')
+    const sourceKey = extractMetadataSourceKey(url)
+    if (!sourceKey) throw Object.assign(new Error('INVALID_METADATA_SOURCE_URL'), { code: 'INVALID_METADATA_SOURCE_URL' })
+    const sourceValues = pickPatch(metadata, new Set(['title', 'title_jpn', 'tags', 'filecount', 'posted', 'filesize', 'category', 'rating']))
+    await getMetadata().upsert({ sourceKey, ...sourceValues, url })
+    await Manga.update({ metadataKey: sourceKey, url }, { where: { id: bookId } })
+    books.invalidateTagCatalog()
+    const book = await books.getEffectiveBookById(bookId)
+    await onBookChanged({ bookId, book })
+    return book
   }
   const patch = async () => {
-    const list = await Manga.findAll({ raw: true })
+    const list = await Manga.findAll({ attributes: ['id'], raw: true })
     let complete = 0
     for (const book of list) {
       try {
@@ -238,6 +269,7 @@ const createLibraryApplication = ({ runtime, Manga, getMetadata, getSetting, get
     if (name === 'force-gene-book-list') return coordinator.runMutation('rebuild-library', rebuild)
     if (name === 'patch-local-metadata') return coordinator.runMutation('patch-local-metadata', patch)
     if (name === 'patch-local-metadata-by-book') return coordinator.runMutation(name, () => patchBook(args[0]?.id))
+    if (name === 'refresh-metadata') return coordinator.runMutation(name, () => refreshMetadata(args[0]))
     if (name === 'get-ehviewer-data') {
       const filepath = assertLibraryPath(String(args[0] || ''))
       const stat = await fs.promises.stat(filepath)
@@ -274,7 +306,7 @@ const createLibraryApplication = ({ runtime, Manga, getMetadata, getSetting, get
     if (name === 'delete-local-book') return coordinator.runMutation('delete-local-book', async () => {
       assertWritable()
       const filepath = assertLibraryPath(args[0])
-      const deletedBooks = await Manga.findAll({ where: { filepath }, raw: true })
+      const deletedBooks = await Manga.findAll({ where: { filepath }, attributes: ['id', 'hash', 'filepath'], raw: true })
       await removePath(filepath, { recursive: true, force: false })
       await Manga.destroy({ where: { filepath } })
       for (const book of deletedBooks) await removeBookFromCollections(book)

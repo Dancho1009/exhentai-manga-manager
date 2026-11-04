@@ -255,19 +255,11 @@ export const useAppStore = defineStore('appStore', {
       }
     },
     async resetMetadata (book) {
-      book.title = this.returnFileName(book)
-      book.title_jpn = null
-      book.posted = null
-      book.filecount = null
-      book.rating = null
-      book.filesize = null
-      book.category = null
-      book.tags = {}
-      book.status = 'non-tag'
-      book.url = null
-      await this.saveBook(book)
+      const patch = { id: book.id, metadataKey: null, url: null }
+      Object.assign(book, patch)
+      return this.saveBook(patch)
     },
-    saveBook (book) {
+    saveBook (patch) {
       if (this.auditLocked) {
         const language = this.setting.language || 'zh-CN'
         const message = language === 'en-US'
@@ -278,11 +270,11 @@ export const useAppStore = defineStore('appStore', {
         this.printMessage('warning', message)
         return Promise.resolve(false)
       }
-      return runtimeApi.library.saveBook(_.cloneDeep(book))
+      return runtimeApi.library.saveBook(_.cloneDeep(patch))
     },
     async switchMark (book) {
       book.mark = !book.mark
-      await this.saveBook(book)
+      await this.saveBook({ id: book.id, mark: book.mark })
     },
     isChineseTranslatedManga (book) {
       return _.includes(book?.tags?.language, 'chinese') ? true : false
@@ -292,8 +284,9 @@ export const useAppStore = defineStore('appStore', {
     },
     async pasteTagClipboard (book) {
       const text = await runtimeApi.readTextFromClipboard()
-      _.assign(book, JSON.parse(text))
-      await this.saveBook(book)
+      const patch = { id: book.id, ..._.pick(JSON.parse(text), ['tags', 'status', 'category']) }
+      _.assign(book, patch)
+      await this.saveBook(patch)
     },
     filterFolderMethod (node, keyword) {
       if (!keyword) return true

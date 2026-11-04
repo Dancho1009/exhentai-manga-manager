@@ -1,9 +1,10 @@
-const path = require('path')
 const { safeSend } = require('./electron_window_messenger.js')
 const { parseTags } = require('./audit/utils.js')
 
 const MAX_BOOK_ID_LENGTH = 128
 const MAX_NAVIGATION_ITEMS = 20000
+const MANGA_READ_ATTRIBUTES = ['id', 'metadataKey', 'hash', 'filepath', 'relativePath', 'libraryKey', 'type', 'pageCount', 'bundleSize', 'mtime', 'coverPath', 'coverHash', 'status', 'date', 'rating', 'url', 'mark', 'hiddenBook', 'readCount', 'exist', 'createdAt', 'updatedAt']
+const METADATA_READ_ATTRIBUTES = ['sourceKey', 'title', 'title_jpn', 'tags', 'filecount', 'posted', 'filesize', 'category', 'url', 'rating']
 
 const normalizeBookId = value => {
   const bookId = String(value || '').trim()
@@ -121,23 +122,35 @@ const createBookDetailWindowRegistry = ({ isWindowAvailable = win => Boolean(win
   }
 }
 
-const getBookIdentity = book => {
-  const urlIdentity = String(book?.url || '').match(/\/g\/(\d+)(?:\/([0-9a-z]+))?/i)
-  if (urlIdentity) return `url:${urlIdentity[1]}:${urlIdentity[2] || ''}`
-  const filenameIdentity = path.basename(book?.filepath || '').match(/^(\d{4,})\b/)
-  return filenameIdentity ? `file:${filenameIdentity[1]}` : ''
-}
-
-const hasConflictingHashIdentities = books => {
-  if (!Array.isArray(books) || books.length < 2) return false
-  const identities = new Set(books.map(getBookIdentity).filter(Boolean))
-  return identities.size !== 1
-}
-
-const mergeEffectiveBook = ({ manga, metadata, hashPeers = [] }) => {
+const mergeEffectiveBook = ({ manga, metadata }) => {
   if (!manga) return null
-  if (!metadata || hasConflictingHashIdentities(hashPeers)) return { ...manga }
-  return { ...manga, ...metadata, id: manga.id, filepath: manga.filepath, coverPath: manga.coverPath }
+  const localRating = manga.rating !== null && manga.rating !== undefined ? manga.rating : null
+  const result = {
+    ...manga,
+    title: null,
+    title_jpn: null,
+    tags: {},
+    filecount: null,
+    posted: null,
+    filesize: null,
+    category: null,
+    url: manga.url || null,
+    rating: localRating,
+    status: manga.status || 'non-tag',
+    mark: Boolean(manga.mark),
+    hiddenBook: Boolean(manga.hiddenBook),
+    readCount: Number(manga.readCount || 0)
+  }
+  if (!metadata) return result
+  result.title = metadata.title ?? null
+  result.title_jpn = metadata.title_jpn ?? null
+  result.tags = parseTags(metadata.tags)
+  result.filecount = metadata.filecount ?? null
+  result.posted = metadata.posted ?? null
+  result.filesize = metadata.filesize ?? null
+  result.category = metadata.category ?? null
+  result.rating = localRating !== null ? localRating : (metadata.rating ?? null)
+  return result
 }
 
 const appendTags = (catalog, tags) => {
@@ -191,54 +204,34 @@ const createBookDetailService = ({ Manga, getMetadata }) => {
   const getEffectiveBooks = async () => {
     const Metadata = getMetadata()
     const [mangaRows, metadataRows] = await Promise.all([
-      Manga.findAll({ raw: true }),
-      Metadata.findAll({ raw: true })
+      Manga.findAll({ attributes: MANGA_READ_ATTRIBUTES, raw: true }),
+      Metadata.findAll({ attributes: METADATA_READ_ATTRIBUTES, raw: true })
     ])
     const mangas = mangaRows.map(toPlainRow)
     const metadataMap = new Map(metadataRows.map(row => {
       const metadata = toPlainRow(row)
-      return [metadata.hash, metadata]
+      return [metadata.sourceKey, metadata]
     }))
-    const hashPeers = new Map()
-    for (const manga of mangas) {
-      if (!manga.hash) continue
-      if (!hashPeers.has(manga.hash)) hashPeers.set(manga.hash, [])
-      hashPeers.get(manga.hash).push(manga)
-    }
-    return mangas.map(manga => mergeEffectiveBook({
-      manga,
-      metadata: manga.hash ? metadataMap.get(manga.hash) : null,
-      hashPeers: manga.hash ? hashPeers.get(manga.hash) : []
-    }))
+    return mangas.map(manga => mergeEffectiveBook({ manga, metadata: manga.metadataKey ? metadataMap.get(manga.metadataKey) : null }))
   }
 
   const getEffectiveBookById = async value => {
     const bookId = normalizeBookId(value)
     if (!bookId) return null
-    const mangaModel = await Manga.findByPk(bookId)
+    const mangaModel = await Manga.findByPk(bookId, { attributes: MANGA_READ_ATTRIBUTES })
     if (!mangaModel) return null
 
     const manga = mangaModel.toJSON ? mangaModel.toJSON() : { ...mangaModel }
-    if (!manga.hash) return manga
-
     const Metadata = getMetadata()
-    const [metadataModel, hashPeers] = await Promise.all([
-      Metadata.findByPk(manga.hash),
-      Manga.findAll({ where: { hash: manga.hash }, raw: true })
-    ])
+    const metadataModel = manga.metadataKey ? await Metadata.findByPk(manga.metadataKey, { attributes: METADATA_READ_ATTRIBUTES }) : null
     const metadata = metadataModel?.toJSON ? metadataModel.toJSON() : metadataModel
-    return mergeEffectiveBook({ manga, metadata, hashPeers })
+    return mergeEffectiveBook({ manga, metadata })
   }
 
   const getTagCatalog = async ({ force = false } = {}) => {
     if (tagCatalogCache && !force) return tagCatalogCache
-    const Metadata = getMetadata()
-    const [mangaRows, metadataRows] = await Promise.all([
-      Manga.findAll({ attributes: ['tags'], raw: true }),
-      Metadata.findAll({ attributes: ['tags'], raw: true })
-    ])
     const catalog = new Map()
-    for (const row of [...mangaRows, ...metadataRows]) appendTags(catalog, row.tags)
+    for (const book of await getEffectiveBooks()) appendTags(catalog, book.tags)
     tagCatalogCache = Object.fromEntries(
       [...catalog.entries()]
         .sort(([left], [right]) => left.localeCompare(right))
@@ -264,8 +257,6 @@ module.exports = {
   normalizeBookId,
   normalizeBookDetailContext,
   createBookDetailWindowRegistry,
-  getBookIdentity,
-  hasConflictingHashIdentities,
   mergeEffectiveBook,
   matchesBookSearch,
   createBookDetailService

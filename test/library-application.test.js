@@ -6,15 +6,19 @@ const path = require('node:path')
 const { createLibraryApplication } = require('../modules/library_application.js')
 
 test('shared library save persists stable path identity and rejects paths outside the library', async () => {
-  const updates = []
-  const rows = [{ id: 'book-1', hash: 'hash-1', filepath: '/library/old.cbz', title: 'Old' }]
+  const mangaUpdates = []
+  const metadataUpdates = []
+  const rows = [{ id: 'book-1', hash: 'hash-1', metadataKey: 'exhentai:1:token', filepath: '/library/old.cbz', title: 'Old', rating: 4 }]
   const Manga = {
-    rawAttributes: { id: {}, hash: {}, filepath: {}, relativePath: {}, libraryKey: {}, title: {} },
+    rawAttributes: { id: {}, hash: {}, metadataKey: {}, filepath: {}, relativePath: {}, libraryKey: {}, title: {}, rating: {} },
     findByPk: async id => rows.find(row => row.id === id),
-    update: async (values, options) => updates.push({ values, options }),
+    update: async (values, options) => mangaUpdates.push({ values, options }),
     findAll: async () => rows
   }
-  const Metadata = { upsert: async () => {} }
+  const Metadata = {
+    rawAttributes: { sourceKey: {}, hash: {}, title: {}, rating: {} },
+    update: async (values, options) => metadataUpdates.push({ values, options })
+  }
   const runtime = {
     libraryKey: 'fixture',
     paths: { libraryPath: '/library', storePath: '/data', tempPath: '/tmp', coverPath: '/data/cover', viewerPath: '/data/viewer', sevenZipPath: '/usr/bin/7zz' },
@@ -26,9 +30,78 @@ test('shared library save persists stable path identity and rejects paths outsid
     books: { invalidateTagCatalog: () => {}, getEffectiveBookById: async id => rows.find(row => row.id === id) } })
 
   await app.saveBook({ id: 'book-1', filepath: path.posix.join('/library', 'updated.cbz'), title: 'Updated' })
-  assert.equal(updates[0].values.relativePath, 'updated.cbz')
-  assert.equal(updates[0].values.libraryKey, 'fixture')
+  assert.equal(mangaUpdates[0].values.relativePath, 'updated.cbz')
+  assert.equal(mangaUpdates[0].values.libraryKey, 'fixture')
+  assert.equal(Object.hasOwn(mangaUpdates[0].values, 'title'), false)
+  assert.equal(Object.hasOwn(mangaUpdates[0].values, 'rating'), false)
+  assert.deepEqual(metadataUpdates, [{ values: { title: 'Updated' }, options: { where: { sourceKey: 'exhentai:1:token' } } }])
   await assert.rejects(app.saveBook({ id: 'book-1', filepath: '/outside/book.cbz' }), error => error.message === 'LIBRARY_PATH_OUTSIDE_LIBRARY')
+})
+
+test('ordinary save treats rating omission, null, and zero as explicit Manga patches', async () => {
+  const mangaUpdates = []
+  const metadataUpdates = []
+  const row = { id: 'book-1', metadataKey: 'exhentai:1:token', filepath: '/library/book.cbz', rating: 4 }
+  const Manga = {
+    rawAttributes: { id: {}, metadataKey: {}, filepath: {}, rating: {}, title: {} },
+    findByPk: async () => ({ ...row }),
+    update: async (values, options) => mangaUpdates.push({ values, options })
+  }
+  const Metadata = { update: async (values, options) => metadataUpdates.push({ values, options }) }
+  const runtime = { libraryKey: 'fixture', paths: { libraryPath: '/library', storePath: '/data', tempPath: '/tmp', coverPath: '/data/cover', viewerPath: '/data/viewer', sevenZipPath: '/usr/bin/7zz' }, capabilities: { canMutateLibrary: true }, toLocalPath: value => value }
+  const app = createLibraryApplication({ runtime, Manga, getMetadata: () => Metadata, getSetting: () => ({ library: '/library' }), books: { invalidateTagCatalog: () => {}, getEffectiveBookById: async id => ({ ...row, id }) }, coordinator: { runMutation: (_name, task) => task() } })
+
+  await app.saveBook({ id: 'book-1', title: 'Title only' })
+  await app.saveBook({ id: 'book-1', rating: null })
+  await app.saveBook({ id: 'book-1', rating: 0 })
+
+  assert.equal(mangaUpdates.length, 2)
+  assert.equal(mangaUpdates[0].values.rating, null)
+  assert.equal(mangaUpdates[1].values.rating, 0)
+  assert.deepEqual(metadataUpdates, [{ values: { title: 'Title only' }, options: { where: { sourceKey: 'exhentai:1:token' } } }])
+})
+
+test('source refresh writes Metadata first and leaves it on Manga-link failure', async () => {
+  const events = []
+  const row = { id: 'book-1', metadataKey: 'exhentai:1:old', filepath: '/library/book.cbz', url: 'old-url', rating: 2 }
+  const Manga = {
+    rawAttributes: { id: {}, metadataKey: {}, filepath: {}, url: {}, rating: {} },
+    findByPk: async () => ({ ...row }),
+    update: async (values, options) => {
+      events.push(['manga', values, options])
+      if (values.metadataKey === 'exhentai:2:newtoken') throw new Error('MANGA_LINK_FAILED')
+    }
+  }
+  const Metadata = {
+    upsert: async (values, options) => events.push(['metadata', values, options])
+  }
+  const runtime = { libraryKey: 'fixture', paths: { libraryPath: '/library', storePath: '/data', tempPath: '/tmp', coverPath: '/data/cover', viewerPath: '/data/viewer', sevenZipPath: '/usr/bin/7zz' }, capabilities: { canMutateLibrary: true } }
+  const app = createLibraryApplication({ runtime, Manga, getMetadata: () => Metadata, getSetting: () => ({ library: '/library' }), books: { invalidateTagCatalog: () => {}, getEffectiveBookById: async id => ({ ...row, id }) }, coordinator: { runMutation: (_name, task) => task() } })
+
+  await assert.rejects(app.operation('refresh-metadata', [{ bookId: 'book-1', url: 'https://exhentai.org/g/2/newtoken/', metadata: { title: 'Fresh', rating: 4.5, tags: { artist: ['a'] } } }]), /MANGA_LINK_FAILED/)
+
+  assert.equal(events[0][0], 'metadata')
+  assert.deepEqual(events[0][1], { sourceKey: 'exhentai:2:newtoken', title: 'Fresh', rating: 4.5, tags: { artist: ['a'] }, url: 'https://exhentai.org/g/2/newtoken/' })
+  assert.equal(events[1][0], 'manga')
+})
+
+test('reset patch clears only current metadata association and URL', async () => {
+  const updates = []
+  const row = { id: 'book-1', metadataKey: 'exhentai:1:token', url: 'https://exhentai.org/g/1/token/', rating: 0, filepath: '/library/book.cbz', readCount: 8 }
+  const Manga = {
+    rawAttributes: { id: {}, metadataKey: {}, url: {}, rating: {}, filepath: {}, readCount: {} },
+    findByPk: async () => ({ ...row }),
+    update: async (values, options) => updates.push({ values, options })
+  }
+  const metadataCalls = []
+  const Metadata = { update: async (...args) => metadataCalls.push(args), destroy: async (...args) => metadataCalls.push(args) }
+  const runtime = { libraryKey: 'fixture', paths: { libraryPath: '/library', storePath: '/data', tempPath: '/tmp', coverPath: '/data/cover', viewerPath: '/data/viewer', sevenZipPath: '/usr/bin/7zz' }, capabilities: { canMutateLibrary: true } }
+  const app = createLibraryApplication({ runtime, Manga, getMetadata: () => Metadata, getSetting: () => ({ library: '/library' }), books: { invalidateTagCatalog: () => {}, getEffectiveBookById: async id => ({ ...row, id }) }, coordinator: { runMutation: (_name, task) => task() } })
+
+  await app.saveBook({ id: 'book-1', metadataKey: null, url: null })
+
+  assert.deepEqual(updates[0].values, { metadataKey: null, url: null })
+  assert.deepEqual(metadataCalls, [])
 })
 
 test('shared delete operation keeps desktop trash policy at the adapter boundary', async () => {

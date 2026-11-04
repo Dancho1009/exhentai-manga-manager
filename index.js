@@ -721,38 +721,12 @@ const loadLegecyBookListFromFile = async () => {
 }
 
 const loadBookListFromDatabase = async () => {
-  let bookList = await Manga.findAll()
-  bookList = bookList.map(b => b.toJSON())
+  let bookList = await desktopLibrary.load({ scan: false, mode: 'quick' })
   if (_.isEmpty(bookList)) {
-    bookList = await loadLegecyBookListFromFile()
-    await saveBookListToDatabase(bookList)
-  }
-  let metadataList = await Metadata.findAll()
-  metadataList = metadataList.map(m => m.toJSON())
-  const metadataMap = new Map(metadataList.map(metadata => [metadata.hash, metadata]))
-  const hashGroups = _.groupBy(bookList, 'hash')
-  const conflictingHashes = new Set(Object.entries(hashGroups)
-    .filter(([, books]) => {
-      if (books.length < 2) return false
-      const identities = new Set(books.map(book => {
-        const urlIdentity = String(book.url || '').match(/\/g\/(\d+)(?:\/([0-9a-z]+))?/i)
-        if (urlIdentity) return `url:${urlIdentity[1]}:${urlIdentity[2] || ''}`
-        const filenameIdentity = path.basename(book.filepath || '').match(/^(\d{4,})\b/)
-        return filenameIdentity ? `file:${filenameIdentity[1]}` : ''
-      }).filter(Boolean))
-      return identities.size !== 1
-    })
-    .map(([hash]) => hash))
-  const bookListLength = bookList.length
-  for (let i = 0; i < bookListLength; i++) {
-    const book = bookList[i]
-    const findMetadata = metadataMap.get(book.hash)
-    if (findMetadata && !conflictingHashes.has(book.hash)) {
-      if (!libraryTaskCoordinator.getState().auditRunning && book.status === 'non-tag' && findMetadata.status !== 'non-tag') await Manga.update(findMetadata, { where: { id: book.id } })
-      Object.assign(book, findMetadata)
-    } else if (!findMetadata && !libraryTaskCoordinator.getState().auditRunning) {
-      setProgressBar((i + 1) / bookListLength)
-      await Metadata.upsert(book)
+    const legacyBookList = await loadLegecyBookListFromFile()
+    if (!_.isEmpty(legacyBookList)) {
+      await saveBookListToDatabase(legacyBookList)
+      bookList = await desktopLibrary.load({ scan: false, mode: 'quick' })
     }
   }
   setProgressBar(-1)
@@ -761,21 +735,12 @@ const loadBookListFromDatabase = async () => {
 
 const saveBookListToDatabase = async (data) => {
   console.log('Empty Exist BookList and Saved New BookList')
+  const localFields = ['id', 'coverPath', 'hash', 'filepath', 'type', 'pageCount', 'bundleSize', 'mtime', 'coverHash', 'status', 'date', 'rating', 'url', 'mark', 'hiddenBook', 'readCount', 'exist', 'createdAt', 'updatedAt', 'relativePath', 'libraryKey']
+  const localRows = data.map(book => Object.fromEntries(localFields
+    .filter(key => Object.hasOwn(book, key))
+    .map(key => [key, book[key]])))
   await Manga.destroy({ truncate: true })
-  await Manga.bulkCreate(data)
-}
-
-const saveBookToDatabase = async (book) => {
-  await Manga.update(book, { where: { id: book.id } })
-  const hashBooks = await Manga.findAll({ where: { hash: book.hash }, raw: true })
-  const identities = new Set(hashBooks.map(item => {
-    const urlIdentity = String(item.url || '').match(/\/g\/(\d+)(?:\/([0-9a-z]+))?/i)
-    if (urlIdentity) return `url:${urlIdentity[1]}:${urlIdentity[2] || ''}`
-    const filenameIdentity = path.basename(item.filepath || '').match(/^(\d{4,})\b/)
-    return filenameIdentity ? `file:${filenameIdentity[1]}` : ''
-  }).filter(Boolean))
-  if (hashBooks.length <= 1 || identities.size === 1) await Metadata.upsert(book)
-  console.log(`Saved ${book.title}`)
+  await Manga.bulkCreate(localRows)
 }
 
 const prepareImportSqliteCopy = async (sourcePath) => {
@@ -989,7 +954,7 @@ const runImportSqliteWorkers = async ({ sqlitePath, bookList }) => {
           const book = bookById.get(bookId)
           if (!book) return
           _.assign(book, metadata, { status: 'tagged' })
-          await saveBookToDatabase(book)
+          await desktopLibrary.saveBook({ id: bookId, ...metadata, status: 'tagged' })
         })
         saveQueue.catch(error => settleReject(error))
       }
@@ -1324,7 +1289,7 @@ const handlePatchLocalMetadata = async () => {
       if (targetFilePath && coverPath) {
         const hash = targetHash || createHash('sha1').update(fs.readFileSync(targetFilePath)).digest('hex')
         _.assign(book, { type, coverPath, hash, pageCount, bundleSize, mtime: mtime.toJSON(), coverHash })
-        await saveBookToDatabase(book)
+        await Manga.update({ type, coverPath, hash, pageCount, bundleSize, mtime: mtime.toJSON(), coverHash }, { where: { id: book.id } })
       }
       if ((i + 1) % 50 === 0) await clearFolder(TEMP_PATH)
       setProgressBar(i / bookListLength)

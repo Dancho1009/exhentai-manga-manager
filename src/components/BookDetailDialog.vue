@@ -30,7 +30,7 @@
           <div class="prev-manga-pane" @click="$emit('jumpMangeDetail', -1)"><el-icon text><CaretLeft20Regular /></el-icon></div>
         </el-row>
         <el-row :gutter="20" class="book-detail-rate">
-          <el-rate v-model="bookDetail.rating" size="large" allow-half :disabled="auditLocked" @change="saveBook(bookDetail)"/>
+          <el-rate v-model="bookDetail.rating" size="large" allow-half :disabled="auditLocked" @change="saveBook({ id: bookDetail.id, rating: bookDetail.rating })"/>
         </el-row>
         <el-row class="book-detail-function">
           <el-descriptions :column="1">
@@ -69,21 +69,21 @@
         <el-scrollbar class="book-tag-frame">
           <div v-if="editingTag">
             <div class="edit-line">
-              <el-input v-model="bookDetail.title_jpn" :placeholder="$t('m.title')" :disabled="auditLocked" @change="saveBook(bookDetail)"></el-input>
+              <el-input v-model="bookDetail.title_jpn" :placeholder="$t('m.title')" :disabled="auditLocked" @change="saveBook({ id: bookDetail.id, title_jpn: bookDetail.title_jpn })"></el-input>
             </div>
             <div class="edit-line">
-              <el-input v-model="bookDetail.title" :placeholder="$t('m.englishTitle')" :disabled="auditLocked" @change="saveBook(bookDetail)"></el-input>
+              <el-input v-model="bookDetail.title" :placeholder="$t('m.englishTitle')" :disabled="auditLocked" @change="saveBook({ id: bookDetail.id, title: bookDetail.title })"></el-input>
             </div>
             <div class="edit-line">
-              <el-select v-model="bookDetail.status" :placeholder="$t('m.metadataStatus')" :disabled="auditLocked" @change="saveBook(bookDetail)">
+              <el-select v-model="bookDetail.status" :placeholder="$t('m.metadataStatus')" :disabled="auditLocked" @change="saveBook({ id: bookDetail.id, status: bookDetail.status })">
                 <el-option v-for="status in statusOption" :value="status" :key="status" :label="status" />
               </el-select>
             </div>
             <div class="edit-line">
-              <el-input v-model="bookDetail.url" :placeholder="$t('m.ehexAddress')" :disabled="auditLocked" @change="saveBook(bookDetail)"></el-input>
+              <el-input v-model="bookDetail.url" :placeholder="$t('m.ehexAddress')" :disabled="auditLocked" @change="saveBook({ id: bookDetail.id, url: bookDetail.url })"></el-input>
             </div>
             <div class="edit-line">
-              <el-select v-model="bookDetail.category" :placeholder="$t('m.category')" :disabled="auditLocked" @change="saveBook(bookDetail)" clearable>
+              <el-select v-model="bookDetail.category" :placeholder="$t('m.category')" :disabled="auditLocked" @change="saveBook({ id: bookDetail.id, category: bookDetail.category })" clearable>
                 <el-option v-for="cat in categoryOption" :value="cat" :key="cat" :label="cat" />
               </el-select>
             </div>
@@ -356,7 +356,7 @@ const openUrl = (url) => {
 }
 const triggerHiddenBook = async (book) => {
   book.hiddenBook = !book.hiddenBook
-  await saveBook(book)
+  await saveBook({ id: book.id, hiddenBook: book.hiddenBook })
 }
 
 
@@ -381,7 +381,6 @@ const openLocalBook = (book) => {
 const rescanBook = async (book) => {
   const bookInfo = await runtimeApi.library.operation('patch-local-metadata-by-book', [_.cloneDeep(book)])
   _.assign(book, bookInfo)
-  await saveBook(book)
   printMessage('success', t('c.rescanSuccess'))
 }
 const deleteBook = async (book) => {
@@ -581,7 +580,7 @@ const saveBookTags = (book) => {
     }
   })
   book.tags = Object.assign(sortedTags, compactTags)
-  saveBook(book)
+  saveBook({ id: book.id, tags: book.tags })
 }
 const addTagCat = () => {
   ElMessageBox.prompt(t('c.inputCategoryName'), t('m.addCategory'), {

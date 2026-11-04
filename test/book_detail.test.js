@@ -6,7 +6,6 @@ const {
   createBookDetailService,
   createBookDetailWindowRegistry,
   normalizeBookDetailContext,
-  hasConflictingHashIdentities,
   mergeEffectiveBook,
   matchesBookSearch
 } = require('../modules/book_detail.js')
@@ -81,90 +80,135 @@ test('book detail window registry broadcasts to every window except the source',
   assert.equal(registry.size, 0)
 })
 
-test('detects conflicting identities among books sharing a hash', () => {
-  assert.equal(hasConflictingHashIdentities([
-    { filepath: '3865827-a.zip', url: 'https://exhentai.org/g/3865827/token/' },
-    { filepath: '3865827-b.zip', url: 'https://e-hentai.org/g/3865827/token/' }
-  ]), false)
-  assert.equal(hasConflictingHashIdentities([
-    { filepath: '3865827-a.zip', url: 'https://exhentai.org/g/3865827/token/' },
-    { filepath: '3892327-b.zip', url: 'https://exhentai.org/g/3892327/other/' }
-  ]), true)
-})
-
-test('merges shared metadata only when the hash identity is unambiguous', () => {
-  const manga = { id: '7', hash: 'abc', filepath: 'book.zip', coverPath: 'cover.webp', title: 'local' }
-  const metadata = { hash: 'abc', title: 'shared', filepath: 'wrong.zip', coverPath: 'wrong.webp' }
-  const merged = mergeEffectiveBook({
-    manga,
-    metadata,
-    hashPeers: [
-      { filepath: '3865827-a.zip', url: 'https://exhentai.org/g/3865827/token/' },
-      { filepath: '3865827-b.zip', url: 'https://e-hentai.org/g/3865827/token/' }
-    ]
-  })
-  assert.equal(merged.title, 'shared')
-  assert.equal(merged.filepath, 'book.zip')
-  assert.equal(merged.coverPath, 'cover.webp')
-
-  const conflicted = mergeEffectiveBook({
-    manga,
-    metadata,
-    hashPeers: [
-      { filepath: '3865827-a.zip', url: 'https://exhentai.org/g/3865827/token/' },
-      { filepath: '3892327-b.zip', url: 'https://exhentai.org/g/3892327/other/' }
-    ]
-  })
-  assert.equal(conflicted.title, 'local')
-})
-
-test('book detail service resolves effective data and builds a compact tag catalog', async () => {
+test('reads effective source fields through metadataKey and keeps Manga-local fields', () => {
   const manga = {
-    id: '7',
-    hash: 'abc',
-    filepath: '3865827-book.zip',
-    coverPath: 'cover.webp',
-    title: 'local',
-    tags: { artist: ['local-artist'] }
+    id: '7', hash: 'same-content', metadataKey: 'exhentai:3865827:token', filepath: 'book.zip',
+    coverPath: 'cover.webp', title: 'legacy snapshot', tags: { legacy: ['tag'] },
+    url: 'https://exhentai.org/g/3865827/token/', rating: null, status: 'tagged', mark: true, readCount: 2
   }
+  const metadata = {
+    sourceKey: 'exhentai:3865827:token', hash: 'different-compatibility-hash', title: 'source title',
+    title_jpn: '源标题', tags: { artist: ['source-artist'] }, filecount: 12, posted: 123,
+    filesize: 456, category: 'Manga', url: 'https://exhentai.org/g/3865827/token/?page=2', rating: 4.5,
+    status: 'metadata-status', mark: false
+  }
+
+  const result = mergeEffectiveBook({ manga, metadata })
+
+  assert.equal(result.title, 'source title')
+  assert.equal(result.title_jpn, '源标题')
+  assert.deepEqual(result.tags, { artist: ['source-artist'] })
+  assert.equal(result.filecount, 12)
+  assert.equal(result.category, 'Manga')
+  assert.equal(result.url, manga.url)
+  assert.equal(result.rating, 4.5)
+  assert.equal(result.status, manga.status)
+  assert.equal(result.mark, manga.mark)
+  assert.equal(result.metadataKey, metadata.sourceKey)
+  assert.equal(result.hash, manga.hash)
+  assert.equal(result.filepath, manga.filepath)
+  assert.equal(result.coverPath, manga.coverPath)
+})
+
+test('clears source fields when metadataKey or Metadata is missing without legacy fallback', () => {
+  const manga = {
+    id: '7', hash: 'same-content', metadataKey: null, filepath: 'book.zip', coverPath: 'cover.webp',
+    title: 'legacy title', title_jpn: 'legacy japanese', tags: { legacy: ['tag'] }, filecount: 8,
+    posted: 1, filesize: 2, category: 'legacy', url: 'local-url', rating: null, status: 'tagged'
+  }
+
+  const withoutKey = mergeEffectiveBook({ manga, metadata: null })
+  const withMissingMetadata = mergeEffectiveBook({ manga: { ...manga, metadataKey: 'exhentai:1:missing' }, metadata: null })
+
+  assert.equal(withoutKey.title, null)
+  assert.equal(withoutKey.title_jpn, null)
+  assert.deepEqual(withoutKey.tags, {})
+  assert.equal(withoutKey.filecount, null)
+  assert.equal(withoutKey.category, null)
+  assert.equal(withoutKey.url, 'local-url')
+  assert.equal(withoutKey.rating, null)
+  assert.equal(withoutKey.status, 'tagged')
+  assert.equal(withMissingMetadata.title, null)
+  assert.deepEqual(withMissingMetadata.tags, {})
+})
+
+test('book detail service resolves same hash and different source keys independently', async () => {
+  const mangas = [
+    { id: 'a', hash: 'same', metadataKey: 'exhentai:1:aaa', filepath: 'a.zip', url: 'url-a', rating: null, tags: {} },
+    { id: 'b', hash: 'same', metadataKey: 'ehentai:1:aaa', filepath: 'b.zip', url: 'url-b', rating: null, tags: {} },
+    { id: 'c', hash: 'other', metadataKey: 'exhentai:1:aaa', filepath: 'c.zip', url: 'url-c', rating: null, tags: {} }
+  ]
+  const metadata = [
+    { sourceKey: 'exhentai:1:aaa', title: 'Ex title', tags: { artist: ['ex'] }, rating: 4 },
+    { sourceKey: 'ehentai:1:aaa', title: 'E title', tags: { artist: ['eh'] }, rating: 3 }
+  ]
   const Manga = {
-    findByPk: async id => id === manga.id ? { toJSON: () => ({ ...manga }) } : null,
-    findAll: async options => options.attributes
-      ? [{ tags: manga.tags }]
-      : [{ ...manga, url: 'https://exhentai.org/g/3865827/token/' }]
+    findByPk: async id => mangas.find(row => row.id === id) ? { toJSON: () => ({ ...mangas.find(row => row.id === id) }) } : null,
+    findAll: async () => mangas
   }
-  const metadataModel = {
-    findByPk: async hash => hash === manga.hash
-      ? { toJSON: () => ({ hash, title: 'shared', tags: { language: ['chinese'] } }) }
-      : null,
-    findAll: async () => [{ tags: { artist: ['shared-artist'], language: ['chinese'] } }]
+  const Metadata = {
+    findByPk: async sourceKey => metadata.find(row => row.sourceKey === sourceKey) ? { toJSON: () => ({ ...metadata.find(row => row.sourceKey === sourceKey) }) } : null,
+    findAll: async () => metadata
   }
-  const service = createBookDetailService({ Manga, getMetadata: () => metadataModel })
+  const service = createBookDetailService({ Manga, getMetadata: () => Metadata })
 
-  const book = await service.getEffectiveBookById(manga.id)
-  assert.equal(book.title, 'shared')
-  assert.equal(book.filepath, manga.filepath)
+  const result = await service.getEffectiveBooks()
 
-  const catalog = await service.getTagCatalog()
-  assert.deepEqual(catalog.artist, ['local-artist', 'shared-artist'])
-  assert.deepEqual(catalog.language, ['chinese'])
+  assert.deepEqual(result.map(book => [book.id, book.title, book.rating]), [
+    ['a', 'Ex title', 4], ['b', 'E title', 3], ['c', 'Ex title', 4]
+  ])
+  assert.equal((await service.getEffectiveBookById('b')).title, 'E title')
+})
+
+test('effective reads do not select Manga or Metadata legacy source columns', async () => {
+  const mangaCalls = []
+  const metadataCalls = []
+  const Manga = {
+    findAll: async options => { mangaCalls.push(options); return [] },
+    findByPk: async (_id, options = {}) => { mangaCalls.push(options); return null }
+  }
+  const Metadata = {
+    findAll: async options => { metadataCalls.push(options); return [] },
+    findByPk: async (_key, options = {}) => { metadataCalls.push(options); return null }
+  }
+  const service = createBookDetailService({ Manga, getMetadata: () => Metadata })
+
+  await service.getEffectiveBooks()
+  await service.getEffectiveBookById('missing')
+
+  const legacyMangaColumns = new Set(['title', 'title_jpn', 'tags', 'filecount', 'posted', 'filesize', 'category'])
+  const legacyMetadataColumns = new Set(['hash', 'status', 'mark'])
+  assert.equal(mangaCalls.every(call => Array.isArray(call.attributes) && call.attributes.every(column => !legacyMangaColumns.has(column))), true)
+  assert.equal(metadataCalls.every(call => Array.isArray(call.attributes) && call.attributes.every(column => !legacyMetadataColumns.has(column))), true)
+})
+
+test('tag catalog contains effective tags from referenced Metadata and Manga rows only', async () => {
+  const mangas = [
+    { id: 'a', metadataKey: 'exhentai:1:aaa', tags: { local: ['ignored'] }, rating: null },
+    { id: 'b', metadataKey: null, tags: { local: ['kept'] }, rating: null }
+  ]
+  const Metadata = {
+    findAll: async () => [{ sourceKey: 'exhentai:1:aaa', tags: { source: ['kept-source'] } }, { sourceKey: 'orphan', tags: { orphan: ['ignored'] } }]
+  }
+  const Manga = { findAll: async () => mangas, findByPk: async () => null }
+  const service = createBookDetailService({ Manga, getMetadata: () => Metadata })
+
+  assert.deepEqual(await service.getTagCatalog(), { source: ['kept-source'] })
 })
 
 test('book detail service normalizes SQLite JSON tag strings at its boundary', async () => {
   const Manga = {
-    findAll: async options => options.attributes
-      ? [{ tags: '{"artist":["local-artist"]}' }]
-      : [{ id: '7', hash: 'abc', filepath: 'book.zip', tags: '{"artist":["local-artist"]}' }],
+    findAll: async () => [{ id: '7', hash: 'abc', metadataKey: 'source-1', filepath: 'book.zip', tags: '{"legacy":["ignored"]}', rating: null }],
     findByPk: async () => null
   }
   const Metadata = {
-    findAll: async () => [{ tags: '{"language":["chinese"]}' }],
+    findAll: async () => [{ sourceKey: 'source-1', tags: '{"language":["chinese"]}' }],
     findByPk: async () => null
   }
   const service = createBookDetailService({ Manga, getMetadata: () => Metadata })
 
-  assert.deepEqual((await service.getEffectiveBooks())[0].tags, { artist: ['local-artist'] })
-  assert.deepEqual(await service.getTagCatalog(), { artist: ['local-artist'], language: ['chinese'] })
+  assert.deepEqual((await service.getEffectiveBooks())[0].tags, { language: ['chinese'] })
+  assert.deepEqual(await service.getTagCatalog(), { language: ['chinese'] })
 })
 
 test('matches the local detail-window filters used by cards and tags', () => {
@@ -187,21 +231,22 @@ test('matches the local detail-window filters used by cards and tags', () => {
 
 test('searches effective metadata without leaking conflicting shared hash data', async () => {
   const mangas = [
-    { id: '1', hash: 'shared', filepath: '10001-a.zip', title: 'local-a', tags: {} },
-    { id: '2', hash: 'shared', filepath: '20002-b.zip', title: 'local-b', tags: { artist: ['local-b'] } },
-    { id: '3', hash: 'clean', filepath: '30003-c.zip', title: 'local-c', tags: {} }
+    { id: '1', hash: 'shared', metadataKey: 'exhentai:10001:aaa', filepath: '10001-a.zip', title: 'legacy-a', tags: {}, rating: null },
+    { id: '2', hash: 'shared', metadataKey: 'ehentai:20002:bbb', filepath: '20002-b.zip', title: 'legacy-b', tags: { artist: ['local-b'] }, rating: null },
+    { id: '3', hash: 'clean', metadataKey: 'exhentai:30003:ccc', filepath: '30003-c.zip', title: 'legacy-c', tags: {}, rating: null }
   ]
   const metadata = [
-    { hash: 'shared', title: 'wrong-shared', tags: { artist: ['shared-artist'] } },
-    { hash: 'clean', title: 'merged-c', tags: { artist: ['target-artist'] } }
+    { sourceKey: 'exhentai:10001:aaa', title: 'ex-title', tags: { artist: ['ex-artist'] } },
+    { sourceKey: 'ehentai:20002:bbb', title: 'e-title', tags: { artist: ['e-artist'] } },
+    { sourceKey: 'exhentai:30003:ccc', title: 'merged-c', tags: { artist: ['target-artist'] } }
   ]
   const Manga = {
     findAll: async () => mangas,
-    findByPk: async () => null
+    findByPk: async id => ({ toJSON: () => mangas.find(row => row.id === id) })
   }
   const Metadata = {
     findAll: async () => metadata,
-    findByPk: async () => null
+    findByPk: async sourceKey => ({ toJSON: () => metadata.find(row => row.sourceKey === sourceKey) })
   }
   const service = createBookDetailService({ Manga, getMetadata: () => Metadata })
 
@@ -209,6 +254,6 @@ test('searches effective metadata without leaking conflicting shared hash data',
   assert.deepEqual(result.map(book => book.id), ['3'])
   assert.equal(result[0].title, 'merged-c')
 
-  const conflictedResult = await service.searchEffectiveBooks({ tag: 'shared-artist', cat: 'artist' })
-  assert.deepEqual(conflictedResult, [])
+  assert.deepEqual((await service.searchEffectiveBooks({ tag: 'ex-artist', cat: 'artist' })).map(book => book.id), ['1'])
+  assert.deepEqual((await service.searchEffectiveBooks({ tag: 'e-artist', cat: 'artist' })).map(book => book.id), ['2'])
 })
