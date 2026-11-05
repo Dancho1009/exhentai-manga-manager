@@ -1,8 +1,34 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
+const fs = require('node:fs/promises')
+const os = require('node:os')
 const path = require('node:path')
 const { pathIdentityKey } = require('../modules/runtime/app_runtime.js')
 const { ensureMangaPathFields } = require('../modules/database.js')
+
+test('web runtime preserves a saved quarantine root', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'manga-runtime-quarantine-'))
+  t.after(() => fs.rm(root, { recursive: true, force: true }))
+  const dataDir = path.join(root, 'data')
+  const savedRoot = path.join(root, 'saved-quarantine')
+  await fs.mkdir(dataDir, { recursive: true })
+  await fs.writeFile(path.join(dataDir, 'setting.json'), JSON.stringify({ defaultQuarantineRoot: savedRoot }))
+
+  const { createWebRuntime } = require('../server/runtime.js')
+  const runtime = createWebRuntime({
+    dataDir,
+    libraryDir: path.join(root, 'library'),
+    databasePath: path.join(root, 'database.sqlite'),
+    metadataPath: path.join(root, 'metadata.sqlite'),
+    sevenZipPath: path.join(root, 'missing-7z.exe')
+  })
+  await runtime.ready
+  try {
+    assert.equal(runtime.setting.defaultQuarantineRoot, savedRoot)
+  } finally {
+    await runtime.close()
+  }
+})
 
 test('Windows library path identity ignores server and share casing', () => {
   const upper = String.raw`\\DANCHO_NAS\HOME\备份\EhViewer\Library\EhViewer\book.zip`

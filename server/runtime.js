@@ -45,7 +45,7 @@ const createWebRuntime = (options = {}) => {
       matchConcurrency: 1, scanConcurrency: 1, nhentaiSearchResultLimit: 5,
       ...await readJson(settingPath, {}), library: libraryPath, metadataPath: path.dirname(metadataPath) }
     setting.ai = normalizeAiConfig(setting.ai)
-    setting.defaultQuarantineRoot = options.quarantineRoot || process.env.QUARANTINE_DIR || path.join(path.dirname(libraryPath), 'quarantine')
+    setting.defaultQuarantineRoot = setting.defaultQuarantineRoot || options.quarantineRoot || process.env.QUARANTINE_DIR || path.join(path.dirname(libraryPath), 'quarantine')
     let collectionList = await readJson(path.join(storePath, 'collectionList.json'), [])
     let tagTranslation = await readJson(path.join(storePath, 'tag-translation.json'), {})
     const persistSetting = () => atomicWriteJson(settingPath, setting)
