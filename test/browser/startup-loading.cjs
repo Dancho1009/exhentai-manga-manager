@@ -102,6 +102,11 @@ module.exports = async ({ chromium, executablePath, baseUrl, screenshotDir }) =>
     const settings = page.locator('.setting-dialog')
     await settings.waitFor({ state: 'visible' })
     assert.equal(downloaded(/AiSettings\.vue|vuedraggable/), false, 'General settings do not mount unused tabs')
+    const quarantineLine = settings.locator('.setting-line').filter({ hasText: locale.m.quarantineRoot })
+    await quarantineLine.locator('input').fill('C:/fixture/DedupeReview')
+    await quarantineLine.locator('input').press('Tab')
+    await page.waitForTimeout(600)
+    assert.ok(await page.evaluate(() => window.fixtureCalls.some(call => call.channel === 'save-setting' && call.args[0]?.defaultQuarantineRoot === 'C:/fixture/DedupeReview')), 'Quarantine root saves through the existing settings channel')
     await settings.getByRole('tab', { name: locale.ai.settings, exact: true }).click()
     await settings.getByTestId('ai-key').waitFor()
     assert.equal(downloaded(/AiSettings\.vue/), true)
@@ -132,7 +137,7 @@ module.exports = async ({ chromium, executablePath, baseUrl, screenshotDir }) =>
     const screenshot = path.join(screenshotDir, 'startup-home.png')
     await page.screenshot({ path: screenshot, animations: 'disabled' })
     assert.deepEqual(errors, [])
-    return { startup, screenshots: [screenshot], checks: 'individual icons, theme and locale bootstrap, hidden dependency requests, lazy chart, AI settings, draggable collection and original reader' }
+    return { startup, screenshots: [screenshot], checks: 'individual icons, theme and locale bootstrap, quarantine root setting, hidden dependency requests, lazy chart, AI settings, draggable collection and original reader' }
   } catch (error) {
     await page.screenshot({ path: path.join(screenshotDir, 'startup-loading-failure.png') })
     throw error

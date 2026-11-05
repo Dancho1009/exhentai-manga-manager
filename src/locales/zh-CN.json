@@ -76,6 +76,8 @@
     "library": "库文件夹",
     "metadataPath": "元数据存放目录",
     "metadataPathDefault": "默认为Roaming文件夹",
+    "quarantineRoot": "查重隔离目录",
+    "quarantineRootDefault": "留空使用默认目录",
     "select": "选择",
     "imageViewer": "外置阅读器",
     "requestGap": "请求间隔(毫秒)",

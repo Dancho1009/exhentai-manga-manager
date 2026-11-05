@@ -26,6 +26,14 @@
               </el-input>
             </div>
           </el-col>
+          <el-col :span="24">
+            <div class="setting-line">
+              <el-input v-model="setting.defaultQuarantineRoot" :placeholder="$t('m.quarantineRootDefault')" @change="saveSetting">
+                <template #prepend><span class="setting-label">{{$t('m.quarantineRoot')}}</span></template>
+                <template v-if="runtimeApi.capabilities.nativeFilePicker" #append><el-button @click="selectQuarantineRoot">{{$t('m.select')}}</el-button></template>
+              </el-input>
+            </div>
+          </el-col>
           <el-col :span="24" v-if="runtimeApi.runtime === 'desktop'">
             <div class="setting-line">
               <el-input v-model="setting.imageExplorer" @change="saveSetting">
@@ -612,6 +620,16 @@ const selectMetadataPath = () => {
   .then(res => {
     setting.value.metadataPath = res
     saveSetting()
+  })
+}
+
+const selectQuarantineRoot = () => {
+  runtimeApi.selectFolder(t('m.quarantineRoot'))
+  .then(res => {
+    if (res) {
+      setting.value.defaultQuarantineRoot = res
+      saveSetting()
+    }
   })
 }
 

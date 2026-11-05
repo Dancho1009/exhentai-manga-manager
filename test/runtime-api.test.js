@@ -22,6 +22,20 @@ test('web runtime reads actual API values and sends review edits through PUT', a
   assert.equal(requests[1].credentials, 'same-origin')
 })
 
+test('web runtime sends the quarantine root through the existing settings API', async () => {
+  const { createWebRuntime } = await loadModule('web.js')
+  const requests = []
+  const api = createWebRuntime({ fetchImpl: async (url, options) => {
+    requests.push({ url, ...options })
+    return { ok: true, status: 200, json: async () => ({ defaultQuarantineRoot: 'D:/DedupeReview' }) }
+  } })
+  const setting = { defaultQuarantineRoot: 'D:/DedupeReview' }
+  await api.library.saveSetting(setting)
+  assert.equal(requests[0].url, '/api/v1/settings')
+  assert.equal(requests[0].method, 'PUT')
+  assert.deepEqual(JSON.parse(requests[0].body), setting)
+})
+
 test('web book detail opens with a short URL and restores navigation ids from same-origin storage', async () => {
   const { createWebRuntime } = await loadModule('web.js')
   const values = new Map()

@@ -76,6 +76,8 @@
     "library": "庫資料夾",
     "metadataPath": "元數據保存目錄",
     "metadataPathDefault": "默認為Roaming資料夾",
+    "quarantineRoot": "查重隔離目錄",
+    "quarantineRootDefault": "留空使用預設目錄",
     "select": "選取",
     "imageViewer": "外置閱讀器",
     "requestGap": "請求間隔(毫秒)",

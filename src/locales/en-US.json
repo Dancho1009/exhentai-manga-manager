@@ -76,6 +76,8 @@
     "library": "Library Folder",
     "metadataPath": "Metadata Path",
     "metadataPathDefault": "Default as Roaming Folder",
+    "quarantineRoot": "Dedupe Quarantine Directory",
+    "quarantineRootDefault": "Leave blank to use the default directory",
     "select": "Select",
     "imageViewer": "External Viewer",
     "requestGap": "Request Gap(ms)",
