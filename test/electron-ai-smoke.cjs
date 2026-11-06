@@ -362,6 +362,13 @@ const run = async () => {
   }
   await openFrontend()
   if (packagedMode) Object.defineProperty(app,'isPackaged',{value:true})
+  if (packagedMode) {
+    const oauthModule = require('../modules/ai_oauth.js')
+    const AiOAuthManager = oauthModule.AiOAuthManager
+    oauthModule.AiOAuthManager = class extends AiOAuthManager {
+      constructor(options) { super({ ...options, callbackPorts: [0] }) }
+    }
+  }
   require('../index.js')
   const main = await waitUntil(async () => {
     const win = BrowserWindow.getAllWindows().find(item => packagedMode ? item.webContents.getURL().includes('/dist/index.html') : item.webContents.getURL().startsWith(frontendOrigin + '/') && !item.webContents.getURL().includes('.html'))

@@ -20,6 +20,9 @@
     "dist": "auto-changelog && vite build && electron-builder",
     "build:web": "vite build",
     "build:desktop": "vite build && electron-builder --dir",
+    "release": "node scripts/release.cjs all",
+    "release:docker": "node scripts/release.cjs docker",
+    "release:desktop": "node scripts/release.cjs desktop",
     "test:browser": "node scripts/browser-smoke.cjs",
     "data:migrate": "node scripts/migrate-data.cjs",
     "data:migrate:paths": "node scripts/migrate-library-paths.cjs"
@@ -57,7 +60,7 @@
     "win": {
       "target": [
         "nsis",
-        "zip"
+        "portable"
       ],
       "icon": "public/icon.ico",
       "signAndEditExecutable": false
