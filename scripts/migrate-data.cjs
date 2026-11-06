@@ -31,7 +31,10 @@ async function migrateData(options) {
   const setting = await readJson(path.join(source, 'setting.json'), {})
   const libraryFrom = options.libraryFrom || setting.library
   if (!libraryFrom) throw new Error('Specify --library-from or provide setting.library')
-  const libraryTo = options.libraryTo || '/library'
+  const libraryTo = options.libraryTo
+  if (!libraryTo) throw new Error('Specify --library-to with the container mount target')
+  const metadataTo = options.metadataTo || path.posix.join(libraryTo, 'Metadata')
+  const quarantineTo = options.quarantineTo || path.posix.join(libraryTo, 'Quarantine')
   const dataTo = options.dataTo || '/data'
   const metadataOutput = path.resolve(options.metadataOutput || path.join(target, 'metadata'))
   const metadataSource = options.metadataFrom || (setting.metadataPath ? path.join(setting.metadataPath, 'metadata.sqlite') : path.join(source, 'metadata.sqlite'))
@@ -148,8 +151,8 @@ async function migrateData(options) {
     const value = remap(await readJson(filename))
     if (filename === path.join(target, 'setting.json')) {
       value.library = libraryTo
-      value.metadataPath = options.metadataTo || '/metadata'
-      value.defaultQuarantineRoot = options.quarantineTo || '/quarantine'
+      value.metadataPath = metadataTo
+      value.defaultQuarantineRoot = quarantineTo
       value.enabledLANBrowsing = false
     }
     await fs.writeFile(filename, JSON.stringify(value, null, 2))
@@ -188,7 +191,7 @@ if (require.main === module) {
     else throw new Error(`Unknown or incomplete option: ${args[index]}`)
   }
   if (!options.from || !options.to) {
-    console.log('Usage: npm run data:migrate -- --from <desktop-data-dir> --to <new-export-dir> [--library-from <old-root>] [--library-to /library] [--metadata-from <metadata.sqlite>] [--metadata-to /metadata] [--metadata-output <host-metadata-dir>] [--library-key default] [--apply]')
+    console.log('Usage: npm run data:migrate -- --from <desktop-data-dir> --to <new-export-dir> --library-to <container-mount-target> [--library-from <old-root>] [--metadata-from <metadata.sqlite>] [--metadata-to <container-metadata-directory>] [--metadata-output <host-metadata-dir>] [--quarantine-to <container-quarantine-directory>] [--library-key default] [--apply]')
     process.exitCode = 1
   } else migrateData(options).then(result => console.log(JSON.stringify(result, null, 2))).catch(error => {
     console.error(error.message)

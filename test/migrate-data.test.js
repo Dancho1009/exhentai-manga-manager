@@ -7,19 +7,21 @@ const { createFixture } = require('./fixtures/dedupe-fixture.cjs')
 const { migrateData } = require('../scripts/migrate-data.cjs')
 const { prepareMangaModel, prepareMetadataModel } = require('../modules/database.js')
 
-test('data migration writes metadata into the Docker metadata volume layout', async () => {
+test('data migration writes container paths for the mounted storage layout', async () => {
   const fixture = await createFixture([{ id: 'migration-book' }])
   const target = await fs.mkdtemp(path.join(os.tmpdir(), 'emm-migrated-'))
   await fs.rm(target, { recursive: true, force: true })
   await fs.writeFile(path.join(fixture.root, 'setting.json'), JSON.stringify({ library: fixture.library, metadataPath: fixture.root }))
   try {
-    const result = await migrateData({ from: fixture.root, to: target, apply: true })
+    const result = await migrateData({ from: fixture.root, to: target, libraryTo: '/volume3/homes/reader', apply: true })
     const metadataTarget = path.join(target, 'metadata', 'metadata.sqlite')
     assert.equal(result.metadataOutput, path.join(target, 'metadata'))
     await fs.access(metadataTarget)
     await assert.rejects(fs.access(path.join(target, 'metadata.sqlite')))
     const setting = JSON.parse(await fs.readFile(path.join(target, 'setting.json'), 'utf8'))
-    assert.equal(setting.metadataPath, '/metadata')
+    assert.equal(setting.library, '/volume3/homes/reader')
+    assert.equal(setting.metadataPath, '/volume3/homes/reader/Metadata')
+    assert.equal(setting.defaultQuarantineRoot, '/volume3/homes/reader/Quarantine')
 
     const Manga = prepareMangaModel(path.join(target, 'database.sqlite'))
     const Metadata = prepareMetadataModel(metadataTarget)
