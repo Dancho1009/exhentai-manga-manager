@@ -36,6 +36,19 @@ test('web runtime sends the quarantine root through the existing settings API', 
   assert.deepEqual(JSON.parse(requests[0].body), setting)
 })
 
+test('web runtime lists storage directories through the server API', async () => {
+  const { createWebRuntime } = await loadModule('web.js')
+  const requests = []
+  const api = createWebRuntime({ fetchImpl: async (url, options) => {
+    requests.push({ url, ...options })
+    return { ok: true, status: 200, json: async () => ({ path: '/storage', parent: null, directories: [] }) }
+  } })
+  assert.deepEqual(await api.storage.listDirectories('/storage'), { path: '/storage', parent: null, directories: [] })
+  assert.equal(requests[0].url, '/api/v1/storage/directories?path=%2Fstorage')
+  assert.equal(requests[0].method, 'GET')
+  assert.equal(requests[0].credentials, 'same-origin')
+})
+
 test('web book detail opens with a short URL and restores navigation ids from same-origin storage', async () => {
   const { createWebRuntime } = await loadModule('web.js')
   const values = new Map()

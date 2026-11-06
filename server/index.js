@@ -4,6 +4,7 @@ const crypto = require('node:crypto')
 const { fileURLToPath } = require('node:url')
 const express = require('express')
 const { createWebRuntime } = require('./runtime.js')
+const { resolveStoragePath } = require('../modules/runtime/app_runtime.js')
 const { success, failure } = require('../modules/api_contract.js')
 const { createLanraragiRouter } = require('./lanraragi.js')
 
@@ -101,20 +102,34 @@ const createServer = (options = {}) => {
   const api = express.Router()
   const get = (route, handler) => api.get(route, asyncRoute(async (request, response) => response.json(success(present(await handler(request))))))
   const post = (route, handler, status = 200) => api.post(route, asyncRoute(async (request, response) => response.status(status).json(success(present(await handler(request))))))
-  get('/runtime', () => ({ mode: 'web', initialized: runtime.initialized, capabilities: runtime.platform.capabilities, paths: runtime.platform.paths }))
+  get('/runtime', () => {
+    const currentPaths = runtime.getCurrentStoragePaths()
+    return { mode: 'web', initialized: runtime.initialized, capabilities: runtime.platform.capabilities,
+      paths: { ...runtime.platform.paths, libraryPath: currentPaths.library, metadataDirectory: currentPaths.metadataPath,
+        metadataPath: currentPaths.metadataFile, quarantinePath: currentPaths.defaultQuarantineRoot } }
+  })
+  get('/storage/directories', request => runtime.listStorageDirectories(request.query.path))
   get('/settings', () => ({ ...runtime.setting, pathSeparator: path.sep }))
   api.put('/settings', asyncRoute(async (request, response) => {
     const incoming = request.body && typeof request.body === 'object' ? request.body : {}
+    const storagePaths = ['library', 'metadataPath', 'defaultQuarantineRoot']
+    const configuredPaths = {}
+    for (const key of storagePaths) {
+      const value = Object.hasOwn(incoming, key) ? incoming[key] : runtime.setting[key]
+      configuredPaths[key] = await resolveStoragePath(value, { storageRoots: runtime.storageRoots })
+    }
+    const metadataChanged = configuredPaths.metadataPath !== runtime.setting.metadataPath
     await runtime.coordinator.runMutation('save-setting', async () => {
+      if (metadataChanged) await runtime.switchMetadataDirectory(configuredPaths.metadataPath)
       const currentAi = runtime.setting.ai
-      Object.assign(runtime.setting, incoming)
+      Object.assign(runtime.setting, incoming, configuredPaths)
       runtime.setting.ai = currentAi
-      // Web file roots belong to the server/mount configuration.
-      runtime.setting.library = runtime.libraryPath
-      runtime.setting.metadataPath = path.dirname(runtime.metadataPath)
+      runtime.libraryPath = configuredPaths.library
+      runtime.quarantinePath = configuredPaths.defaultQuarantineRoot
       await runtime.persistSetting()
     })
     runtime.events.emit('setting:changed', runtime.setting)
+    if (metadataChanged) runtime.events.emit('library:changed', {})
     response.json(success(present(runtime.setting)))
   }))
   get('/locale', () => runtime.setting.language || 'zh-CN')

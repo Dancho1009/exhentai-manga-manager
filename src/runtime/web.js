@@ -149,6 +149,9 @@ export const createWebRuntime = ({
     capabilities: { nativeFilePicker: false, showFile: false },
     pathSeparator: '/',
     getRuntime: () => request('/runtime'),
+    storage: {
+      listDirectories: value => getQuery('/storage/directories', { path: value })
+    },
     loadSetting: async () => {
       const setting = await request('/settings')
       api.pathSeparator = setting.pathSeparator || '/'

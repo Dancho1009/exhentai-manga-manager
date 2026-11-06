@@ -14,7 +14,7 @@
             <div class="setting-line">
               <el-input v-model="setting.library" :readonly="runtimeApi.runtime === 'web'">
                 <template #prepend><span class="setting-label">{{$t('m.library')}}</span></template>
-                <template v-if="runtimeApi.capabilities.nativeFilePicker" #append><el-button @click="selectLibraryPath">{{$t('m.select')}}</el-button></template>
+                <template #append><el-button @click="selectLibraryPath">{{$t('m.select')}}</el-button></template>
               </el-input>
             </div>
           </el-col>
@@ -22,17 +22,20 @@
             <div class="setting-line">
               <el-input :readonly="runtimeApi.runtime === 'web'" v-model="setting.metadataPath" :placeholder="$t('m.metadataPathDefault')">
                 <template #prepend><span class="setting-label">{{$t('m.metadataPath')}}</span></template>
-                <template v-if="runtimeApi.capabilities.nativeFilePicker" #append><el-button @click="selectMetadataPath">{{$t('m.select')}}</el-button></template>
+                <template #append><el-button @click="selectMetadataPath">{{$t('m.select')}}</el-button></template>
               </el-input>
             </div>
           </el-col>
           <el-col :span="24">
             <div class="setting-line">
-              <el-input v-model="setting.defaultQuarantineRoot" :placeholder="$t('m.quarantineRootDefault')" @change="saveSetting">
+              <el-input v-model="setting.defaultQuarantineRoot" :readonly="runtimeApi.runtime === 'web'" :placeholder="$t('m.quarantineRootDefault')" @change="saveSetting">
                 <template #prepend><span class="setting-label">{{$t('m.quarantineRoot')}}</span></template>
-                <template v-if="runtimeApi.capabilities.nativeFilePicker" #append><el-button @click="selectQuarantineRoot">{{$t('m.select')}}</el-button></template>
+                <template #append><el-button @click="selectQuarantineRoot">{{$t('m.select')}}</el-button></template>
               </el-input>
             </div>
+          </el-col>
+          <el-col v-if="runtimeApi.runtime === 'web' && storageInitialHint" :span="24">
+            <el-alert :title="$t('m.storageInitialHint')" type="info" :closable="false" />
           </el-col>
           <el-col :span="24" v-if="runtimeApi.runtime === 'desktop'">
             <div class="setting-line">
@@ -546,6 +549,21 @@
       </el-tab-pane>
     </el-tabs>
   </el-dialog>
+  <el-dialog v-model="storagePickerVisible" width="34em" append-to-body :title="$t('m.storagePickerTitle')">
+    <div class="storage-picker-path">
+      <el-button :disabled="!storagePickerParent" @click="openStorageDirectory(storagePickerParent)">{{$t('m.storagePickerParent')}}</el-button>
+      <span>{{storagePickerPath}}</span>
+    </div>
+    <el-scrollbar max-height="360px">
+      <div v-for="directory in storagePickerDirectories" :key="directory.path" class="storage-picker-directory">
+        <el-button text @click="openStorageDirectory(directory.path)">{{directory.name}}</el-button>
+      </div>
+    </el-scrollbar>
+    <template #footer>
+      <el-button @click="storagePickerVisible = false">{{$t('m.cancel')}}</el-button>
+      <el-button type="primary" @click="chooseStorageDirectory">{{$t('m.storagePickerChoose')}}</el-button>
+    </template>
+  </el-dialog>
 </template>
 
 <script setup>
@@ -572,6 +590,16 @@ const { searchTypeList, setting, bookList, resolvedTranslation, localeFile, tagL
 const { printMessage, runWithTaskMessage } = appStore
 
 const { t, locale } = useI18n()
+
+const storagePickerVisible = ref(false)
+const storagePickerTarget = ref('')
+const storagePickerPath = ref('/')
+const storagePickerParent = ref(null)
+const storagePickerDirectories = ref([])
+const storageInitialHint = computed(() => {
+  const paths = ['library', 'metadataPath', 'defaultQuarantineRoot'].map(key => setting.value[key]).filter(Boolean)
+  return paths.length === 3 && new Set(paths).size === 1
+})
 
 const emit = defineEmits([
   'loadBookList',
@@ -605,7 +633,28 @@ onMounted(() => {
     })
 })
 
+const openStorageDirectory = async requestedPath => {
+  const result = await runtimeApi.storage.listDirectories(requestedPath)
+  storagePickerPath.value = result.path
+  storagePickerParent.value = result.parent
+  storagePickerDirectories.value = result.directories
+}
+
+const openStoragePicker = target => {
+  storagePickerTarget.value = target
+  storagePickerPath.value = setting.value[target] || '/'
+  storagePickerVisible.value = true
+  void openStorageDirectory(storagePickerPath.value).catch(error => printMessage('error', error.message))
+}
+
+const chooseStorageDirectory = () => {
+  setting.value[storagePickerTarget.value] = storagePickerPath.value
+  storagePickerVisible.value = false
+  void saveSettingNow()
+}
+
 const selectLibraryPath = () => {
+  if (runtimeApi.runtime === 'web') return openStoragePicker('library')
   runtimeApi.selectFolder(t('m.library'))
   .then(res => {
     if (res) {
@@ -616,6 +665,7 @@ const selectLibraryPath = () => {
 }
 
 const selectMetadataPath = () => {
+  if (runtimeApi.runtime === 'web') return openStoragePicker('metadataPath')
   runtimeApi.selectFolder(t('m.metadataPath'))
   .then(res => {
     setting.value.metadataPath = res
@@ -624,6 +674,7 @@ const selectMetadataPath = () => {
 }
 
 const selectQuarantineRoot = () => {
+  if (runtimeApi.runtime === 'web') return openStoragePicker('defaultQuarantineRoot')
   runtimeApi.selectFolder(t('m.quarantineRoot'))
   .then(res => {
     if (res) {
@@ -777,11 +828,13 @@ const handleLanguageSet = async (languageCode) => {
   }
 }
 
+const saveSettingNow = () => runtimeApi.library.saveSetting(_.cloneDeep(setting.value))
+
 const saveSetting = _.debounce(() => {
   setting.value.matchConcurrency = normalizeMatchConcurrency(setting.value.matchConcurrency)
   setting.value.scanConcurrency = normalizeScanConcurrency(setting.value.scanConcurrency)
   setting.value.nhentaiSearchResultLimit = normalizeNhentaiSearchResultLimit(setting.value.nhentaiSearchResultLimit)
-  runtimeApi.library.saveSetting(_.cloneDeep(setting.value))
+  void saveSettingNow()
 }, 500)
 
 const normalizeConcurrency = (value) => {
@@ -936,6 +989,15 @@ defineExpose({
 .setting-title
   margin:0
   text-align: center
+.storage-picker-path
+  display: flex
+  align-items: center
+  gap: 8px
+  margin-bottom: 12px
+  span
+    overflow-wrap: anywhere
+.storage-picker-directory
+  padding: 2px 0
 .setting-line
   margin: 6px 0
   .el-input-group__prepend
