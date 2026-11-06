@@ -72,6 +72,31 @@
   - [从ExHentai画廊页面复制元数据](https://sleazyfork.org/zh-CN/scripts/472321)
   - [EH高亮本地本子](https://greasyfork.org/zh-CN/scripts/510077)
 
+## Docker WebUI
+
+Docker WebUI 使用一个应用状态挂载和一个或多个存储挂载。Compose 只需要准备 `./data:/data`，存储挂载的容器目标路径可以按部署环境自行决定。
+
+```yaml
+services:
+  exhentai-manga-manager:
+    image: exhentai-manga-manager-web:offline
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      APP_MODE: web
+      WEB_AUTH_TOKEN: "change-this-password"
+    volumes:
+      - "./data:/data"
+      - "/volume3/homes/Dancho/备份/EhViewer:/volume3/homes/Dancho/备份/EhViewer"
+```
+
+启动后在 WebUI 设置页面从容器可见的挂载目录中选择书库、元数据和隔离目录，例如 `/volume3/homes/Dancho/备份/EhViewer/Library`、`/volume3/homes/Dancho/备份/EhViewer/Metadata` 和 `/volume3/homes/Dancho/备份/EhViewer/Quarantine`。保存后目录设置立即生效；书库目录不会自动扫描，点击“扫描库”后才会读取新目录。`/data/database.sqlite` 保存 WebUI 自己的数据，元数据目录中保存 `metadata.sqlite`。
+
+多个宿主机根目录可以分别映射到任意容器路径，例如 `/mnt/EhViewer`、`/srv/Other`，设置文件只保存容器内路径。`/data` 仅用于 WebUI 自己的运行数据。
+
+旧版使用 `/library`、`/metadata` 和 `/quarantine` 时，先使用 `scripts/migrate-data.cjs` 迁移数据，再按 Compose 中实际的容器目标路径检查设置并在 WebUI 中执行一次书库扫描。迁移工具运行在迁移机上，`--library-from` 和 `--metadata-from` 必须指向迁移机实际可访问的旧书库目录和 `metadata.sqlite` 文件。旧容器内的 `/library`、`/metadata` 需要先通过宿主机目录或只读副本提供给迁移机。
+
 ## 贡献
 - 请参考[贡献指南](https://github.com/SchneeHertz/exhentai-manga-manager/blob/master/CONTRIBUTING.md)
 
