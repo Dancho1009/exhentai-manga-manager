@@ -118,7 +118,7 @@ const prepareFixture = async () => {
     const value = { id: descriptor.id, title: descriptor.title, title_jpn: '', hash: 'fixture-' + descriptor.id, filepath, type: 'zip',
       pageCount: count, filecount: count, coverPath: '', bundleSize: stat.size, mtime: stat.mtime.toISOString(), url: `https://exhentai.org/g/${gid}/abcdef1234/`, status: 'tagged',
       tags: { artist: [descriptor.id === 'e' || descriptor.id === 'f' ? 'creator x' : 'fixture author'], language: ['japanese'] } }
-    const sourceKey = extractMetadataSourceKey(value.url)
+    const sourceKey = `${extractMetadataSourceKey(value.url)}:${descriptor.id}`
     value.metadataKey = sourceKey
     await Manga.create(value)
     await Metadata.create({ ...Object.fromEntries(Object.keys(Metadata.rawAttributes).filter(key => value[key] !== undefined).map(key => [key, value[key]])), sourceKey })
@@ -134,10 +134,10 @@ const describe = input => {
   const moon = ['a', 'b', 'c', 'd'].includes(input.id), stars = ['e', 'f'].includes(input.id), unknownPublication = ['u1', 'u2'].includes(input.id)
   const publication = input.publications?.[0]
   return { id: input.id, workTitle: moon ? '月花' : stars ? '星の約束' : unknownPublication ? '夜の航路' : input.title,
-    seriesTitle: moon ? '月花' : unknownPublication ? '夜の航路' : '',
+    seriesTitle: moon ? '月花' : unknownPublication ? '夜の航路' : '', familyTitle: null,
     authors: input.authors, titleAliases: [input.title, ...(moon ? ['月花', 'Moonflower'] : stars ? ['星の約束', 'Promise beneath stars'] : unknownPublication ? ['夜の航路', 'Starway'] : [])],
     chapter: unknownPublication ? { start: 3, end: null } : input.chapter ? { start: input.chapter.start, end: input.chapter.end ?? input.chapter.start } : null,
-    volume: unknownPublication ? { start: 2, end: null } : input.volume,
+    volume: unknownPublication ? { start: 2, end: null } : input.volume, partCoverage: null,
     publication: unknownPublication ? { kind: 'embedded', name: input.id === 'u1' ? '銀河特別誌' : 'Galaxy Review', issue: input.id === 'u1' ? '春季増刊号' : 'Spring Extra Ω', date: null }
       : publication ? { kind: publication.kind, name: publication.name, issue: publication.issue, date: publication.date } : null,
     uncertainties: [], evidenceRefs: [{ bookId: input.id, field: 'title', quote: input.title },
