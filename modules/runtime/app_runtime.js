@@ -19,6 +19,70 @@ const pathIdentityKey = value => {
   return windowsPath(text) ? normalized.toLowerCase() : normalized
 }
 
+const storagePathError = () => { throw new Error('INVALID_STORAGE_PATH') }
+const isPathWithin = (root, candidate, api) => candidate === root || candidate.startsWith(`${root}${api.sep}`)
+const hasParentSegment = value => value.split(/[\\/]/).includes('..')
+
+const virtualFileSystems = new Set(['overlay', 'proc', 'sysfs', 'tmpfs', 'devpts', 'mqueue', 'cgroup', 'cgroup2',
+  'pstore', 'securityfs', 'debugfs', 'tracefs', 'configfs', 'fusectl', 'binfmt_misc', 'autofs'])
+const unescapeMountField = value => value.replace(/\\([0-7]{3})/g, (_match, code) => String.fromCharCode(Number.parseInt(code, 8)))
+const isApplicationMount = value => value === '/data' || value.startsWith('/data/')
+const isContainerSystemMount = value => value === '/' || value === '/proc' || value.startsWith('/proc/') || value === '/sys' || value.startsWith('/sys/') ||
+  value === '/dev' || value.startsWith('/dev/') || value === '/etc/hosts' || value === '/etc/hostname' || value === '/etc/resolv.conf'
+
+const parseMountInfo = mountInfo => mountInfo.split(/\r?\n/).flatMap(line => {
+  const separator = line.indexOf(' - ')
+  if (separator < 0) return []
+  const mountFields = line.slice(0, separator).split(' ')
+  const filesystem = line.slice(separator + 3).split(' ')[0]
+  const mountPoint = path.posix.normalize(unescapeMountField(mountFields[4] || ''))
+  if (!mountPoint.startsWith('/') || virtualFileSystems.has(filesystem) || isContainerSystemMount(mountPoint) || isApplicationMount(mountPoint)) return []
+  return [mountPoint]
+})
+
+const discoverStorageRoots = async ({ mountInfo } = {}) => {
+  const source = mountInfo ?? await fs.promises.readFile('/proc/self/mountinfo', 'utf8').catch(error => {
+    if (error.code === 'ENOENT') return ''
+    throw error
+  })
+  return [...new Set(parseMountInfo(source))].sort((left, right) => left.localeCompare(right))
+}
+
+const resolveStoragePath = async (value, { storageRoot, storageRoots } = {}) => {
+  if (typeof value !== 'string' || !value.trim() || value.includes('\0') || hasParentSegment(value)) return storagePathError()
+  const roots = [...new Set((storageRoots || (storageRoot ? [storageRoot] : [])).map(item => pathApi(item).normalize(item)))]
+  const api = pathApi(roots[0] || value)
+  if (!roots.length || !roots.every(root => api.isAbsolute(root)) || !api.isAbsolute(value)) return storagePathError()
+  const candidate = api.normalize(value)
+  if (candidate === api.parse(candidate).root) return storagePathError()
+  const root = roots.sort((left, right) => right.length - left.length).find(item => isPathWithin(item, candidate, api))
+  if (!root) return storagePathError()
+
+  let realRoot
+  try {
+    realRoot = api.normalize(await fs.promises.realpath(root))
+  } catch (error) {
+    if (error.code !== 'ENOENT') return storagePathError()
+    realRoot = root
+  }
+
+  let probe = candidate
+  const missingSegments = []
+  while (true) {
+    try {
+      let realCandidate = api.normalize(await fs.promises.realpath(probe))
+      for (const segment of missingSegments) realCandidate = api.join(realCandidate, segment)
+      if (!isPathWithin(realRoot, realCandidate, api)) return storagePathError()
+      return candidate
+    } catch (error) {
+      if (error.code !== 'ENOENT') return storagePathError()
+      if (probe === root) return candidate
+      missingSegments.unshift(api.basename(probe))
+      probe = api.dirname(probe)
+    }
+  }
+}
+
 const resolveLibraryPath = (root, relative) => {
   if (typeof relative !== 'string' || relative.includes('\\') || relative.split('/').includes('..') || /^[a-z]:|^\//i.test(relative)) {
     throw new Error('INVALID_LIBRARY_RELATIVE_PATH')
@@ -70,13 +134,17 @@ const createAppRuntime = (options = {}) => {
   const paths = {
     rootPath,
     storePath,
+    storageRoot: options.storageRoot || null,
+    storageRoots: options.storageRoots || (options.storageRoot ? [options.storageRoot] : null),
     tempPath: options.tempDir || options.tempPath || path.join(storePath, 'tmp'),
     coverPath: options.coverPath || path.join(storePath, 'cover'),
     viewerPath: options.viewerPath || path.join(storePath, 'viewer'),
     databasePath: options.databasePath || path.join(storePath, 'database.sqlite'),
     metadataPath: options.metadataPath || env.METADATA_PATH || path.join(storePath, 'metadata.sqlite'),
+    metadataDirectory: options.metadataDirectory || path.dirname(options.metadataPath || env.METADATA_PATH || path.join(storePath, 'metadata.sqlite')),
     auditPath: options.auditPath || path.join(storePath, 'audit'),
     libraryPath: options.libraryDir || options.libraryPath || env.LIBRARY_DIR || path.join(storePath, 'library'),
+    quarantinePath: options.quarantinePath || null,
     sevenZipPath: options.sevenZipPath || env.SEVEN_ZIP_PATH || (process.platform === 'win32'
       ? path.join(rootPath, 'resources', 'extraResources', '7z.exe') : '/usr/bin/7zz')
   }
@@ -105,11 +173,11 @@ const createAppRuntime = (options = {}) => {
     toLocalPath: pathMapper.toLocalPath, toClientPath: pathMapper.toClientPath, mapPath: pathMapper.mapPath,
     getPaths: () => ({ ...paths }), getCapabilities: () => ({ ...capabilities }),
     ensureDirectories: async () => {
-      await Promise.all([paths.storePath, paths.tempPath, paths.coverPath, paths.viewerPath, paths.auditPath, paths.libraryPath].map(directory => fs.promises.mkdir(directory, { recursive: true })))
+      await Promise.all([paths.storePath, paths.tempPath, paths.coverPath, paths.viewerPath, paths.auditPath, paths.libraryPath, paths.metadataDirectory, paths.quarantinePath].filter(Boolean).map(directory => fs.promises.mkdir(directory, { recursive: true })))
       return paths
     }
   })
 }
 
 module.exports = { RUNTIME_MODES, createAppRuntime, createRuntime: createAppRuntime, createPathMapper,
-  parsePathMappings, replacePathPrefix, relativeLibraryPath, pathIdentityKey, resolveLibraryPath, resolveBookPath }
+  parsePathMappings, replacePathPrefix, relativeLibraryPath, pathIdentityKey, resolveLibraryPath, resolveBookPath, resolveStoragePath, discoverStorageRoots }

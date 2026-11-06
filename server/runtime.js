@@ -3,7 +3,7 @@ const path = require('node:path')
 const { createEventBus } = require('../modules/event_bus.js')
 const fetch = require('node-fetch')
 const { HttpsProxyAgent } = require('https-proxy-agent')
-const { createAppRuntime } = require('../modules/runtime/app_runtime.js')
+const { createAppRuntime, resolveStoragePath, discoverStorageRoots } = require('../modules/runtime/app_runtime.js')
 const { createWebSafeStorage } = require('../modules/runtime/web_safe_storage.js')
 const { createAppService } = require('../modules/app_service.js')
 const { prepareMangaModel, prepareMetadataModel, ensureMangaPathFields } = require('../modules/database.js')
@@ -35,17 +35,38 @@ const createWebRuntime = (options = {}) => {
   const events = createEventBus()
   const runtime = { events, initialized: false }
   runtime.ready = (async () => {
-    const platform = createAppRuntime({ mode: 'web', ...options })
-    await platform.ensureDirectories()
-    const { storePath, databasePath, metadataPath, libraryPath, sevenZipPath, tempPath } = platform.paths
+    const storePath = path.resolve(options.dataDir || options.storePath || '/data')
+    const storageRoots = options.storageRoots
+      ? options.storageRoots.map(value => path.resolve(value))
+      : options.storageRoot
+        ? [path.resolve(options.storageRoot)]
+        : options.storePath
+          ? [storePath]
+          : await discoverStorageRoots({ mountInfo: options.mountInfo })
+    if (!storageRoots.length) throw new Error('NO_STORAGE_MOUNT')
+    const activeStorageRoots = storageRoots
+    const storageRoot = activeStorageRoots[0]
     const settingPath = path.join(storePath, 'setting.json')
+    const savedSetting = await readJson(settingPath, {})
+    const savedPath = (key, fallback) => savedSetting[key] === undefined ? fallback : savedSetting[key]
+    const libraryPath = await resolveStoragePath(savedPath('library', storageRoot), { storageRoots: activeStorageRoots })
+    const metadataDefaultDirectory = options.metadataDirectory || (options.metadataPath
+      ? path.dirname(options.metadataPath)
+      : options.storePath ? storePath : storageRoot)
+    const metadataDirectory = await resolveStoragePath(savedPath('metadataPath', metadataDefaultDirectory), { storageRoots: activeStorageRoots })
+    const quarantinePath = await resolveStoragePath(savedPath('defaultQuarantineRoot', storageRoot), { storageRoots: activeStorageRoots })
+    const platform = createAppRuntime({ mode: 'web', ...options, dataDir: storePath, storePath, storageRoot, storageRoots: activeStorageRoots,
+      libraryDir: libraryPath, metadataDirectory, metadataPath: path.join(metadataDirectory, 'metadata.sqlite'), quarantinePath })
+    await platform.ensureDirectories()
+    const { databasePath, sevenZipPath, tempPath } = platform.paths
+    let metadataSqliteFile = path.join(metadataDirectory, 'metadata.sqlite')
     const setting = { language: 'zh-CN', theme: 'dark exhentai', pageSize: 42, loadOnStart: false,
       showComment: true, requireGap: 3000, thumbnailColumn: 10, showTranslation: false, directEnter: 'detail',
       advancedSearch: true, defaultExpandTree: true, displayTitle: 'japaneseTitle', keepReadingProgress: true,
       matchConcurrency: 1, scanConcurrency: 1, nhentaiSearchResultLimit: 5,
-      ...await readJson(settingPath, {}), library: libraryPath, metadataPath: path.dirname(metadataPath) }
+      ...savedSetting, library: libraryPath, metadataPath: metadataDirectory }
     setting.ai = normalizeAiConfig(setting.ai)
-    setting.defaultQuarantineRoot = setting.defaultQuarantineRoot || options.quarantineRoot || process.env.QUARANTINE_DIR || path.join(path.dirname(libraryPath), 'quarantine')
+    setting.defaultQuarantineRoot = quarantinePath
     let collectionList = await readJson(path.join(storePath, 'collectionList.json'), [])
     let tagTranslation = await readJson(path.join(storePath, 'tag-translation.json'), {})
     const persistSetting = () => atomicWriteJson(settingPath, setting)
@@ -62,7 +83,7 @@ const createWebRuntime = (options = {}) => {
       return tagTranslation
     }
     const Manga = prepareMangaModel(databasePath)
-    const Metadata = prepareMetadataModel(metadataPath)
+    let Metadata = prepareMetadataModel(metadataSqliteFile)
     await Promise.all([Manga.sync(), Metadata.sync()])
     await ensureMangaPathFields(Manga, { libraryRoot: libraryPath, libraryKey: platform.libraryKey, toLocalPath: platform.toLocalPath })
     const coordinator = new LibraryTaskCoordinator()
@@ -79,8 +100,9 @@ const createWebRuntime = (options = {}) => {
     const aiService = createAiService({ getConfig: () => setting.ai, getApiKey: () => credentials.get(),
       getOAuthCredential: (provider, request) => oauth.getCredential(provider, request), fetchImpl, traceStore: traces })
     const aiReview = new AiReviewService({ storePath, coordinator, aiService, getConfig: () => setting.ai,
-      loadBooks: () => loadAiBooks({ databasePath, metadataPath }), getDedupeReport: () => manager.getReport('dedupe'), traceStore: traces })
-    const service = createAppService({ runtime: platform, setting, collectionList, Manga, Metadata,
+      loadBooks: () => loadAiBooks({ databasePath, metadataPath: metadataSqliteFile }), getDedupeReport: () => manager.getReport('dedupe'), traceStore: traces })
+    const service = createAppService({ runtime: platform, setting, collectionList, Manga, getMetadata: () => Metadata,
+      getMetadataPath: () => metadataSqliteFile,
       libraryTaskCoordinator: coordinator, auditWorkspaceManager: manager, dedupeReviewService: dedupe,
       aiReviewService: aiReview, pageRecoveryManager: recovery, bookDetailService: books,
       getCollectionList: () => collectionList,
@@ -107,7 +129,54 @@ const createWebRuntime = (options = {}) => {
     })
     await Promise.all([manager.initialize(), aiReview.initialize(), traces.ready])
     Object.assign(runtime, { platform, service, manager, coordinator, books, library, metadata, ai, aiReview, oauth, traces, setting, tagTranslation,
-      persistSetting, persistCollections, Manga, Metadata, recovery, storePath, libraryPath, databasePath, metadataPath, initialized: true })
+      persistSetting, persistCollections, Manga, Metadata, recovery, storePath, storageRoot, storageRoots: activeStorageRoots,
+      libraryPath, metadataDirectory, databasePath, metadataPath: metadataSqliteFile, quarantinePath, initialized: true })
+    runtime.switchMetadataDirectory = async directory => {
+      const nextMetadataFile = path.join(directory, 'metadata.sqlite')
+      if (nextMetadataFile === metadataSqliteFile) return false
+      const previousMetadata = Metadata
+      const nextMetadata = prepareMetadataModel(nextMetadataFile)
+      await nextMetadata.sync()
+      await previousMetadata.sequelize.close()
+      Metadata = nextMetadata
+      metadataSqliteFile = nextMetadataFile
+      runtime.Metadata = Metadata
+      runtime.metadataDirectory = directory
+      runtime.metadataPath = nextMetadataFile
+      runtime.books.invalidateTagCatalog()
+      return true
+    }
+    runtime.getCurrentStoragePaths = () => ({
+      library: runtime.setting.library,
+      metadataPath: runtime.setting.metadataPath,
+      defaultQuarantineRoot: runtime.setting.defaultQuarantineRoot,
+      metadataFile: metadataSqliteFile
+    })
+    runtime.listStorageDirectories = async requestedPath => {
+      const rootDirectory = path.parse(storageRoot).root
+      const currentPath = requestedPath === '/' ? rootDirectory : path.resolve(requestedPath || rootDirectory)
+      if (currentPath === path.parse(currentPath).root) {
+        const directories = activeStorageRoots.map(root => ({ name: path.basename(root), path: root }))
+          .sort((left, right) => left.name.localeCompare(right.name))
+        return { path: currentPath, parent: null, directories }
+      }
+      await resolveStoragePath(currentPath, { storageRoots: activeStorageRoots })
+      let entries
+      try {
+        entries = await fs.readdir(currentPath, { withFileTypes: true })
+      } catch (error) {
+        if (['EACCES', 'EPERM', 'ENOTDIR', 'ENOENT'].includes(error.code)) {
+          throw Object.assign(new Error('INVALID_STORAGE_PATH'), { code: 'INVALID_STORAGE_PATH' })
+        }
+        throw error
+      }
+      const directories = entries
+        .filter(entry => entry.isDirectory())
+        .map(entry => ({ name: entry.name, path: path.join(currentPath, entry.name) }))
+        .sort((left, right) => left.name.localeCompare(right.name))
+      const currentRoot = activeStorageRoots.find(root => currentPath === root || currentPath.startsWith(`${root}${path.sep}`))
+      return { path: currentPath, parent: currentPath === currentRoot ? path.parse(currentRoot).root : path.dirname(currentPath), directories }
+    }
     return runtime
   })()
   runtime.close = async () => {
