@@ -398,17 +398,17 @@
               </el-popconfirm>
             </div>
           </el-col>
-          <el-col v-if="runtimeApi.runtime === 'desktop'" :span="5">
+          <el-col :span="5">
             <div class="setting-line">
               <el-button class="function-button" type="primary" plain @click="exportDatabase">{{$t('m.exportMetadata')}}</el-button>
             </div>
           </el-col>
-          <el-col v-if="runtimeApi.runtime === 'desktop'" :span="5">
+          <el-col :span="5">
             <div class="setting-line">
               <el-button class="function-button" type="primary" plain @click="importDatabase">{{$t('m.importMetadata')}}</el-button>
             </div>
           </el-col>
-          <el-col v-if="runtimeApi.runtime === 'desktop'" :span="5">
+          <el-col :span="5">
             <div class="setting-line">
               <el-button class="function-button" type="primary" plain @click="importMetadataFromSqlite">{{$t('m.importMetadataFromSqlite')}}</el-button>
             </div>
@@ -564,6 +564,16 @@
       <el-button type="primary" @click="chooseStorageDirectory">{{$t('m.storagePickerChoose')}}</el-button>
     </template>
   </el-dialog>
+  <el-dialog v-model="metadataFilePickerVisible" width="34em" append-to-body :title="metadataFilePickerMode === 'restore' ? $t('m.importMetadata') : $t('m.importMetadataFromSqlite')">
+    <div class="storage-picker-path">{{setting.metadataPath}}</div>
+    <el-select v-model="metadataFileSelection" style="width: 100%" :placeholder="$t('c.selectMetadataSqlite')">
+      <el-option v-for="file in metadataFiles" :key="file.path" :label="file.name" :value="file.path" />
+    </el-select>
+    <template #footer>
+      <el-button @click="metadataFilePickerVisible = false">{{$t('m.cancel')}}</el-button>
+      <el-button type="primary" :disabled="!metadataFileSelection" @click="confirmMetadataFileImport">{{metadataFilePickerMode === 'restore' ? $t('m.importMetadata') : $t('m.importMetadataFromSqlite')}}</el-button>
+    </template>
+  </el-dialog>
 </template>
 
 <script setup>
@@ -596,6 +606,10 @@ const storagePickerTarget = ref('')
 const storagePickerPath = ref('/')
 const storagePickerParent = ref(null)
 const storagePickerDirectories = ref([])
+const metadataFilePickerVisible = ref(false)
+const metadataFiles = ref([])
+const metadataFileSelection = ref('')
+const metadataFilePickerMode = ref('match')
 const storageInitialHint = computed(() => {
   const paths = ['library', 'metadataPath', 'defaultQuarantineRoot'].map(key => setting.value[key]).filter(Boolean)
   return paths.length === 3 && new Set(paths).size === 1
@@ -871,7 +885,6 @@ const forceGeneBookList = async () => {
     task: async () => await runtimeApi.library.operation('force-gene-book-list')
   })
   emit('loadCollectionList')
-  printMessage('success', t('c.rebuildMessage'))
 }
 const patchLocalMetadata = async () => {
   await runWithTaskMessage({
@@ -883,19 +896,27 @@ const patchLocalMetadata = async () => {
 
 
 const exportDatabase = async () => {
+  if (runtimeApi.runtime === 'web') {
+    const result = await runtimeApi.exportDatabase()
+    if (result) printMessage('success', `${t('c.exportMessage')} (${result.name})`)
+    return
+  }
   const folder = await runtimeApi.selectFolder(t('c.exportFolder'))
   const result = await runtimeApi.exportDatabase(folder)
   if (result) printMessage('success', t('c.exportMessage'))
 }
 
 const importDatabase = async () => {
+  if (runtimeApi.runtime === 'web') {
+    await openMetadataFilePicker('restore')
+    return
+  }
   const collectionListPath = await runtimeApi.selectFile(t('c.selectCollectionList'), [{name: 'JSON', extensions: ['json']}])
   const metadataSqlitePath = await runtimeApi.selectFile(t('c.selectMetadataSqlite'), [{name: 'SQLite', extensions: ['sqlite']}])
   await runtimeApi.importDatabase({collectionListPath, metadataSqlitePath})
 }
 
-const importMetadataFromSqlite = async () => {
-  const sqlitePath = await runtimeApi.selectFile(t('m.importMetadataFromSqlite'), [{name: 'SQLite', extensions: ['sqlite']}])
+const runSqliteImport = async sqlitePath => {
   if (!sqlitePath) {
     printMessage('info', t('c.canceled'))
     return
@@ -904,12 +925,45 @@ const importMetadataFromSqlite = async () => {
     message: t('c.importingSqlite'),
     task: async () => await runtimeApi.importSqlite(_.cloneDeep(bookList.value), sqlitePath)
   })
-  if (res.success) {
+  if (res === null) return
+  if (res.status === 'completed' || res.status === 'cancelled') {
     bookList.value = res.bookList
-    printMessage('success', `${t('c.importMessage')}${Number.isInteger(res.matchedCount) ? ` (${res.matchedCount}/${res.processedCount})` : ''}`)
+    const message = res.status === 'cancelled' ? t('c.canceled') : t('c.importMessage')
+    printMessage(res.status === 'cancelled' ? 'info' : 'success', `${message}${Number.isInteger(res.matchedCount) ? ` (${res.matchedCount}/${res.completedCount}/${res.total})` : ''}`)
   } else {
-    printMessage(res.error ? 'error' : 'info', res.error || t('c.canceled'))
+    printMessage('error', res.error || t('c.canceled'))
   }
+}
+
+const openMetadataFilePicker = async mode => {
+  const result = await runtimeApi.storage.listMetadataFiles()
+  metadataFilePickerMode.value = mode || 'match'
+  metadataFiles.value = result.files
+  metadataFileSelection.value = result.files[0]?.path || ''
+  metadataFilePickerVisible.value = true
+}
+
+const confirmMetadataFileImport = async () => {
+  const sqlitePath = metadataFileSelection.value
+  metadataFilePickerVisible.value = false
+  if (metadataFilePickerMode.value === 'restore') {
+    await runWithTaskMessage({
+      message: t('m.importMetadata'),
+      task: async () => await runtimeApi.importDatabase(sqlitePath)
+    })
+    emit('loadBookList')
+    return
+  }
+  await runSqliteImport(sqlitePath)
+}
+
+const importMetadataFromSqlite = async () => {
+  if (runtimeApi.runtime === 'web') {
+    await openMetadataFilePicker('match')
+    return
+  }
+  const sqlitePath = await runtimeApi.selectFile(t('m.importMetadataFromSqlite'), [{name: 'SQLite', extensions: ['sqlite']}])
+  await runSqliteImport(sqlitePath)
 }
 
 const formTagAdd = ref({

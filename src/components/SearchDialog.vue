@@ -216,10 +216,7 @@ const applyBookInfoFromEhFailure = (result, silent = false) => {
   }
 }
 
-const fetchAndApplyBookInfoFromEh = async (book, candidateUrl = book.url, { silent = false } = {}) => {
-  const result = await runtimeApi.library.operation('ehentai:get-metadata', [{
-    url: candidateUrl
-  }])
+const applyBookInfoFromEhResult = (book, result, candidateUrl = book.url, { silent = false } = {}) => {
   const status = summarizeEhResult(result)
   const hasAvailablePage = Object.values(result?.sites || {}).some(site => site.status === 'available')
   const hasUncertainPage = Object.values(result?.sites || {}).some(site =>
@@ -238,6 +235,11 @@ const fetchAndApplyBookInfoFromEh = async (book, candidateUrl = book.url, { sile
     printMessage('warning', t('c.ehentaiCopyright', { claimant }))
   }
   return { changed: true, status, result }
+}
+
+const fetchAndApplyBookInfoFromEh = async (book, candidateUrl = book.url, options = {}) => {
+  const result = await runtimeApi.library.operation('ehentai:get-metadata', [{ url: candidateUrl }])
+  return applyBookInfoFromEhResult(book, result, candidateUrl, options)
 }
 
 const getBookInfoFromEh = async (book, candidateUrl = book.url) => {
@@ -306,50 +308,139 @@ const getBookInfo = (book) => {
 const getBooksMetadata = async (bookList, gap, callback, options = {}) => {
   const server = options.server || setting.value.defaultScraper || 'exhentai'
   serviceAvailable.value = true
-  const timer = ms => new Promise(res => setTimeout(res, ms))
+  let activeBatchOperationId = null
+  const runMetadataBatch = requests => {
+    const operationId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
+    activeBatchOperationId = operationId
+    return runtimeApi.library.operation('metadata-refresh-batch', [requests, { operationId, gap }]).finally(() => {
+      if (activeBatchOperationId === operationId) activeBatchOperationId = null
+    })
+  }
   const saveQueue = createSerialQueue()
-  let completedCount = 0
   const stats = { success: 0, copyright: 0, unavailable: 0, blocked: 0, network: 0 }
+  let stopped = false
   try {
     await runWithTaskMessage({
       message: t('c.gettingMetadata'),
       showClose: true,
       onClose: () => {
         serviceAvailable.value = false
+        stopped = true
+        if (activeBatchOperationId) runtimeApi.cancelRuntimeTask(activeBatchOperationId).catch(error => console.error(error))
       },
       task: async () => {
-        await runSerially(bookList, async (book) => {
-          try {
-            if (!serviceAvailable.value) return
-            let outcome = { changed: false, status: 'unavailable' }
-            if (!book.url || options.forceSearch) {
-              const resultList = await getBookListFromWebRaw(
-                book.hash.toUpperCase(),
-                returnTrimFileName(book),
-                server,
-                book.filepath
-              )
-              if (resultList?.[0]) {
-                outcome = await fetchAndApplySearchResult(book, resultList[0].url, resultList[0].type, { silent: true })
-                if (outcome.changed) await saveQueue(() => saveBook(book))
-              }
-            } else {
-              outcome = await fetchAndApplyBookInfo(book, { silent: true })
-              if (outcome.changed) await saveQueue(() => saveBook(book))
-            }
-            stats[outcome.status] = (stats[outcome.status] || 0) + 1
-            await timer(gap)
-          } catch (error) {
-            stats.network += 1
-            console.error(error)
-          } finally {
-            completedCount += 1
-            runtimeApi.setProgressBar(bookList.length ? completedCount / bookList.length : 1)
+        const firstPlans = []
+        const searchRequest = (book) => {
+          const hash = String(book.hash || '').toUpperCase()
+          const title = returnTrimFileName(book)
+          if (server === 'nhentai') return { operation: 'searchNhentai', request: { title, filepath: book.filepath } }
+          if (server === '.ehviewer') return { operation: 'getEhviewerData', request: { filepath: book.filepath } }
+          if (server === 'hentag') return { operation: 'getExWebpage', request: { url: `https://hentag.com/public/api/vault-search?t=${encodeURIComponent(title)}` } }
+          if (server === 'e-search') return { operation: 'getExWebpage', request: { url: `https://e-hentai.org/?f_search=${encodeURIComponent(title)}&f_cats=161` } }
+          if (server === 'exsearch') return { operation: 'getExWebpage', request: { url: `https://exhentai.org/?f_search=${encodeURIComponent(title)}&f_cats=161` } }
+          if (server === 'e-hentai') return { operation: 'getExWebpage', request: { url: `https://e-hentai.org/?f_shash=${hash}&fs_similar=on&fs_exp=on&f_cats=161` } }
+          return { operation: 'getExWebpage', request: { url: `https://exhentai.org/?f_shash=${hash}&fs_similar=on&fs_exp=on&f_cats=161` } }
+        }
+        const directRequest = book => {
+          if (book.url.startsWith('https://hentag.com')) return { kind: 'hentag', operation: 'getExWebpage', request: { url: `https://hentag.com/public/api/vault/${book.url.slice(25)}` } }
+          if (book.url.includes('exhentai') || book.url.includes('e-hentai')) return { kind: 'ehentai', operation: 'ehentaiMetadata', request: { url: book.url } }
+          if (book.url.includes('nhentai.net/g/')) return { kind: 'nhentai', operation: 'nhentaiMetadata', request: { url: book.url, filepath: book.filepath, title: returnTrimFileName(book) } }
+          return null
+        }
+        for (const [bookIndex, book] of bookList.entries()) {
+          if (!serviceAvailable.value) break
+          const direct = book.url && !options.forceSearch ? directRequest(book) : null
+          const request = direct || searchRequest(book)
+          if (request) firstPlans.push({ bookIndex, book, direct: Boolean(direct), ...request })
+        }
+        if (!serviceAvailable.value || !firstPlans.length) return
+        const firstResults = await runMetadataBatch(firstPlans.map(({ operation, request }) => ({ operation, request })))
+        if (firstResults.status !== 'completed') {
+          stopped = true
+          serviceAvailable.value = false
+        }
+        const secondPlans = []
+        const finalPlans = new Map()
+        const recordResult = (plan, result) => {
+          finalPlans.set(plan.bookIndex, { kind: plan.kind, url: plan.url, value: result.value, errorCode: result.errorCode })
+        }
+        for (const result of firstResults.results) {
+          const plan = firstPlans[result.index]
+          if (result.errorCode || plan.direct) {
+            recordResult(plan, result)
+            continue
           }
-        }, () => serviceAvailable.value)
+          try {
+            let resultList = []
+            if (server === 'nhentai') resultList = result.value || []
+            else if (server === 'hentag') resultList = resolveHentagResult(JSON.parse(result.value || '{}'))
+            else if (server === '.ehviewer') {
+              const ehviewerData = result.value
+              resultList = ehviewerData?.gid && ehviewerData?.token
+                ? [{ type: 'e-hentai', url: `https://exhentai.org/g/${ehviewerData.gid}/${ehviewerData.token}/` }]
+                : []
+            } else resultList = resolveEhentaiResult(result.value)
+            const selected = resultList?.[0]
+            if (!selected) {
+              finalPlans.set(plan.bookIndex, {})
+              continue
+            }
+            const selectedKind = selected.type === 'hentag' ? 'hentag' : selected.type === 'nhentai' ? 'nhentai' : 'ehentai'
+            const request = selectedKind === 'hentag'
+              ? { operation: 'getExWebpage', request: { url: `https://hentag.com/public/api/vault/${selected.url.slice(25)}` } }
+              : selectedKind === 'nhentai'
+                ? { operation: 'nhentaiMetadata', request: { url: selected.url, filepath: plan.book.filepath, title: returnTrimFileName(plan.book) } }
+                : { operation: 'ehentaiMetadata', request: { url: selected.url } }
+            secondPlans.push({ bookIndex: plan.bookIndex, book: plan.book, kind: selectedKind, url: selected.url, ...request })
+          } catch {
+            finalPlans.set(plan.bookIndex, { errorCode: 'METADATA_FETCH_FAILED' })
+          }
+        }
+        let completedCount = 0
+        const applyPlans = async () => {
+          await runSerially([...finalPlans], async ([bookIndex, plan]) => {
+            const book = bookList[bookIndex]
+            try {
+              let outcome = { changed: false, status: 'unavailable' }
+              if (plan.errorCode) {
+                if (plan.errorCode === 'NHENTAI_API_KEY_MISSING') handleNhentaiError(new Error(plan.errorCode))
+                outcome = { changed: false, status: 'network' }
+              } else if (plan.kind === 'hentag') {
+                if (plan.url) book.url = plan.url
+                applyBookInfoFromHentag(book, JSON.parse(plan.value || '{}'))
+                outcome = { changed: true, status: 'success' }
+              } else if (plan.kind === 'nhentai' && plan.value) {
+                if (plan.url) book.url = plan.url
+                applyBookInfoFromNhentai(book, plan.value)
+                outcome = { changed: true, status: 'success' }
+              } else if (plan.kind === 'ehentai') {
+                outcome = applyBookInfoFromEhResult(book, plan.value, plan.url || book.url, { silent: true })
+              }
+              if (outcome.changed) await saveQueue(() => saveBook(book))
+              stats[outcome.status] = (stats[outcome.status] || 0) + 1
+            } catch (error) {
+              stats.network += 1
+              console.error(error)
+            } finally {
+              completedCount += 1
+              runtimeApi.setProgressBar(bookList.length ? completedCount / bookList.length : 1)
+            }
+          })
+          finalPlans.clear()
+        }
+        await applyPlans()
+        if (!stopped && serviceAvailable.value && secondPlans.length) {
+          const secondResults = await runMetadataBatch(secondPlans.map(({ operation, request }) => ({ operation, request })))
+          if (secondResults.status !== 'completed') {
+            stopped = true
+            serviceAvailable.value = false
+          }
+          for (const result of secondResults.results) recordResult(secondPlans[result.index], result)
+          await applyPlans()
+        }
       }
     })
-    printMessage('success', t('c.metadataBatchSummary', stats))
+    printMessage(stopped ? 'info' : 'success', stopped ? t('c.metadataBatchStopped', stats) : t('c.metadataBatchSummary', stats))
   } finally {
     runtimeApi.setProgressBar(-1)
     if (callback) callback()
