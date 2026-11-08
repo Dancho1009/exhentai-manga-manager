@@ -146,3 +146,5 @@ exit /b %SQLITE_CHECK_EXIT%
 echo SQLite native dependency repair failed. Electron was not started.
 pause
 exit /b 1
+
+pause

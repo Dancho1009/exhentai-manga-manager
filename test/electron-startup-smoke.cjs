@@ -19,7 +19,8 @@ const scenarios = {
   tray: { language: 'zh-TW', theme: 'dark nhentai', title: '正在啟動…', background: 'rgb(13, 13, 13)', minimizeOnStart: true, minimizeToTray: true },
   'user-minimized': { language: 'en-US', theme: 'light', title: 'Starting…', background: 'rgb(255, 255, 255)', userMinimize: true },
   'close-main': { language: 'zh-CN', theme: 'dark exhentai', title: '正在启动…', background: 'rgb(52, 53, 59)', minimizeToTray: true, closeMain: true },
-  'close-to-tray': { language: 'zh-CN', theme: 'dark exhentai', title: '正在启动…', background: 'rgb(52, 53, 59)', closeToTray: true, closeMain: true }
+  'close-to-tray': { language: 'zh-CN', theme: 'dark exhentai', title: '正在启动…', background: 'rgb(52, 53, 59)', closeToTray: true, closeMain: true },
+  'uncaught-exception': { language: 'zh-CN', theme: 'dark exhentai', title: '正在启动…', background: 'rgb(52, 53, 59)', expectedExitCode: 1, uncaughtException: true }
 }
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
 const waitUntil = async (read, label, timeout = 20000) => {
@@ -54,10 +55,17 @@ const supervise = async () => {
       child.stderr.on('data', chunk => { output += chunk.toString() })
       child.once('error', reject)
       child.once('close', code => {
-        if (code === 0) { console.log('STARTUP_SCENARIO_OK ' + name); resolve() }
+        if (code === (scenarios[name].expectedExitCode ?? 0)) { console.log('STARTUP_SCENARIO_OK ' + name); resolve() }
         else reject(new Error(`Startup scenario ${name} exited ${code}\n${output}`))
       })
     })
+    if (scenarios[name].uncaughtException) {
+      const filename = path.join(outputRoot, name, 'profile', 'logs', 'desktop.jsonl')
+      const entries = fs.readFileSync(filename, 'utf8').trim().split(/\r?\n/).map(line => JSON.parse(line))
+      assert.ok(entries.some(entry => entry.event === 'uncaught_exception' && entry.details?.errorCode === 'STARTUP_SMOKE_UNCAUGHT'), 'Uncaught exception is persisted before process exit')
+      results.push({ success: true, scenario: name, uncaughtExceptionPersisted: true })
+      continue
+    }
     results.push(JSON.parse(fs.readFileSync(path.join(outputRoot, name, 'validation.json'), 'utf8')))
   }
   fs.writeFileSync(path.join(outputRoot, 'startup-electron-validation.json'), JSON.stringify({ success: true, results }, null, 2))
@@ -269,6 +277,11 @@ const runScenario = async () => {
     }
     assert.deepEqual(unexpectedRequests, [], 'Renderer never contacts a real server')
     assert.equal(app.getPath('userData'), profile)
+    if (scenario.uncaughtException) {
+      await evaluate('window.appApi.library.load()')
+      setImmediate(() => { throw Object.assign(new Error('STARTUP_SMOKE_UNCAUGHT'), { code: 'STARTUP_SMOKE_UNCAUGHT' }) })
+      await new Promise(() => {})
+    }
     const validation = { success: true, scenario: scenarioName, profile, fixtureRenderer: true,
       productionMainPreloadHtml: true, loading, actions, requests, screenshots, retryVerified, emptyLibrary: true, nativeWindowOperationsIntercepted: true }
     if (scenario.closeMain) {

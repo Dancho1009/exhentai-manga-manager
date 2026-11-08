@@ -1,6 +1,6 @@
 const fs = require('node:fs')
 const path = require('node:path')
-const { execFileSync } = require('node:child_process')
+const { execFileSync, spawnSync } = require('node:child_process')
 
 const rootPath = path.resolve(__dirname, '..')
 const packageJson = JSON.parse(fs.readFileSync(path.join(rootPath, 'package.json'), 'utf8'))
@@ -40,8 +40,19 @@ const run = (file, args, options = {}) => execFileSync(file, args, {
 
 const removeContainer = name => {
   try {
-    run('docker', ['rm', '--force', name], { stdio: 'ignore' })
+    run('docker', ['rm', '--force', '--volumes', name], { stdio: 'ignore' })
   } catch {}
+}
+
+const publishReleaseDirectory = (source, target) => {
+  fs.rmSync(target, { recursive: true, force: true })
+  fs.mkdirSync(path.dirname(target), { recursive: true })
+  try {
+    fs.cpSync(source, target, { recursive: true })
+  } catch (error) {
+    fs.rmSync(target, { recursive: true, force: true })
+    throw error
+  }
 }
 
 const buildDocker = () => {
@@ -58,18 +69,19 @@ const buildDocker = () => {
     const containerName = `emm-release-smoke-${process.pid}`
     const token = 'release-smoke-password'
     try {
-      run('docker', ['run', '--detach', '--name', containerName, '--publish', '18080:8080', '--env', `WEB_AUTH_TOKEN=${token}`, imageTag])
+      run('docker', ['run', '--detach', '--name', containerName, '--publish', '18080:8080', '--volume', '/storage', '--env', `WEB_AUTH_TOKEN=${token}`, imageTag])
       run(process.execPath, ['scripts/docker-smoke.cjs'], {
         env: { ...process.env, SMOKE_BASE_URL: 'http://127.0.0.1:18080', WEB_AUTH_TOKEN: token }
       })
+    } catch (error) {
+      spawnSync('docker', ['logs', containerName], { cwd: rootPath, stdio: 'inherit' })
+      throw error
     } finally {
       removeContainer(containerName)
     }
     run('docker', ['save', '--output', path.join(stagingRoot, 'docker', 'exhentai-manga-manager-web.tar'), imageTag])
     fs.copyFileSync(path.join(rootPath, 'docker-compose.yml'), path.join(stagingRoot, 'docker', 'docker-compose.yml'))
-    fs.rmSync(finalPaths.dockerRoot, { recursive: true, force: true })
-    fs.mkdirSync(path.dirname(finalPaths.dockerRoot), { recursive: true })
-    fs.renameSync(path.join(stagingRoot, 'docker'), finalPaths.dockerRoot)
+    publishReleaseDirectory(path.join(stagingRoot, 'docker'), finalPaths.dockerRoot)
     fs.rmSync(stagingRoot, { recursive: true, force: true })
     return finalPaths
   } catch (error) {
@@ -116,9 +128,7 @@ const buildDesktop = () => {
     fs.copyFileSync(installer, path.join(desktopOutput, path.basename(installer)))
     fs.copyFileSync(portable, path.join(desktopOutput, path.basename(portable)))
     fs.mkdirSync(path.join(desktopOutput, 'data'), { recursive: true })
-    fs.rmSync(finalPaths.desktopRoot, { recursive: true, force: true })
-    fs.mkdirSync(path.dirname(finalPaths.desktopRoot), { recursive: true })
-    fs.renameSync(desktopOutput, finalPaths.desktopRoot)
+    publishReleaseDirectory(desktopOutput, finalPaths.desktopRoot)
     fs.rmSync(stagingRoot, { recursive: true, force: true })
     return finalPaths
   } catch (error) {
