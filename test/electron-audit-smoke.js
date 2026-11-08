@@ -131,7 +131,19 @@ const run = async () => {
     })()`,
     returnByValue: true
   })
-  await wait(250)
+  for (let index = 0; index < 40; index += 1) {
+    const result = await auditCdp.send('Runtime.evaluate', {
+      expression: `(() => {
+        const dialog = document.querySelector('.el-message-box')
+        const text = dialog?.innerText || ''
+        const cancel = [...(dialog?.querySelectorAll('button') || [])].find(button => button.textContent.includes('取消'))
+        return { text, hasCancel: Boolean(cancel) }
+      })()`,
+      returnByValue: true
+    })
+    if (result.result.value?.hasCancel) break
+    await wait(100)
+  }
   const clearConfirmationScreenshotPath = screenshotPath.replace(/(\.png)?$/i, '-clear-confirm.png')
   const clearConfirmationScreenshot = await auditCdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false })
   fs.writeFileSync(clearConfirmationScreenshotPath, Buffer.from(clearConfirmationScreenshot.data, 'base64'))
@@ -158,20 +170,27 @@ const run = async () => {
     throw new Error('Active audit stage summary is incomplete')
   }
   const clickTab = async text => {
-    const position = await auditCdp.send('Runtime.evaluate', {
-      expression: `(() => {
-        const node = [...document.querySelectorAll('[role="tab"]')].find(item => item.textContent.includes(${JSON.stringify(text)}))
-        if (!node) return null
-        const rect = node.getBoundingClientRect()
-        const x = rect.left + rect.width / 2
-        const y = rect.top + rect.height / 2
-        const top = document.elementFromPoint(x, y)
-        return { x, y, top: top ? top.outerHTML.slice(0, 240) : null }
-      })()`,
-      returnByValue: true
-    })
-    const point = position.result.value
-    if (!point) return false
+    let point
+    // Cancellation fades the confirmation overlay out. Wait for the actual
+    // hit target before sending mouse input, rather than clicking through it.
+    for (let index = 0; index < 40; index += 1) {
+      const position = await auditCdp.send('Runtime.evaluate', {
+        expression: `(() => {
+          const node = [...document.querySelectorAll('[role="tab"]')].find(item => item.textContent.includes(${JSON.stringify(text)}))
+          if (!node) return null
+          const rect = node.getBoundingClientRect()
+          const x = rect.left + rect.width / 2
+          const y = rect.top + rect.height / 2
+          const top = document.elementFromPoint(x, y)
+          return { x, y, unobstructed: node.contains(top), top: top ? top.outerHTML.slice(0, 240) : null }
+        })()`,
+        returnByValue: true
+      })
+      point = position.result.value
+      if (point?.unobstructed) break
+      await wait(50)
+    }
+    if (!point?.unobstructed) throw new Error(`Audit tab is missing or obstructed: ${text}: ${JSON.stringify(point)}`)
     await auditCdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: point.x, y: point.y, button: 'left', clickCount: 1 })
     await auditCdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: point.x, y: point.y, button: 'left', clickCount: 1 })
     return point
@@ -189,6 +208,17 @@ const run = async () => {
   const dedupeScreenshotPath = screenshotPath.replace(/(\.png)?$/i, '-dedupe.png')
   const dedupeScreenshot = await auditCdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false })
   fs.writeFileSync(dedupeScreenshotPath, Buffer.from(dedupeScreenshot.data, 'base64'))
+  const seriesClicked = await clickTab('系列检查')
+  await wait(400)
+  const seriesState = await auditCdp.send('Runtime.evaluate', {
+    expression: `(async () => ({
+      visible: Boolean(document.querySelector('[data-ai-task="series"]')?.getClientRects().length),
+      selected: document.querySelector('#tab-ai-series')?.getAttribute('aria-selected') === 'true',
+      status: (await window.auditApi.ai.getState()).status
+    }))()`,
+    awaitPromise: true,
+    returnByValue: true
+  })
   const anomalyClicked = await clickTab('异常检查')
   await wait(400)
   const anomalyState = await auditCdp.send('Runtime.evaluate', {
@@ -200,70 +230,48 @@ const run = async () => {
     dedupeVisible: dedupeState.result.value.visible,
     anomalyClicked: Boolean(anomalyClicked),
     anomalyVisible: anomalyState.result.value.visible,
+    seriesClicked: Boolean(seriesClicked),
+    seriesVisible: seriesState.result.value.visible,
+    seriesSelected: seriesState.result.value.selected,
+    seriesStatus: seriesState.result.value.status,
     tabCount: anomalyState.result.value.tabCount,
     dedupeTarget: dedupeClicked,
     dedupeTabState: dedupeState.result.value.tabs,
     dedupePreview: dedupeState.result.value.preview,
     runtimeEvents: auditCdp.events.filter(event => ['Runtime.exceptionThrown', 'Log.entryAdded', 'Runtime.consoleAPICalled'].includes(event.method)).slice(-10)
   }
-  if (!tabs.dedupeClicked || !tabs.dedupeVisible || !tabs.anomalyClicked || !tabs.anomalyVisible || tabs.tabCount !== 2) {
+  if (!tabs.dedupeClicked || !tabs.dedupeVisible || !tabs.anomalyClicked || !tabs.anomalyVisible ||
+    !tabs.seriesClicked || !tabs.seriesVisible || !tabs.seriesSelected || typeof tabs.seriesStatus !== 'string' ||
+    tabs.tabCount !== 3 || tabs.dedupeTabState.map(tab => tab.text.trim()).join('|') !== '异常检查|重复检查|系列检查') {
     throw new Error(`Independent audit tabs failed: ${JSON.stringify(tabs)}`)
   }
   const screenshot = await auditCdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false })
   fs.writeFileSync(screenshotPath, Buffer.from(screenshot.data, 'base64'))
-  let logScreenshotPath = null
-  if (startTask) {
-    const logHeader = await auditCdp.send('Runtime.evaluate', {
-      expression: `(() => {
-        const node = document.querySelector('.log-pane .el-collapse-item__header')
-        if (!node) return null
-        const rect = node.getBoundingClientRect()
-        return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
-      })()`,
-      returnByValue: true
-    })
-    const point = logHeader.result.value
-    if (!point) throw new Error('Task log header missing')
-    await auditCdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: point.x, y: point.y, button: 'left', clickCount: 1 })
-    await auditCdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: point.x, y: point.y, button: 'left', clickCount: 1 })
-    await wait(300)
-    const logState = await auditCdp.send('Runtime.evaluate', {
-      expression: `(() => {
-        const node = document.querySelector('.active-task-summary')
-        const activeLogLines = [...document.querySelectorAll('.log-line.is-active-log')]
-        const spinner = document.querySelector('.running-log-spinner')
-        const spinnerStyle = spinner ? getComputedStyle(spinner) : null
-        return {
-          summaryText: node ? node.innerText : '',
-          activeLogCount: activeLogLines.length,
-          spinnerCount: document.querySelectorAll('.running-log-spinner').length,
-          activeLogText: activeLogLines[0]?.innerText || '',
-          spinnerAnimationName: spinnerStyle?.animationName || '',
-          spinnerIterationCount: spinnerStyle?.animationIterationCount || ''
-        }
-      })()`,
-      returnByValue: true
-    })
-    const logText = logState.result.value?.summaryText || ''
-    if (!logText.includes('已完成阶段') || !logText.includes('下一阶段') || !logText.includes('剩余阶段')) {
-      throw new Error(`Expanded task stage summary is incomplete: ${logText}`)
-    }
-    if (
-      logState.result.value?.activeLogCount !== 1 ||
-      logState.result.value?.spinnerCount !== 1 ||
-      !logState.result.value?.activeLogText ||
-      logState.result.value?.spinnerAnimationName === 'none' ||
-      logState.result.value?.spinnerIterationCount !== 'infinite'
-    ) {
-      throw new Error(`Running log spinner is missing or ambiguous: ${JSON.stringify(logState.result.value)}`)
-    }
-    logScreenshotPath = screenshotPath.replace(/(\.png)?$/i, '-log.png')
-    const logScreenshot = await auditCdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false })
-    fs.writeFileSync(logScreenshotPath, Buffer.from(logScreenshot.data, 'base64'))
-    await auditCdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: point.x, y: point.y, button: 'left', clickCount: 1 })
-    await auditCdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: point.x, y: point.y, button: 'left', clickCount: 1 })
-    await wait(200)
+  const logState = await auditCdp.send('Runtime.evaluate', {
+    expression: `(async () => {
+      const panel = document.querySelector('.runtime-log-panel')
+      const state = await window.auditApi.getRuntimeState()
+      const logs = await window.auditApi.getRuntimeLogs(400)
+      panel?.scrollIntoView({ block: 'end' })
+      return {
+        panel: Boolean(panel),
+        taskCount: state.tasks.length,
+        logCount: logs.length,
+        displayedCount: panel?.querySelectorAll('.runtime-log-entry').length || 0,
+        hasStateListener: typeof window.auditApi.onRuntimeState === 'function',
+        hasLogListener: typeof window.auditApi.onRuntimeLog === 'function'
+      }
+    })()`,
+    awaitPromise: true,
+    returnByValue: true
+  })
+  const runtimeLogs = logState.result.value
+  if (!runtimeLogs?.panel || !runtimeLogs.hasStateListener || !runtimeLogs.hasLogListener || runtimeLogs.displayedCount > 400) {
+    throw new Error(`Shared runtime panel or preload API missing: ${JSON.stringify(runtimeLogs)}`)
   }
+  const logScreenshotPath = screenshotPath.replace(/(\.png)?$/i, '-log.png')
+  const logScreenshot = await auditCdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false })
+  fs.writeFileSync(logScreenshotPath, Buffer.from(logScreenshot.data, 'base64'))
   await auditCdp.send('Emulation.setDeviceMetricsOverride', { width: 820, height: 900, deviceScaleFactor: 1, mobile: false })
   await wait(300)
   const narrowState = await auditCdp.send('Runtime.evaluate', {
@@ -280,7 +288,7 @@ const run = async () => {
   const narrowScreenshot = await auditCdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false })
   fs.writeFileSync(narrowScreenshotPath, Buffer.from(narrowScreenshot.data, 'base64'))
   const narrow = narrowState.result.value
-  if ((!narrow.anomalyActionVisible && !narrow.emptyAnomalyReportVisible) || narrow.tabCount !== 2 || narrow.scrollWidth > narrow.innerWidth + 1) {
+  if ((!narrow.anomalyActionVisible && !narrow.emptyAnomalyReportVisible) || narrow.tabCount !== 3 || narrow.scrollWidth > narrow.innerWidth + 1) {
     throw new Error(`Narrow audit layout failed: ${JSON.stringify(narrow)}`)
   }
   const runtimeExceptions = auditCdp.events.filter(event => event.method === 'Runtime.exceptionThrown')
@@ -295,7 +303,7 @@ const run = async () => {
     })
   }
   auditCdp.ws.close()
-  console.log(JSON.stringify({ auditUrl: audit.url, screenshotPath, clearConfirmationScreenshotPath, dedupeScreenshotPath, logScreenshotPath, narrowScreenshotPath, textPreview: body.slice(0, 240) }))
+  console.log(JSON.stringify({ auditUrl: audit.url, screenshotPath, clearConfirmationScreenshotPath, dedupeScreenshotPath, logScreenshotPath, narrowScreenshotPath, textPreview: body.slice(0, 240), tabs, runtimeLogs, narrow }))
 }
 
 run().catch(error => {

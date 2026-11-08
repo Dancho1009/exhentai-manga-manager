@@ -1,4 +1,5 @@
 const path = require('path')
+const { randomUUID } = require('node:crypto')
 const { createAppRuntime } = require('./runtime/app_runtime.js')
 const { prepareMangaModel, prepareMetadataModel, ensureMangaPathFields } = require('./database.js')
 const { createBookDetailService } = require('./book_detail.js')
@@ -48,7 +49,12 @@ const createAppService = (options = {}) => {
     collections = list
   })
   const libraryTaskCoordinator = options.libraryTaskCoordinator || new LibraryTaskCoordinator()
-  const auditWorkspaceManager = options.auditWorkspaceManager || new AuditWorkspaceManager({ storePath: runtime.paths.storePath, coordinator: libraryTaskCoordinator })
+  const auditWorkspaceManager = options.auditWorkspaceManager || new AuditWorkspaceManager({
+    storePath: runtime.paths.storePath,
+    coordinator: libraryTaskCoordinator,
+    logger: options.logger,
+    taskRegistry: options.taskRegistry
+  })
   const dedupeReviewService = options.dedupeReviewService || new DedupeReviewService({ manager: auditWorkspaceManager,
     previewRoot: path.join(runtime.paths.tempPath, 'dedupe-preview'), sevenZipPath: runtime.paths.sevenZipPath })
   const aiReviewService = options.aiReviewService
@@ -57,6 +63,8 @@ const createAppService = (options = {}) => {
     Manga, getSetting, sevenZipPath: runtime.paths.sevenZipPath })
   const notifyBookChanged = options.onBookChanged || (() => {})
   const notifyLibraryChanged = options.onLibraryChanged || (() => {})
+  const logger = options.logger
+  const taskRegistry = options.taskRegistry
   const getMainRendererState = options.getRendererState || (async () => ({ recentRead: [], viewerReadingProgress: [] }))
   const assertWritable = () => {
     if (runtime.capabilities?.canMutateLibrary === false) throw Object.assign(new Error('LIBRARY_READ_ONLY'), { code: 'LIBRARY_READ_ONLY', status: 403 })
@@ -67,6 +75,44 @@ const createAppService = (options = {}) => {
   const withEhentaiAvailabilityCache = async task => {
     const cache = await EhentaiAvailabilityCache.open(runtime.paths.auditPath)
     try { return await task(cache) } finally { await cache.close() }
+  }
+  const runRecoveryOperation = async ({ name, task, total = 1, cancellable = true }, operation) => {
+    const operationId = randomUUID()
+    const startedAt = Date.now()
+    let stopRequested = false
+    let progress = { phase: 'starting', completed: 0, total }
+    logger?.info('audit', `page-recovery.${name}.start`, '开始页面恢复操作', { operationId, taskType: task, progress: { phase: 'starting', total }, details: { operation: name } })
+    taskRegistry?.begin({ operationId, module: 'audit', task, phase: 'starting', total, onCancel: cancellable ? () => { stopRequested = true } : undefined })
+    try {
+      const result = await operation(operationId, {
+        shouldStop: () => stopRequested,
+        onProgress: patch => {
+          progress = { ...progress, ...patch }
+          taskRegistry?.progress(operationId, patch)
+        }
+      })
+      const durationMs = Date.now() - startedAt
+      const counts = name === 'apply-batch'
+        ? { completedCount: result.completedCount, failedCount: result.failedCount, skippedCount: result.skippedCount, awaitingCount: result.awaitingCount }
+        : { completedCount: ['cancelled', 'failed'].includes(result.status) ? progress.completed : 1, failedCount: result.status === 'failed' ? 1 : 0, skippedCount: 0, awaitingCount: result.status === 'cancelled' && result.session?.status === 'awaiting-confirmation' ? 1 : 0 }
+      const status = result.status === 'cancelled' ? 'cancelled' : result.status === 'failed' || counts.failedCount === total ? 'failed' : 'completed'
+      const partial = counts.failedCount + counts.skippedCount + counts.awaitingCount > 0
+      const phase = status === 'failed' ? 'failed' : status === 'cancelled' ? 'cancelled' : partial ? 'partial' : 'completed'
+      const level = status === 'failed' ? 'error' : status === 'cancelled' || partial ? 'warn' : 'info'
+      const message = status === 'failed' ? '页面恢复操作失败' : status === 'cancelled' ? '页面恢复操作已停止' : partial ? '页面恢复操作结束，存在未完成项目' : '页面恢复操作完成'
+      const errorCode = result.error?.code
+      taskRegistry?.progress(operationId, { cancellable: false, phase, completed: progress.completed, total: progress.total })
+      logger?.[level]('audit', `page-recovery.${name}.${status === 'failed' ? 'failed' : status === 'cancelled' ? 'cancelled' : 'finish'}`, message, {
+        operationId, taskType: task, progress: { phase, completed: progress.completed, total: progress.total }, details: { operation: name, total: progress.total, ...counts, ...(errorCode ? { errorCode } : {}), durationMs }
+      })
+      taskRegistry?.finish(operationId, { status, phase, completed: progress.completed, total: progress.total, current: null, ...counts, ...(errorCode ? { errorCode } : {}), durationMs })
+      return result
+    } catch (error) {
+      const durationMs = Date.now() - startedAt
+      logger?.error('audit', `page-recovery.${name}.failed`, '页面恢复操作失败', { operationId, taskType: task, details: { operation: name, errorCode: error.code || 'PAGE_RECOVERY_FAILED', durationMs } })
+      taskRegistry?.finish(operationId, { status: 'failed', durationMs, errorCode: error.code || 'PAGE_RECOVERY_FAILED' })
+      throw error
+    }
   }
 
   const persistPageRecoveryApplication = async applied => {
@@ -120,21 +166,33 @@ const createAppService = (options = {}) => {
   }
 
   const fetchRecovery = async (request = {}) => {
-    await getDatabaseReady()
-    const report = await auditWorkspaceManager.getReport('anomaly')
-    if (!report || String(request.reportId || '') !== String(report.reportId || '')) throw new Error('PAGE_RECOVERY_REVIEW_MISMATCH')
-    const result = await pageRecoveryManager.fetchSelectedPages({
-      report,
-      anomalyId: request.anomalyId,
-      source: request.source,
-      sourceUrl: request.sourceUrl,
-      nhentaiId: request.nhentaiId,
-      jmcomicId: request.jmcomicId,
-      sourceOffset: request.sourceOffset,
-      pageNumbers: request.pageNumbers,
-      includeBoundaryPages: request.includeBoundaryPages === true
+    return runRecoveryOperation({ name: 'fetch', task: 'page-recovery-fetch' }, async (_operationId, control) => {
+      try {
+        await getDatabaseReady()
+        const report = await auditWorkspaceManager.getReport('anomaly')
+        if (!report || String(request.reportId || '') !== String(report.reportId || '')) throw new Error('PAGE_RECOVERY_REVIEW_MISMATCH')
+        const result = await pageRecoveryManager.fetchSelectedPages({
+          report,
+          anomalyId: request.anomalyId,
+          source: request.source,
+          sourceUrl: request.sourceUrl,
+          nhentaiId: request.nhentaiId,
+          jmcomicId: request.jmcomicId,
+          sourceOffset: request.sourceOffset,
+          pageNumbers: request.pageNumbers,
+          includeBoundaryPages: request.includeBoundaryPages === true
+        }, control)
+        return serializePageRecoveryResult(result)
+      } catch (error) {
+        if (!control.shouldStop()) throw error
+        return {
+          status: 'failed',
+          session: null,
+          error: { code: error.code || 'PAGE_RECOVERY_FAILED', message: String(error.message || error) },
+          stopRequested: true
+        }
+      }
     })
-    return serializePageRecoveryResult(result)
   }
 
   const getRecoveryState = async ({ recoveryId }) => {
@@ -160,27 +218,29 @@ const createAppService = (options = {}) => {
   }
 
   const applyRecovery = async (request = {}) => {
-    assertWritable()
-    await getDatabaseReady()
-    const report = await auditWorkspaceManager.getReport('anomaly')
-    const canContinuePageRecovery = report?.staleReason === 'page-recovery'
-    if (!report || (report.stale && !canContinuePageRecovery) || String(request.reportId || '') !== String(report.reportId || '')) throw new Error('PAGE_RECOVERY_REVIEW_MISMATCH')
-    const result = await libraryTaskCoordinator.runMutation('page-recovery', async () => {
-      const applied = await pageRecoveryManager.apply({
-        report,
-        recoveryId: request.recoveryId,
-        candidateIds: request.candidateIds,
-        confirmPageMapping: request.confirmPageMapping === true
+    return runRecoveryOperation({ name: 'apply', task: 'page-recovery-apply', cancellable: false }, async () => {
+      assertWritable()
+      await getDatabaseReady()
+      const report = await auditWorkspaceManager.getReport('anomaly')
+      const canContinuePageRecovery = report?.staleReason === 'page-recovery'
+      if (!report || (report.stale && !canContinuePageRecovery) || String(request.reportId || '') !== String(report.reportId || '')) throw new Error('PAGE_RECOVERY_REVIEW_MISMATCH')
+      const result = await libraryTaskCoordinator.runMutation('page-recovery', async () => {
+        const applied = await pageRecoveryManager.apply({
+          report,
+          recoveryId: request.recoveryId,
+          candidateIds: request.candidateIds,
+          confirmPageMapping: request.confirmPageMapping === true
+        })
+        return await persistPageRecoveryApplication(applied)
       })
-      return await persistPageRecoveryApplication(applied)
+      const resolved = isPageRecoveryResolved(result)
+      if (resolved) await auditWorkspaceManager.markAnomaliesResolved(report.reportId, [String(result.session.anomalyId)])
+      await auditWorkspaceManager.markReportsStale('page-recovery')
+      bookDetailService.invalidateTagCatalog()
+      await notifyBookChanged({ bookId: result.session.bookId })
+      await notifyLibraryChanged()
+      return serializePageRecoveryResult({ ...result, resolved })
     })
-    const resolved = isPageRecoveryResolved(result)
-    if (resolved) await auditWorkspaceManager.markAnomaliesResolved(report.reportId, [String(result.session.anomalyId)])
-    await auditWorkspaceManager.markReportsStale('page-recovery')
-    bookDetailService.invalidateTagCatalog()
-    await notifyBookChanged({ bookId: result.session.bookId })
-    await notifyLibraryChanged()
-    return serializePageRecoveryResult({ ...result, resolved })
   }
 
   const applyRecoveryBatch = async (request = {}) => {
@@ -193,80 +253,90 @@ const createAppService = (options = {}) => {
       .map(value => String(value || '').trim())
       .filter(Boolean))].slice(0, 2000)
     if (!anomalyIds.length) throw new Error('PAGE_RECOVERY_BATCH_SELECTION_EMPTY')
-  
-    const batch = await libraryTaskCoordinator.runMutation('page-recovery-batch', async () => {
-      const summaries = await pageRecoveryManager.listLatestSessionSummaries({
-        reportId: report.reportId,
-        anomalyIds
-      })
-      const summaryByAnomalyId = new Map((summaries || []).map(item => [String(item.anomalyId), item]))
-      const results = []
-      for (const anomalyId of anomalyIds) {
-        try {
-          const summary = summaryByAnomalyId.get(anomalyId)
-          const session = summary
-            ? await pageRecoveryManager.getLatestSession({ reportId: report.reportId, anomalyId, recoveryId: summary.recoveryId })
-            : null
-          if (!session) {
-            results.push({ anomalyId, status: 'skipped', reason: 'PAGE_RECOVERY_SESSION_MISSING' })
-            continue
+    return runRecoveryOperation({ name: 'apply-batch', task: 'page-recovery-batch', total: anomalyIds.length }, async (operationId, control) => {
+      const batch = await libraryTaskCoordinator.runMutation('page-recovery-batch', async () => {
+        const summaries = await pageRecoveryManager.listLatestSessionSummaries({
+          reportId: report.reportId,
+          anomalyIds
+        })
+        const summaryByAnomalyId = new Map((summaries || []).map(item => [String(item.anomalyId), item]))
+        const results = []
+        for (const [index, anomalyId] of anomalyIds.entries()) {
+          if (control.shouldStop()) break
+          try {
+            const summary = summaryByAnomalyId.get(anomalyId)
+            const session = summary
+              ? await pageRecoveryManager.getLatestSession({ reportId: report.reportId, anomalyId, recoveryId: summary.recoveryId })
+              : null
+            if (!session) {
+              results.push({ anomalyId, status: 'skipped', reason: 'PAGE_RECOVERY_SESSION_MISSING' })
+              continue
+            }
+            if (session.status !== 'awaiting-confirmation') {
+              results.push({ anomalyId, recoveryId: session.recoveryId, status: 'skipped', reason: 'PAGE_RECOVERY_SESSION_NOT_READY' })
+              continue
+            }
+            if (session.batchWriteBackSupported !== true) {
+              results.push({ anomalyId, recoveryId: session.recoveryId, status: 'skipped', reason: session.batchWriteBackReason || 'PAGE_RECOVERY_BATCH_MAPPING_UNCERTAIN' })
+              continue
+            }
+            const candidateIds = (session.candidates || [])
+              .filter(candidate => candidate.status === 'downloaded')
+              .map(candidate => candidate.id)
+            if (!candidateIds.length) {
+              results.push({ anomalyId, recoveryId: session.recoveryId, status: 'skipped', reason: 'PAGE_RECOVERY_CANDIDATE_SELECTION_EMPTY' })
+              continue
+            }
+            const applied = await pageRecoveryManager.apply({
+              report,
+              recoveryId: session.recoveryId,
+              candidateIds,
+              confirmPageMapping: false
+            })
+            const persisted = await persistPageRecoveryApplication(applied)
+            const resolved = isPageRecoveryResolved(persisted)
+            await notifyBookChanged({ bookId: persisted.session.bookId })
+            results.push({
+              anomalyId,
+              recoveryId: persisted.session.recoveryId,
+              bookId: persisted.session.bookId,
+              status: resolved ? 'completed' : 'awaiting-confirmation',
+              resolved,
+              pageCount: persisted.health.pageCount,
+              remainingMissingPages: persisted.session.remainingMissingPages || []
+            })
+          } catch (error) {
+            results.push({ anomalyId, status: 'failed', reason: String(error?.message || error) })
+          } finally {
+            control.onProgress({ phase: 'apply', completed: results.length, total: anomalyIds.length, current: anomalyId, cancellable: true })
           }
-          if (session.status !== 'awaiting-confirmation') {
-            results.push({ anomalyId, recoveryId: session.recoveryId, status: 'skipped', reason: 'PAGE_RECOVERY_SESSION_NOT_READY' })
-            continue
-          }
-          if (session.batchWriteBackSupported !== true) {
-            results.push({ anomalyId, recoveryId: session.recoveryId, status: 'skipped', reason: session.batchWriteBackReason || 'PAGE_RECOVERY_BATCH_MAPPING_UNCERTAIN' })
-            continue
-          }
-          const candidateIds = (session.candidates || [])
-            .filter(candidate => candidate.status === 'downloaded')
-            .map(candidate => candidate.id)
-          if (!candidateIds.length) {
-            results.push({ anomalyId, recoveryId: session.recoveryId, status: 'skipped', reason: 'PAGE_RECOVERY_CANDIDATE_SELECTION_EMPTY' })
-            continue
-          }
-          const applied = await pageRecoveryManager.apply({
-            report,
-            recoveryId: session.recoveryId,
-            candidateIds,
-            confirmPageMapping: false
-          })
-          const persisted = await persistPageRecoveryApplication(applied)
-          const resolved = isPageRecoveryResolved(persisted)
-          results.push({
-            anomalyId,
-            recoveryId: persisted.session.recoveryId,
-            bookId: persisted.session.bookId,
-            status: resolved ? 'completed' : 'awaiting-confirmation',
-            resolved,
-            pageCount: persisted.health.pageCount,
-            remainingMissingPages: persisted.session.remainingMissingPages || []
-          })
-          await notifyBookChanged({ bookId: persisted.session.bookId })
-        } catch (error) {
-          results.push({ anomalyId, status: 'failed', reason: String(error?.message || error) })
         }
+        const stopRequested = control.shouldStop()
+        control.onProgress({ phase: stopRequested ? 'stopping' : 'finalizing', completed: results.length, total: anomalyIds.length, current: null, cancellable: false })
+        return results
+      })
+
+      const completed = batch.filter(item => item.status === 'completed')
+      const awaiting = batch.filter(item => item.status === 'awaiting-confirmation')
+      const resolvedIds = completed.filter(item => item.resolved).map(item => String(item.anomalyId))
+      if (resolvedIds.length) await auditWorkspaceManager.markAnomaliesResolved(report.reportId, resolvedIds)
+      if (completed.length || awaiting.length) {
+        await auditWorkspaceManager.markReportsStale('page-recovery')
+        bookDetailService.invalidateTagCatalog()
+        await notifyLibraryChanged()
       }
-      return results
-    })
-  
-    const completed = batch.filter(item => item.status === 'completed')
-    const awaiting = batch.filter(item => item.status === 'awaiting-confirmation')
-    const resolvedIds = completed.filter(item => item.resolved).map(item => String(item.anomalyId))
-    if (resolvedIds.length) await auditWorkspaceManager.markAnomaliesResolved(report.reportId, resolvedIds)
-    if (completed.length) {
-      await auditWorkspaceManager.markReportsStale('page-recovery')
-      bookDetailService.invalidateTagCatalog()
-      await notifyLibraryChanged()
-    }
-    return serializePageRecoveryResult({
-      results: batch,
-      completedCount: completed.length,
-      appliedCount: completed.length + awaiting.length,
-      awaitingCount: awaiting.length,
-      skippedCount: batch.filter(item => item.status === 'skipped').length,
-      failedCount: batch.filter(item => item.status === 'failed').length
+      const failedCount = batch.filter(item => item.status === 'failed').length
+      const status = control.shouldStop() ? 'cancelled' : failedCount === anomalyIds.length ? 'failed' : 'completed'
+      const result = serializePageRecoveryResult({
+        results: batch,
+        status,
+        completedCount: completed.length,
+        appliedCount: completed.length + awaiting.length,
+        awaitingCount: awaiting.length,
+        skippedCount: batch.filter(item => item.status === 'skipped').length,
+        failedCount
+      })
+      return result
     })
   }
 

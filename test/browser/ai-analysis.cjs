@@ -8,16 +8,16 @@ module.exports = async ({ chromium, executablePath, baseUrl, screenshotDir }) =>
   page.on('pageerror', error => errors.push(error.message))
   page.setDefaultTimeout(15000)
   await page.addInitScript(() => {
-    const config = { enabled: true, provider: 'compatible', baseUrl: 'http://localhost:1234/v1', model: 'fixture-model', chatgptJsonModel: '', chatgptAccountModel: '', reasoningEffort: 'medium', chatgptJsonReasoningEffort: 'medium', chatgptAccountReasoningEffort: 'medium', responseMode: 'json_schema', timeoutMs: 30000, concurrency: 1, dedupeEnabled: true, seriesEnabled: true }
+    const config = { enabled: true, provider: 'compatible', baseUrl: 'http://localhost:1234/v1', model: 'fixture-model', compatibleReasoningProtocol: 'openai', chatgptJsonModel: '', chatgptAccountModel: '', reasoningEffort: 'medium', chatgptJsonReasoningEffort: 'medium', chatgptAccountReasoningEffort: 'medium', responseMode: 'json_schema', timeoutMs: 30000, concurrency: 1, dedupeEnabled: true, seriesEnabled: true }
     let hasApiKey = false, results = [], state = { status: 'idle' }, credentialRevision = 0
     const listeners = new Set(), authListeners = new Set()
     const authStates = {
       'chatgpt-json': { provider: 'chatgpt-json', status: 'signed-out', hasCredential: false, usable: false, account: null, loginPending: false },
       'chatgpt-account': { provider: 'chatgpt-account', status: 'signed-out', hasCredential: false, usable: false, account: null, loginPending: false }
     }
-    const activeModel = value => value.provider === 'chatgpt-json' ? value.chatgptJsonModel : value.provider === 'chatgpt-account' ? value.chatgptAccountModel : value.model
+    const activeModel = value => value.provider === 'chatgpt-json' ? value.chatgptJsonModel : value.provider === 'chatgpt-account' ? value.chatgptAccountModel : value.provider === 'deepseek' ? value.deepseekModel : value.model
     const authSummary = provider => ({ ...authStates[provider] })
-    const configSummary = () => ({ config: { ...config }, hasApiKey, ready: window.fixtureReadinessOverride ?? Boolean(activeModel(config) && (config.provider === 'compatible' ? config.baseUrl : authStates[config.provider]?.usable)), ...(config.provider !== 'compatible' ? { auth: authSummary(config.provider) } : {}) })
+    const configSummary = () => ({ config: { ...config }, hasApiKey, ready: window.fixtureReadinessOverride ?? Boolean(activeModel(config) && (config.provider === 'compatible' ? config.baseUrl : config.provider === 'deepseek' || authStates[config.provider]?.usable)), ...(['chatgpt-json', 'chatgpt-account'].includes(config.provider) ? { auth: authSummary(config.provider) } : {}) })
     const publishAuth = value => { authStates[value.provider] = value; for (const listener of authListeners) listener(value); return authSummary(value.provider) }
     const fixtureAccount = { label: 'fixture-account', email: 'fixture@example.test', identityVerified: true, kind: 'codex', expiresAt: '2099-01-01T00:00:00Z', canRefresh: true, loggedInAt: Date.now() - 86400000, importedAt: null }
     const fixtureUsage = () => ({ status: 'ready', fetchedAt: Date.now(), primary: { remainingPercent: 83, resetsAt: Date.now() + 265 * 60000, windowSeconds: 18000 }, secondary: { remainingPercent: 97, resetsAt: Date.now() + 9500 * 60000, windowSeconds: 604800 } })
@@ -57,10 +57,10 @@ module.exports = async ({ chromium, executablePath, baseUrl, screenshotDir }) =>
       },
       loadSetting: async () => ({ language: 'zh-CN', theme: 'dark', library: 'C:/fixture' }), getLocale: async () => 'zh-CN', getWorkspaceState: async () => workspace,
       getReport: async type => type === 'dedupe' ? report : null, getReview: async type => type === 'dedupe' ? { reportId: 'r1', selections: {}, decisions: {} } : { reportId: null, actionIds: [] },
-      getLogs: async () => [
-        { at: '2026-10-16T23:03:34.861Z', taskType: 'dedupe', jobId: 'time-fixture', level: 'info', message: '北京时间校验：旧 UTC 日志' },
-        { at: '2026-10-17T07:03:33.861+08:00', taskType: 'dedupe', jobId: 'time-fixture', level: 'info', message: '北京时间校验：新日志' }
-      ], onState: () => () => {}, onLog: () => () => {}, pageRecovery: { listLatest: async () => [] }, cleanupDedupePreview: async () => {}, getDedupeHistory: async () => [],
+      getRuntimeLogs: async () => [
+        { at: '2026-10-16T23:03:34.861Z', runtime: 'desktop', module: 'audit', event: 'phase.change', level: 'info', message: '北京时间校验：旧 UTC 日志' },
+        { at: '2026-10-17T07:03:33.861+08:00', runtime: 'desktop', module: 'audit', event: 'phase.change', level: 'info', message: '北京时间校验：新日志' }
+      ], onState: () => () => {}, onRuntimeLog: () => () => {}, getRuntimeState: async () => ({ tasks: [] }), onRuntimeState: () => () => {}, cancelRuntimeTask: async () => ({ status: 'not-found' }), pageRecovery: { listLatest: async () => [] }, cleanupDedupePreview: async () => {}, getDedupeHistory: async () => [],
       ai: {
         getConfig: async () => configSummary(),
         saveConfig: async request => { window.fixtureCalls.push({ type: 'saveConfig', request }); Object.assign(config, request.config); if (request.clearKey) hasApiKey = false; else if (request.apiKey) hasApiKey = true; return configSummary() },
@@ -84,8 +84,9 @@ module.exports = async ({ chromium, executablePath, baseUrl, screenshotDir }) =>
         testConnection: async request => {
           window.fixtureCalls.push({ type: 'test', request })
           if (window.fixtureTestError) {
-            const code = window.fixtureTestError; window.fixtureTestError = null
-            throw new Error("Error invoking remote method 'ai:test-connection': Error: " + code + ': Request failed')
+            const failure = window.fixtureTestError; window.fixtureTestError = null
+            if (typeof failure === 'object') throw Object.assign(new Error(failure.message), failure)
+            throw new Error("Error invoking remote method 'ai:test-connection': Error: " + failure + ': Request failed')
           }
           return { ok: true, model: activeModel(request.config) }
         },
@@ -126,7 +127,8 @@ module.exports = async ({ chromium, executablePath, baseUrl, screenshotDir }) =>
   })
   try {
     await page.goto(baseUrl + '/audit.html')
-    await page.locator('.log-header').click()
+    await page.locator('.runtime-log-panel').waitFor()
+    await page.locator('.runtime-log-toggle').click()
     await page.locator('.ai-trace-panel').waitFor({state:'visible'})
     await page.locator('.ai-trace-panel .el-table__body-wrapper tbody tr').waitFor({state:'visible'})
     assert.match(await page.locator('.ai-trace-panel').innerText(),/30 \/ 30 \/ 30/)
@@ -139,12 +141,15 @@ module.exports = async ({ chromium, executablePath, baseUrl, screenshotDir }) =>
     await page.locator('.ai-trace-panel').scrollIntoViewIfNeeded()
     const batchScreenshot=path.join(screenshotDir,'ai-audit-batches-1320.png')
     await page.screenshot({path:batchScreenshot,animations:'disabled'});screenshots.push(batchScreenshot)
-    const oldTimeLog = page.locator('.log-line').filter({ hasText: '北京时间校验：旧 UTC 日志' })
-    const newTimeLog = page.locator('.log-line').filter({ hasText: '北京时间校验：新日志' })
-    assert.equal(await oldTimeLog.locator('span').first().innerText(), '2026-10-17 07:03:34')
-    assert.equal(await newTimeLog.locator('span').first().innerText(), '2026-10-17 07:03:33')
-    const timeLogs = await page.locator('.log-line').filter({ hasText: '北京时间校验：' }).allTextContents()
+    const oldTimeLog = page.locator('.runtime-log-entry').filter({ hasText: '北京时间校验：旧 UTC 日志' })
+    const newTimeLog = page.locator('.runtime-log-entry').filter({ hasText: '北京时间校验：新日志' })
+    assert.equal(await oldTimeLog.locator('time').innerText(), '2026-10-17 07:03:34')
+    assert.equal(await newTimeLog.locator('time').innerText(), '2026-10-17 07:03:33')
+    const timeLogs = await page.locator('.runtime-log-entry').filter({ hasText: '北京时间校验：' }).allTextContents()
     assert.ok(timeLogs[0].includes('新日志') && timeLogs[1].includes('旧 UTC 日志'))
+    await page.evaluate(() => window.fixtureTraceEvents([{ seq: 2, runId: 'trace-fixture', at: '2026-11-07T08:00:00+08:00', event: 'completed', run: { runId: 'trace-fixture', task: 'discovery', status: 'completed', phase: 'queue_ready', totalBooks: 31 } }]))
+    await page.waitForFunction(() => document.querySelector('.trace-summary b').textContent === '31')
+    assert.equal(await page.locator('.runtime-log-entry').count(), 2, 'AI trace remains separate from shared runtime logs')
     await page.getByRole('tab', { name: '重复检查', exact: true }).click()
     await page.evaluate(() => window.fixturePublishAi({status:'completed',task:'discovery',phase:'normalizing',partial:true,total:30,completed:29,normalizationSucceeded:29,normalizationMissing:1}))
     await page.getByRole('button',{name:'继续未完成分析',exact:true}).waitFor()
@@ -180,6 +185,11 @@ module.exports = async ({ chromium, executablePath, baseUrl, screenshotDir }) =>
     await panel.getByRole('button', { name: '重新请求 AI', exact: true }).click()
     await page.evaluate(() => window.fixtureFinish({ failed: true }))
     await panel.getByText('服务鉴权失败，请检查 Key 和模型访问权限。', { exact: true }).first().waitFor()
+    await page.evaluate(() => window.fixturePublishAi({ status: 'failed', task: 'dedupe', failed: 1,
+      error: 'AI_REQUEST_OPTIONS_UNSUPPORTED', errorDetail: { requestParameter: 'input' } }))
+    const inputError = panel.getByText('上游拒绝请求参数 input，请查看请求详情并调整对应设置。', { exact: true })
+    await inputError.waitFor()
+    assert.equal((await inputError.innerText()).split('input').length - 1, 1)
     await panel.getByRole('button', { name: 'AI 分析本组', exact: true }).click()
     await panel.getByRole('button', { name: '停止 AI 分析', exact: true }).click()
     await panel.getByText('已停止', { exact: true }).waitFor()
@@ -225,24 +235,29 @@ module.exports = async ({ chromium, executablePath, baseUrl, screenshotDir }) =>
     await page.getByRole('option',{name:'开启思考',exact:true}).click()
     assert.match(await dialog.getByTestId('ai-compatible-effort').innerText(),/低/)
     await dialog.getByTestId('ai-thinking-protocol').click()
-    await page.getByRole('option',{name:'OpenAI Chat Completions',exact:true}).click()
+    assert.deepEqual(await page.getByRole('option', { name: /^(Chat Completions|Responses|DeepSeek|OpenAI Chat Completions)$/ }).allTextContents(), ['Chat Completions', 'Responses'])
+    await page.getByRole('option',{name:'Chat Completions',exact:true}).click()
     await dialog.getByTestId('ai-max-output-tokens').locator('input').fill('32768')
     await dialog.getByTestId('ai-max-output-tokens').locator('input').blur()
     await dialog.getByTestId('ai-output-token-field').click()
     await page.getByRole('option',{name:'max_completion_tokens',exact:true}).click()
     await dialog.getByTestId('ai-thinking-protocol').click()
-    await page.getByRole('option',{name:'DeepSeek',exact:true}).click()
+    await page.getByRole('option',{name:'Responses',exact:true}).click()
+    assert.match(await dialog.getByTestId('ai-output-token-field').innerText(), /max_output_tokens/)
+    await dialog.getByTestId('ai-thinking-protocol').click()
+    await page.getByRole('option',{name:'Chat Completions',exact:true}).click()
+    assert.match(await dialog.getByTestId('ai-output-token-field').innerText(), /max_completion_tokens/)
     await dialog.getByTestId('ai-thinking-mode').click()
     await page.getByRole('option',{name:'关闭思考',exact:true}).click()
     assert.equal(await dialog.getByTestId('ai-compatible-effort').count(),0)
     await dialog.getByTestId('ai-output-token-field').click()
-    await page.getByRole('option',{name:'max_tokens',exact:true}).click()
+    await page.getByRole('option',{name:'自动（max_completion_tokens）',exact:true}).click()
     await dialog.getByRole('button', { name: '保存 AI 设置', exact: true }).click()
     await dialog.getByText('AI 设置已保存', { exact: true }).waitFor()
     assert.equal(await page.evaluate(() => window.fixtureConfig.normalizationBatchSize), 3)
     assert.equal(await page.evaluate(() => window.fixtureConfig.concurrency), 25)
     assert.equal(await page.evaluate(() => window.fixtureConfig.stream), true)
-    assert.deepEqual(await page.evaluate(()=>({mode:window.fixtureConfig.compatibleThinkingMode,protocol:window.fixtureConfig.compatibleReasoningProtocol,max:window.fixtureConfig.compatibleMaxOutputTokens,field:window.fixtureConfig.compatibleOutputTokenField})),{mode:'disabled',protocol:'deepseek',max:32768,field:'max_tokens'})
+    assert.deepEqual(await page.evaluate(()=>({mode:window.fixtureConfig.compatibleThinkingMode,protocol:window.fixtureConfig.compatibleReasoningProtocol,max:window.fixtureConfig.compatibleMaxOutputTokens,field:window.fixtureConfig.compatibleOutputTokenField})),{mode:'disabled',protocol:'chat_completions',max:32768,field:'auto'})
     assert.equal(await page.evaluate(() => Object.hasOwn(window.fixtureCalls.filter(call => call.type === 'saveConfig').at(-1).request.config, 'maxRequests')), false)
     assert.equal(await dialog.getByTestId('ai-key').inputValue(), '')
     assert.match(await dialog.getByTestId('ai-key').getAttribute('placeholder'), /已加密保存/)
@@ -315,25 +330,30 @@ module.exports = async ({ chromium, executablePath, baseUrl, screenshotDir }) =>
     await dialog.waitFor({ state: 'hidden' })
     await panel.getByRole('button', { name: 'AI 辅助判断', exact: true }).click()
     await modelPicker.getByText('manual-model', { exact: true }).waitFor()
+    await dialog.locator('.el-dialog__headerbtn').click()
+    await dialog.waitFor({ state: 'hidden' })
+    await page.evaluate(() => { window.fixtureConfig.compatibleReasoningProtocol = 'deepseek' })
+    await panel.getByRole('button', { name: 'AI 辅助判断', exact: true }).click()
+    await dialog.getByTestId('ai-thinking-protocol').getByText('Chat Completions', { exact: true }).waitFor()
     const responseMode = dialog.getByTestId('ai-response-mode')
     const callsBeforeAddressEdit = await page.evaluate(() => window.fixtureCalls.length)
     await dialog.getByTestId('ai-base-url').fill('https://api.deepseek.com/v1')
-    await dialog.getByText('DeepSeek 的对话接口支持 JSON 对象模式，已自动选择。', { exact: true }).waitFor()
-    await responseMode.getByText('JSON 对象（json_object）', { exact: true }).waitFor()
+    assert.equal(await dialog.locator('.ai-format-note').count(), 0)
+    await responseMode.getByText('结构化 JSON（json_schema）', { exact: true }).waitFor()
     assert.equal(await page.evaluate(() => window.fixtureCalls.length), callsBeforeAddressEdit, 'Provider changes never send a request automatically')
     await responseMode.click()
-    assert.equal(await page.getByRole('option', { name: '结构化 JSON（json_schema）', exact: true }).getAttribute('aria-disabled'), 'true')
+    assert.notEqual(await page.getByRole('option', { name: '结构化 JSON（json_schema）', exact: true }).getAttribute('aria-disabled'), 'true')
     await responseMode.locator('input').press('Escape')
     await dialog.getByRole('button', { name: '测试连接', exact: true }).click()
     await dialog.getByText('连接与返回格式验证成功：manual-model', { exact: true }).waitFor()
-    assert.equal(await page.evaluate(() => window.fixtureCalls.filter(call => call.type === 'test').at(-1).request.config.responseMode), 'json_object')
+    assert.equal(await page.evaluate(() => window.fixtureCalls.filter(call => call.type === 'test').at(-1).request.config.responseMode), 'json_schema')
     await dialog.getByRole('button', { name: '保存 AI 设置', exact: true }).click()
     await dialog.getByText('AI 设置已保存', { exact: true }).waitFor()
-    assert.equal(await page.evaluate(() => window.fixtureCalls.filter(call => call.type === 'saveConfig').at(-1).request.config.responseMode), 'json_object')
+    assert.equal(await page.evaluate(() => window.fixtureCalls.filter(call => call.type === 'saveConfig').at(-1).request.config.responseMode), 'json_schema')
     await dialog.locator('.el-dialog__headerbtn').click()
     await dialog.waitFor({ state: 'hidden' })
     await panel.getByRole('button', { name: 'AI 辅助判断', exact: true }).click()
-    await responseMode.getByText('JSON 对象（json_object）', { exact: true }).waitFor()
+    await responseMode.getByText('结构化 JSON（json_schema）', { exact: true }).waitFor()
     for (const width of [1320, 520]) {
       await page.setViewportSize({ width, height: 900 })
       await responseMode.click()
@@ -355,6 +375,22 @@ module.exports = async ({ chromium, executablePath, baseUrl, screenshotDir }) =>
     await dialog.getByRole('button', { name: '测试连接', exact: true }).click()
     await dialog.getByText('服务或当前模型不支持所选返回格式，请切换为 JSON 对象模式，或选择支持该格式的模型。', { exact: true }).waitFor()
     assert.equal(await page.evaluate(() => window.fixtureCalls.filter(call => call.type === 'test').at(-1).request.config.responseMode), 'json_schema')
+    for (const [index, parameter] of ['temperature', 'thinking', 'reasoning_effort', 'reasoning.effort', 'max_tokens', 'max_completion_tokens', 'max_output_tokens', 'response_format', 'response_format.type', 'text.format', 'stream_options', 'stream_options.include_usage', 'input'].entries()) {
+      const code = parameter.startsWith('response_format') || parameter === 'text.format' ? 'AI_RESPONSE_FORMAT_UNSUPPORTED'
+        : parameter.startsWith('reasoning') ? 'AI_REASONING_UNSUPPORTED' : 'AI_REQUEST_OPTIONS_UNSUPPORTED'
+      await page.evaluate(({ code, parameter, structured }) => {
+        window.fixtureTestError = structured ? { code, requestParameter: parameter, message: 'Request failed' } : `${code}: Unsupported parameter '${parameter}'`
+      }, { code, parameter, structured: index % 2 === 0 })
+      await dialog.getByRole('button', { name: '测试连接', exact: true }).click()
+      const parameterMessage = dialog.locator('.ai-settings-message')
+      await parameterMessage.getByText(parameter, { exact: false }).waitFor()
+      assert.equal((await parameterMessage.innerText()).split(parameter).length - 1, 1)
+      if (code === 'AI_REQUEST_OPTIONS_UNSUPPORTED') {
+        assert.equal(await parameterMessage.innerText(), `上游拒绝请求参数 ${parameter}，请查看请求详情并调整对应设置。`)
+      } else await parameterMessage.getByText(`被拒绝的参数：${parameter}。`, { exact: false }).waitFor()
+      if (code === 'AI_RESPONSE_FORMAT_UNSUPPORTED') assert.match(await dialog.locator('.ai-settings-message').innerText(), /请切换为 JSON 对象模式/)
+      if (code === 'AI_REASONING_UNSUPPORTED') assert.match(await dialog.locator('.ai-settings-message').innerText(), /当前模型不支持所选思考程度/)
+    }
     await dialog.getByRole('button', { name: '清除已存 Key', exact: true }).click()
     await dialog.getByText('已清除保存的 Key', { exact: true }).waitFor()
 
@@ -363,9 +399,62 @@ module.exports = async ({ chromium, executablePath, baseUrl, screenshotDir }) =>
     await providerPicker.click()
     assert.deepEqual((await page.getByRole('option').allTextContents()).slice(0, 4), ['兼容 API（现有方式）', 'DeepSeek', 'ChatGPT (JSON)', 'ChatGPT (Account)'])
     await page.keyboard.press('Escape')
+    await dialog.getByTestId('ai-thinking-protocol').click()
+    await page.getByRole('option', { name: 'Responses', exact: true }).click()
+    for (const [label, value] of [['JSON 对象（json_object）', 'json_object'], ['结构化 JSON（json_schema）', 'json_schema']]) {
+      await responseMode.click()
+      await page.getByRole('option', { name: label, exact: true }).click()
+      await dialog.getByRole('button', { name: '测试连接', exact: true }).click()
+      await dialog.getByText('连接与返回格式验证成功：manual-model').waitFor()
+      assert.equal(await page.evaluate(() => window.fixtureCalls.filter(call => call.type === 'test').at(-1).request.config.responseMode), value)
+    }
+    await dialog.getByRole('button', { name: '保存 AI 设置', exact: true }).click()
+    await dialog.getByText('AI 设置已保存', { exact: true }).waitFor()
+    await dialog.locator('.el-dialog__headerbtn').click()
+    await dialog.waitFor({ state: 'hidden' })
+    await panel.getByRole('button', { name: 'AI 辅助判断', exact: true }).click()
+    await dialog.getByTestId('ai-thinking-protocol').getByText('Responses', { exact: true }).waitFor()
+    assert.match(await dialog.getByTestId('ai-output-token-field').innerText(), /max_output_tokens/)
+    for (const width of [1320, 520]) {
+      await page.setViewportSize({ width, height: 900 })
+      await dialog.getByTestId('ai-thinking-protocol').scrollIntoViewIfNeeded()
+      const screenshot = path.join(screenshotDir, `ai-responses-controls-${width}.png`)
+      await page.screenshot({ path: screenshot, animations: 'disabled' }); screenshots.push(screenshot)
+      assert.equal(await dialog.locator('.ai-settings').evaluate(node => node.scrollWidth > node.clientWidth), false)
+    }
+    await page.setViewportSize({ width: 1320, height: 900 })
     await chooseProvider('DeepSeek')
     assert.equal(await dialog.getByTestId('ai-base-url').count(), 0)
     assert.equal(await dialog.getByText('使用 DeepSeek 官方 API（https://api.deepseek.com），返回格式固定为 JSON 对象。', { exact: true }).count(), 1)
+    await dialog.getByTestId('ai-thinking-protocol').getByText('DeepSeek', { exact: true }).waitFor()
+    await dialog.getByTestId('ai-thinking-mode').getByText('跟随上游', { exact: true }).waitFor()
+    await selectModel('deepseek-chat')
+    await dialog.getByRole('button', { name: '测试连接', exact: true }).click()
+    await dialog.getByText('连接与返回格式验证成功：deepseek-chat').waitFor()
+    assert.deepEqual(await page.evaluate(() => { const { provider, compatibleReasoningProtocol, compatibleThinkingMode, compatibleOutputTokenField, responseMode } = window.fixtureCalls.filter(call => call.type === 'test').at(-1).request.config; return { provider, compatibleReasoningProtocol, compatibleThinkingMode, compatibleOutputTokenField, responseMode } }),
+      { provider: 'deepseek', compatibleReasoningProtocol: 'deepseek', compatibleThinkingMode: 'inherit', compatibleOutputTokenField: 'max_tokens', responseMode: 'json_object' })
+    await dialog.getByTestId('ai-thinking-protocol').click()
+    await page.getByRole('option', { name: 'OpenAI Chat Completions', exact: true }).click()
+    await dialog.getByTestId('ai-thinking-mode').click()
+    await page.getByRole('option', { name: '开启思考', exact: true }).click()
+    await dialog.getByTestId('ai-compatible-effort').click()
+    await page.getByRole('option', { name: '中', exact: true }).click()
+    await chooseProvider('兼容 API（现有方式）')
+    await dialog.getByTestId('ai-thinking-protocol').getByText('Responses', { exact: true }).waitFor()
+    await dialog.getByTestId('ai-thinking-mode').getByText('关闭思考', { exact: true }).waitFor()
+    await dialog.getByRole('button', { name: '测试连接', exact: true }).click()
+    await dialog.getByText('连接与返回格式验证成功：manual-model').waitFor()
+    assert.equal(await page.evaluate(() => window.fixtureCalls.filter(call => call.type === 'test').at(-1).request.config.compatibleOutputTokenField), 'auto')
+    await chooseProvider('DeepSeek')
+    await dialog.getByTestId('ai-thinking-protocol').getByText('OpenAI Chat Completions', { exact: true }).waitFor()
+    await dialog.getByTestId('ai-compatible-effort').getByText('中', { exact: true }).waitFor()
+    await dialog.getByRole('button', { name: '保存 AI 设置', exact: true }).click()
+    await dialog.getByText('AI 设置已保存', { exact: true }).waitFor()
+    await dialog.locator('.el-dialog__headerbtn').click()
+    await dialog.waitFor({ state: 'hidden' })
+    await panel.getByRole('button', { name: 'AI 辅助判断', exact: true }).click()
+    await dialog.getByTestId('ai-thinking-protocol').getByText('OpenAI Chat Completions', { exact: true }).waitFor()
+    await dialog.getByTestId('ai-compatible-effort').getByText('中', { exact: true }).waitFor()
     await chooseProvider('兼容 API（现有方式）')
     await dialog.getByTestId('ai-key').fill('unsaved-compatible-key')
     const oldAddress = await dialog.getByTestId('ai-base-url').inputValue()
@@ -630,10 +719,10 @@ module.exports = async ({ chromium, executablePath, baseUrl, screenshotDir }) =>
     await mainSettings.getByText('AI 设置已保存', { exact: true }).waitFor()
     assert.equal(await page.evaluate(() => window.fixtureCalls.find(call => call.type === 'saveConfig').request.config.model), 'fixture-pro')
     await mainSettings.getByTestId('ai-base-url').fill('https://API.DEEPSEEK.COM')
-    await mainSettings.getByTestId('ai-response-mode').getByText('JSON 对象（json_object）', { exact: true }).waitFor()
+    await mainSettings.getByTestId('ai-response-mode').getByText('结构化 JSON（json_schema）', { exact: true }).waitFor()
     await mainSettings.getByRole('button', { name: '测试连接', exact: true }).click()
     await mainSettings.getByText('连接与返回格式验证成功：fixture-pro', { exact: true }).waitFor()
-    assert.equal(await page.evaluate(() => window.fixtureCalls.filter(call => call.type === 'test').at(-1).request.config.responseMode), 'json_object')
+    assert.equal(await page.evaluate(() => window.fixtureCalls.filter(call => call.type === 'test').at(-1).request.config.responseMode), 'json_schema')
     assert.equal(await page.evaluate(() => window.fixtureCalls.filter(call => call.type === 'refreshUsage').length), 0, 'Compatible API settings do not query ChatGPT quota')
     await page.evaluate(() => { window.fixtureConfig.provider = 'chatgpt-account'; window.fixtureCompleteLogin() })
     const generalTab = mainSettings.getByRole('tab').first()
@@ -656,7 +745,7 @@ module.exports = async ({ chromium, executablePath, baseUrl, screenshotDir }) =>
     await mainSettings.getByRole('button', { name: '通过网页登录', exact: true }).waitFor()
     assert.equal(await page.evaluate(() => window.fixtureCalls.filter(call => call.type === 'refreshUsage').length), 2, 'Signed-out accounts do not query quota on opening')
     assert.deepEqual(errors, [])
-    return { screenshots, checks: 'ChatGPT account email/login and import dates; 5-hour/weekly remaining percentages and reset countdown, real zero versus missing usage, refresh time/error data retention/unavailable state and official usage page, actual nonstandard window labels; six reasoning levels and provider-specific persistence, model capability disabled levels without downgrading; JSON and Account authentication, provider model persistence, API draft preservation, ready-based analysis gate, desktop/narrow ChatGPT layouts, API and analysis regressions' }
+    return { screenshots, checks: 'Compatible Chat Completions/Responses, legacy loading, auto and explicit output fields, fixed Responses output field, both response formats, all known rejected parameters through structured errors and message-only IPC errors; provider draft restoration and valid DeepSeek OpenAI/medium reload; ChatGPT account email/login and import dates; 5-hour/weekly remaining percentages and reset countdown, real zero versus missing usage, refresh time/error data retention/unavailable state and official usage page, actual nonstandard window labels; six reasoning levels and provider-specific persistence, model capability disabled levels without downgrading; JSON and Account authentication, provider model persistence, API draft preservation, ready-based analysis gate, desktop/narrow ChatGPT layouts, API and analysis regressions' }
   } catch (error) {
     await page.screenshot({ path: path.join(screenshotDir, 'ai-analysis-failure.png') })
     throw error

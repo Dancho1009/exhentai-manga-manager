@@ -37,9 +37,12 @@ const cacheEnvelope = (value, { source, snapshotKey, promptVersion = AI_PROMPT_V
 const aborted = () => Object.assign(new Error('AI_CANCELLED'), { code: 'AI_CANCELLED' })
 const stopsBatch = error => ['AI_AUTH_FAILED', 'AI_AUTH_REQUIRED', 'AI_OAUTH_REQUIRED', 'AI_OAUTH_EXPIRED',
   'AI_OAUTH_REFRESH_FAILED', 'AI_OAUTH_SCOPE_REQUIRED', 'AI_OAUTH_IDENTITY_INVALID', 'AI_OAUTH_RELOGIN_REQUIRED',
-  'AI_REASONING_UNSUPPORTED', 'AI_REQUEST_OPTIONS_UNSUPPORTED', 'AI_RATE_LIMITED', 'AI_PLAN_UNAVAILABLE', 'AI_RESPONSE_TOO_LARGE'].includes(error.code)
+  'AI_REASONING_UNSUPPORTED', 'AI_REQUEST_OPTIONS_UNSUPPORTED', 'AI_RESPONSE_FORMAT_UNSUPPORTED', 'AI_RATE_LIMITED', 'AI_PLAN_UNAVAILABLE', 'AI_RESPONSE_TOO_LARGE'].includes(error.code)
 const publicError = error => String(error.code || error.message || '').match(/^(AI_[A-Z_]+)(?::|$)/)?.[1] || 'AI_ANALYSIS_FAILED'
 const publicErrorDetail = (error, books = []) => {
+  if (error.requestParameter && ['AI_REQUEST_OPTIONS_UNSUPPORTED', 'AI_REASONING_UNSUPPORTED', 'AI_RESPONSE_FORMAT_UNSUPPORTED'].includes(publicError(error))) {
+    return { requestParameter: error.requestParameter }
+  }
   const detail = error.validation
   if (publicError(error) !== 'AI_RESULT_INVALID' || !AI_VALIDATION_REASONS.includes(detail?.reason)) return null
   const result = { reason: detail.reason }
@@ -226,7 +229,8 @@ class AiReviewService extends EventEmitter {
     const resolvedConfig = resolveAiConfig(config)
     const profile = stableId('ai-transport-v4', config.provider || 'compatible', resolvedConfig.baseUrl,
       resolvedConfig.model, resolvedConfig.responseMode,
-      ...(config.provider && config.provider !== 'compatible' ? [resolvedConfig.reasoningEffort] : []), AI_CLASSIFY_VERSION)
+      ...(config.provider && config.provider !== 'compatible' ? [resolvedConfig.reasoningEffort] : []), AI_CLASSIFY_VERSION,
+      ...(resolvedConfig.provider === 'compatible' && resolvedConfig.compatibleReasoningProtocol === 'responses' ? ['responses'] : []))
     const cache = await AuditCache.open(this.auditPath)
     const semanticSource = {
       provider: resolvedConfig.provider,

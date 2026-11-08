@@ -11,7 +11,7 @@ const DEV_SERVER_URL = 'http://localhost:15374'
 const path = require('path')
 const fs = require('fs')
 const { brotliDecompress } = require('zlib')
-const { promisify, format } = require('util')
+const { promisify } = require('util')
 const _ = require('lodash')
 const { nanoid } = require('nanoid')
 const sharp = require('sharp')
@@ -48,6 +48,8 @@ const { AiOAuthManager } = require('./modules/ai_oauth.js')
 const { AiReviewService } = require('./modules/audit/ai_review_service.js')
 const { AiTraceStore } = require('./modules/ai_trace_store.js')
 const { createAiLogger } = require('./modules/ai_logger.js')
+const { createAppLogger } = require('./modules/app_logger.js')
+const { createTaskRegistry } = require('./modules/task_registry.js')
 const { createWindowMessenger, safeSend } = require('./modules/electron_window_messenger.js')
 const { loadAiBooks } = require('./modules/audit/ai_snapshot.js')
 const { extractMetadataSourceIdentity, atomicWriteJson } = require('./modules/audit/utils.js')
@@ -110,9 +112,12 @@ let Metadata = prepareMetadataModel(metadataSqliteFile)
 // workers, recovery, and library operations cannot drift to different 7z paths.
 const desktopRuntime = createAppRuntime({ mode: 'desktop', storePath: STORE_PATH, rootPath: getRootPath(),
   libraryDir: setting.library, metadataPath: metadataSqliteFile, tempPath: TEMP_PATH })
+const appLogger = createAppLogger({ storePath: STORE_PATH, runtime: 'desktop' })
+const taskRegistry = createTaskRegistry()
+appLogger.info('runtime', 'start', '启动桌面运行时')
 const bookDetailService = createBookDetailService({ Manga, getMetadata: () => Metadata })
 const libraryTaskCoordinator = new LibraryTaskCoordinator()
-const auditWorkspaceManager = new AuditWorkspaceManager({ storePath: STORE_PATH, coordinator: libraryTaskCoordinator })
+const auditWorkspaceManager = new AuditWorkspaceManager({ storePath: STORE_PATH, coordinator: libraryTaskCoordinator, logger: appLogger, taskRegistry })
 const dedupeReviewService = new DedupeReviewService({ manager: auditWorkspaceManager,
   previewRoot: path.join(TEMP_PATH, 'dedupe-preview'), sevenZipPath: desktopRuntime.paths.sevenZipPath })
 const aiCredentials = new AiCredentialStore({ storePath: STORE_PATH, safeStorage })
@@ -130,7 +135,7 @@ const aiOAuth = new AiOAuthManager({ storePath: STORE_PATH, safeStorage, fetchIm
   openExternal: url => shell.openExternal(url), appName: app.getName() })
 const aiTraceStore = new AiTraceStore({ storePath: STORE_PATH })
 const aiVerificationObserved = new Map()
-const aiLogger = createAiLogger({ write: line => { console.info(line); logFile.write(line + '\n') } })
+const aiLogger = createAiLogger({ appLogger })
 const aiService = createAiService({ getConfig: () => setting.ai, getApiKey: () => aiCredentials.get(),
   getOAuthCredential: (provider, options) => aiOAuth.getCredential(provider, options), fetchImpl: aiFetch, traceStore: aiTraceStore, logger: aiLogger
 })
@@ -145,7 +150,7 @@ const pageRecoveryManager = new PageRecoveryManager({
   getSetting: () => setting,
   sevenZipPath: desktopRuntime.paths.sevenZipPath
 })
-const desktopMetadata = createMetadataApplication({ getSetting: () => setting, storePath: STORE_PATH })
+const desktopMetadata = createMetadataApplication({ getSetting: () => setting, storePath: STORE_PATH, logger: appLogger, taskRegistry })
 const sendAuditState = state => {
   auditMessenger?.send('audit:state', state)
   safeSend(mainWindow, 'audit:lock-state', state.lock)
@@ -181,7 +186,6 @@ aiOAuth.on('state', state => {
   safeSend(mainWindow, 'ai:auth-state', state)
   auditMessenger?.send('ai:auth-state', state)
 })
-auditWorkspaceManager.on('log', entry => auditMessenger?.send('audit:log', entry))
 const getColumns = async (sequelize, tableName) => {
   const query = `PRAGMA table_info(${tableName})`
   const [results] = await sequelize.query(query)
@@ -198,27 +202,15 @@ const databaseReady = (async () => {
   await ensureMangaPathFields(Manga, { libraryRoot: setting.library, libraryKey: 'default' })
 })()
 
-const logFile = fs.createWriteStream(path.join(STORE_PATH, 'log.txt'), { flags: 'w' })
-const logStdout = process.stdout
-const logStderr = process.stderr
-
-console.log = (...message) => {
-  logFile.write(format(...message) + '\n')
-  logStdout.write(format(...message) + '\n')
-}
-
-console.error = (...message) => {
-  logFile.write(format(...message) + '\n')
-  logStderr.write(format(...message) + '\n')
-}
-
 process
   .on('unhandledRejection', (reason, promise) => {
-    console.log('Unhandled Rejection at:', promise, 'reason:', reason)
+    appLogger.error('runtime', 'unhandled_rejection', '未处理的 Promise 拒绝', {
+      details: { reason: String(reason?.message || reason), promise: String(promise) }
+    })
   })
   .on('uncaughtException', err => {
-    console.log(err, 'Uncaught Exception thrown')
-    process.exit(1)
+    appLogger.error('runtime', 'uncaught_exception', '未捕获异常', { details: { errorCode: err?.code || err?.message || String(err) } })
+    appLogger.close().then(() => app.exit(1), () => app.exit(1))
   })
 
 const sendMessageToWebContents = (message, targetWebContents = null) => {
@@ -249,6 +241,16 @@ let aiInspectorWindow
 let aiInspectorSelection = {}
 let auditMessenger
 auditMessenger = createWindowMessenger({ getWindow: () => auditWindow })
+const sendRuntimeLog = entry => {
+  safeSend(mainWindow, 'runtime:log', entry)
+  auditMessenger?.send('runtime:log', entry)
+}
+const sendRuntimeState = state => {
+  safeSend(mainWindow, 'runtime:state', state)
+  auditMessenger?.send('runtime:state', state)
+}
+appLogger.onEntry(sendRuntimeLog)
+taskRegistry.onChange(sendRuntimeState)
 const traceUpdates = new Map()
 let traceUpdateTimer
 aiTraceStore.on('event', event => {
@@ -650,6 +652,7 @@ app.whenReady().then(async () => {
   await auditWorkspaceManager.initialize()
   await aiReviewService.initialize()
   await clearFolder(VIEWER_PATH)
+  appLogger.info('runtime', 'ready', '桌面运行时已就绪')
   const primaryDisplay = screen.getPrimaryDisplay()
   screenWidth = Math.floor(primaryDisplay.workAreaSize.width * primaryDisplay.scaleFactor)
   mainWindow = createWindow()
@@ -684,7 +687,12 @@ app.on('before-quit', event => {
   }
   event.preventDefault()
   appIsQuitting = true
-  Promise.allSettled([auditWorkspaceManager.interruptForExit(), aiReviewService.interruptForExit()]).then(() => aiTraceStore.close()).finally(() => {
+  appLogger.info('runtime', 'shutdown.start', '开始关闭桌面运行时')
+  Promise.allSettled([auditWorkspaceManager.interruptForExit(), aiReviewService.interruptForExit()]).then(async () => {
+    await aiTraceStore.close()
+    appLogger.info('runtime', 'shutdown.finish', '桌面运行时已关闭')
+    await appLogger.close()
+  }).finally(() => {
     closeJmComicBrowserWindow()
     app.quit()
   })
@@ -891,135 +899,190 @@ const runImportSqliteWorkers = async ({ sqlitePath, bookList }) => {
     .filter(book => book.status !== 'tagged')
     .map(book => _.pick(book, ['id', 'status', 'filepath', 'type', 'title', 'coverHash']))
 
-  const processedCount = importBookList.length
-  if (processedCount === 0) {
-    setProgressBar(1)
-    return {
-      matchedCount: 0,
-      processedCount: 0
-    }
+  const total = importBookList.length
+  const operationId = nanoid()
+  const startedAt = Date.now()
+  let status = 'failed'
+  let stopRequested = false
+  let workers = []
+  const requestStop = () => {
+    stopRequested = true
+    workers.forEach(worker => worker.postMessage({ type: 'cancel' }))
   }
-
-  const concurrency = Math.min(normalizeMatchConcurrency(setting.matchConcurrency), processedCount)
-  const chunks = splitImportBooks(importBookList, concurrency)
-  const importCopy = await prepareImportSqliteCopy(sqlitePath)
-
+  taskRegistry.begin({ operationId, module: 'library', task: 'import-sqlite', phase: 'preparing', total, onCancel: requestStop })
+  appLogger.info('library', 'import.start', '开始导入 SQLite 元数据', { operationId, taskType: 'import-sqlite' })
   try {
-    await prepareImportSqliteIndexes(importCopy.sqlitePath)
+    let result = { status: 'completed', matchedCount: 0, completedCount: 0, total }
+    if (total === 0) {
+      setProgressBar(1)
+    } else {
+      const concurrency = Math.min(normalizeMatchConcurrency(setting.matchConcurrency), total)
+      const chunks = splitImportBooks(importBookList, concurrency)
+      const importCopy = await prepareImportSqliteCopy(sqlitePath)
 
-    return await new Promise((resolve, reject) => {
-      let settled = false
-      let doneWorkerCount = 0
-      const result = {
-        matchedCount: 0,
-        processedCount
-      }
-      let saveQueue = Promise.resolve()
-      const workerProgress = new Map()
-      const workerDone = new Map()
-      let lastProgressSentAt = 0
-      const workers = chunks.map((chunk, workerId) => {
-        workerProgress.set(workerId, 0)
-        workerDone.set(workerId, false)
-        return new Worker(path.join(__dirname, 'modules/import_sqlite_worker.js'), {
-          workerData: {
-            workerId,
-            sqlitePath: importCopy.sqlitePath,
-            bookList: chunk,
-            tempPath: TEMP_PATH,
-            sevenZipPath: desktopRuntime.paths.sevenZipPath
+      try {
+        if (!stopRequested) {
+          taskRegistry.progress(operationId, { phase: 'indexing' })
+          await prepareImportSqliteIndexes(importCopy.sqlitePath)
+        }
+        if (!stopRequested) {
+          taskRegistry.progress(operationId, { phase: 'matching' })
+          result = await new Promise((resolve, reject) => {
+          let settled = false
+          let doneWorkerCount = 0
+          const workerResult = {
+            status: 'completed',
+            matchedCount: 0,
+            completedCount: 0,
+            total
           }
-        })
-      })
+          let saveQueue = Promise.resolve()
+          let settling = false
+          let failure = null
+          let savingStarted = false
+          const workerProgress = new Map()
+          const workerDone = new Map()
+          let lastProgressSentAt = 0
+          workers = chunks.map((chunk, workerId) => {
+            workerProgress.set(workerId, 0)
+            workerDone.set(workerId, false)
+            return new Worker(path.join(__dirname, 'modules/import_sqlite_worker.js'), {
+              workerData: {
+                workerId,
+                sqlitePath: importCopy.sqlitePath,
+                bookList: chunk,
+                tempPath: TEMP_PATH,
+                sevenZipPath: desktopRuntime.paths.sevenZipPath
+              }
+            })
+          })
 
-      const terminateWorkers = () => {
-        workers.forEach(worker => worker.terminate().catch(() => {}))
-      }
-
-      const settleReject = (error, terminateWorker = true) => {
-        if (settled) return
-        settled = true
-        if (terminateWorker) terminateWorkers()
-        reject(error instanceof Error ? error : new Error(String(error)))
-      }
-
-      const settleResolve = () => {
-        if (settled) return
-        settled = true
-        resolve(result)
-      }
-
-      const enqueueSave = (bookId, metadata) => {
-        saveQueue = saveQueue.then(async () => {
-          const book = bookById.get(bookId)
-          if (!book) return
-          _.assign(book, metadata, { status: 'tagged' })
-          await desktopLibrary.saveBook({ id: bookId, ...metadata, status: 'tagged' })
-        })
-        saveQueue.catch(error => settleReject(error))
-      }
-
-      const postImportProgress = (force = false) => {
-        const now = Date.now()
-        if (!force && now - lastProgressSentAt < 100) return
-        lastProgressSentAt = now
-        const completedCount = Array.from(workerProgress.values()).reduce((sum, count) => sum + count, 0)
-        setProgressBar(processedCount ? completedCount / processedCount : 1)
-      }
-
-      const finishAfterSaves = () => {
-        saveQueue
-          .then(settleResolve)
-          .catch(error => settleReject(error, false))
-      }
-
-      workers.forEach((worker, workerId) => {
-        worker.on('message', message => {
-          switch (message.type) {
-            case 'matched':
-              enqueueSave(message.bookId, message.metadata)
-              break
-            case 'progress':
-              workerProgress.set(message.workerId ?? workerId, message.completedCount)
-              postImportProgress(message.completedCount >= chunks[workerId].length)
-              break
-            case 'done':
-              result.matchedCount += message.matchedCount
-              doneWorkerCount += 1
-              workerDone.set(workerId, true)
-              workerProgress.set(message.workerId ?? workerId, message.processedCount)
-              postImportProgress(doneWorkerCount >= workers.length)
-              if (doneWorkerCount >= workers.length) finishAfterSaves()
-              break
-            case 'error':
-              settleReject(new Error(message.error))
-              break
+          const terminateWorkers = () => {
+            workers.forEach(worker => worker.terminate().catch(() => {}))
           }
-        })
 
-        worker.on('error', error => settleReject(error, false))
-        worker.on('exit', code => {
-          if (settled) return
-          if (code !== 0) {
-            settleReject(new Error(`Import worker ${workerId} exited with code ${code}`), false)
-          } else if (!workerDone.get(workerId)) {
-            settleReject(new Error(`Import worker ${workerId} exited before completing`), false)
+          let resolveWorkersExited
+          let exitedWorkerCount = 0
+          const workersExited = new Promise(resolve => {
+            resolveWorkersExited = resolve
+          })
+
+          const settleAfterResources = () => {
+            if (settling || (!failure && doneWorkerCount < workers.length)) return
+            settling = true
+            const saved = saveQueue.catch(error => {
+              if (!failure) failure = error instanceof Error ? error : new Error(String(error))
+            })
+            Promise.all([workersExited, saved]).then(() => {
+              settled = true
+              if (failure) {
+                reject(failure)
+                return
+              }
+              workerResult.status = stopRequested ? 'cancelled' : 'completed'
+              resolve(workerResult)
+            })
           }
-        })
-      })
+
+          const requestFailure = (error, terminateWorker = false) => {
+            if (settled) return
+            if (!failure) failure = error instanceof Error ? error : new Error(String(error))
+            if (terminateWorker) terminateWorkers()
+            settleAfterResources()
+          }
+
+          const enqueueSave = (bookId, metadata) => {
+            if (failure) return
+            saveQueue = saveQueue.then(async () => {
+              const book = bookById.get(bookId)
+              if (!book) return
+              _.assign(book, metadata, { status: 'tagged' })
+              await desktopLibrary.saveBook({ id: bookId, ...metadata, status: 'tagged' })
+            })
+            saveQueue.catch(error => requestFailure(error))
+          }
+
+          const postImportProgress = (force = false) => {
+            const completedCount = Array.from(workerProgress.values()).reduce((sum, count) => sum + count, 0)
+            workerResult.completedCount = completedCount
+            taskRegistry.progress(operationId, { completed: completedCount, total })
+            const now = Date.now()
+            if (!force && now - lastProgressSentAt < 100) return
+            lastProgressSentAt = now
+            setProgressBar(total ? completedCount / total : 1)
+          }
+
+          const finishAfterSaves = () => {
+            if (savingStarted || failure) return
+            savingStarted = true
+            taskRegistry.progress(operationId, { phase: 'saving', cancellable: false, completed: workerResult.completedCount, total })
+            settleAfterResources()
+          }
+
+          workers.forEach((worker, workerId) => {
+            worker.on('message', message => {
+              if (settled || failure) return
+              switch (message.type) {
+                case 'matched':
+                  enqueueSave(message.bookId, message.metadata)
+                  break
+                case 'progress':
+                  workerProgress.set(message.workerId ?? workerId, message.completedCount)
+                  postImportProgress(message.completedCount >= chunks[workerId].length)
+                  break
+                case 'done':
+                  workerResult.matchedCount += message.matchedCount
+                  doneWorkerCount += 1
+                  workerDone.set(workerId, true)
+                  workerProgress.set(message.workerId ?? workerId, message.completedCount)
+                  postImportProgress(doneWorkerCount >= workers.length)
+                  if (doneWorkerCount >= workers.length) finishAfterSaves()
+                  break
+                case 'error':
+                  requestFailure(new Error(message.error), true)
+                  break
+              }
+            })
+
+            worker.on('error', error => requestFailure(error))
+            worker.on('exit', code => {
+              if (settled) return
+              exitedWorkerCount += 1
+              if (!failure && code !== 0) failure = new Error(`Import worker ${workerId} exited with code ${code}`)
+              if (!failure && !workerDone.get(workerId)) failure = new Error(`Import worker ${workerId} exited before completing`)
+              if (exitedWorkerCount >= workers.length) resolveWorkersExited()
+              settleAfterResources()
+            })
+          })
+          })
+        }
+        if (stopRequested) result.status = 'cancelled'
+      } finally {
+        taskRegistry.progress(operationId, { phase: 'cleanup', cancellable: false, completed: result.completedCount, total })
+        await rmWithRetry(importCopy.tempDir, { recursive: true, force: true })
+      }
+    }
+    const event = result.status === 'cancelled' ? 'import.cancelled' : 'import.finish'
+    const message = result.status === 'cancelled' ? 'SQLite 元数据导入已停止' : 'SQLite 元数据导入完成'
+    appLogger[result.status === 'cancelled' ? 'warn' : 'info']('library', event, message, {
+      operationId, taskType: 'import-sqlite',
+      details: { completed: result.completedCount, total, matchedCount: result.matchedCount, durationMs: Date.now() - startedAt }
     })
+    status = result.status
+    return result
+  } catch (error) {
+    appLogger.error('library', 'import.failed', 'SQLite 元数据导入失败', {
+      operationId, taskType: 'import-sqlite', details: { errorCode: error.code || 'IMPORT_SQLITE_FAILED', durationMs: Date.now() - startedAt }
+    })
+    throw error
   } finally {
-    await rmWithRetry(importCopy.tempDir, { recursive: true, force: true })
+    taskRegistry.finish(operationId, { status })
   }
 }
 
 const setProgressBar = (progress, targetWindow = mainWindow) => {
   if (!isWindowAvailable(targetWindow)) return
   targetWindow.setProgressBar(progress)
-  safeSend(targetWindow, 'send-action', {
-    action: 'send-progress',
-    progress
-  })
 }
 
 const clearFolder = async (Folder) => {
@@ -1335,6 +1398,10 @@ ipcMain.handle('patch-local-metadata', async event => {
   return result
 })
 
+ipcMain.handle('metadata-refresh-batch', async (_event, requests = [], options = {}) => {
+  return desktopLibrary.operation('metadata-refresh-batch', [requests, options])
+})
+
 const handlePatchLocalMetadataByBook = async (book, targetWebContents = null) => {
   let { filepath, type } = book
   if (!type) type = 'archive'
@@ -1616,6 +1683,9 @@ const isViewerSessionActive = session => (
 const releaseViewerSession = async (senderId, expectedSession = viewerSessions.get(senderId)) => {
   const session = expectedSession
   if (!session) return
+  const operationId = nanoid()
+  const startedAt = Date.now()
+  appLogger.info('reader', 'release.start', '开始关闭阅读器', { operationId })
   session.cancelled = true
   if (viewerSessions.get(senderId) === session) viewerSessions.delete(senderId)
   if (!session.sender.isDestroyed() && session.destroyedHandler) {
@@ -1623,7 +1693,14 @@ const releaseViewerSession = async (senderId, expectedSession = viewerSessions.g
   }
   if (session.loadPromise) await session.loadPromise.catch(() => {})
   if (session.producer) await session.producer.catch(() => {})
-  await rmWithRetry(session.tempPath, { recursive: true, force: true }).catch(error => {
+  await rmWithRetry(session.tempPath, { recursive: true, force: true }).then(() => {
+    appLogger.info('reader', 'release.finish', '阅读器已关闭', {
+      operationId, details: { durationMs: Date.now() - startedAt }
+    })
+  }).catch(error => {
+    appLogger.error('reader', 'release.failed', '阅读器关闭失败', {
+      operationId, details: { errorCode: error.code || 'READER_RELEASE_FAILED', durationMs: Date.now() - startedAt }
+    })
     console.log(`Cleanup viewer session ${session.tempPath} failed because ${error}`)
   })
 }
@@ -1701,6 +1778,9 @@ const streamViewerImages = async (session, book, list) => {
 }
 
 ipcMain.handle('load-manga-image-list', async (event, book) => {
+  const operationId = nanoid()
+  const startedAt = Date.now()
+  appLogger.info('reader', 'open.start', '开始打开阅读器', { operationId })
   const senderId = event.sender.id
   await releaseViewerSession(senderId)
 
@@ -1725,7 +1805,16 @@ ipcMain.handle('load-manga-image-list', async (event, book) => {
     session.loadPromise = getImageListByBook(filepath, type, session.tempPath, { sevenZipPath: desktopRuntime.paths.sevenZipPath })
     const list = await session.loadPromise
     if (!isViewerSessionActive(session)) return []
-    session.producer = streamViewerImages(session, book, list).catch(error => {
+    session.producer = streamViewerImages(session, book, list).then(() => {
+      if (isViewerSessionActive(session)) {
+        appLogger.info('reader', 'open.finish', '阅读器已打开', {
+          operationId, details: { count: list.length, durationMs: Date.now() - startedAt }
+        })
+      }
+    }).catch(error => {
+      appLogger.error('reader', 'open.failed', '阅读器打开失败', {
+        operationId, details: { errorCode: error.code || 'READER_OPEN_FAILED', durationMs: Date.now() - startedAt }
+      })
       if (isViewerSessionActive(session)) {
         session.sender.send('manga-load-error', { message: String(error?.message || error) })
       }
@@ -1733,6 +1822,9 @@ ipcMain.handle('load-manga-image-list', async (event, book) => {
     })
     return list
   } catch (error) {
+    appLogger.error('reader', 'open.failed', '阅读器打开失败', {
+      operationId, details: { errorCode: error.code || 'READER_OPEN_FAILED', durationMs: Date.now() - startedAt }
+    })
     await releaseViewerSession(senderId, session)
     throw error
   }
@@ -1895,9 +1987,31 @@ ipcMain.handle('import-database', async (event, arg) => {
   return await libraryTaskCoordinator.runMutation('import-database', async () => {
     const { collectionListPath, metadataSqlitePath } = arg
     if (collectionListPath && metadataSqlitePath) {
-      await Metadata.sequelize.close()
-      await fs.promises.copyFile(collectionListPath, path.join(STORE_PATH, 'collectionList.json'))
-      await fs.promises.copyFile(metadataSqlitePath, metadataSqliteFile)
+      const operationId = nanoid()
+      const startedAt = Date.now()
+      let status = 'failed'
+      taskRegistry.begin({ operationId, module: 'library', task: 'import-database', phase: 'closing-metadata', total: 2 })
+      appLogger.info('library', 'import.start', '开始导入数据库', { operationId, taskType: 'import-database' })
+      try {
+        await Metadata.sequelize.close()
+        taskRegistry.progress(operationId, { phase: 'copying-collections' })
+        await fs.promises.copyFile(collectionListPath, path.join(STORE_PATH, 'collectionList.json'))
+        taskRegistry.progress(operationId, { phase: 'copying-metadata', completed: 1 })
+        await fs.promises.copyFile(metadataSqlitePath, metadataSqliteFile)
+        taskRegistry.progress(operationId, { phase: 'restarting', completed: 2 })
+        appLogger.info('library', 'import.finish', '数据库导入完成', {
+          operationId, taskType: 'import-database', details: { completed: 2, total: 2, durationMs: Date.now() - startedAt }
+        })
+        status = 'completed'
+      } catch (error) {
+        appLogger.error('library', 'import.failed', '数据库导入失败', {
+          operationId, taskType: 'import-database', details: { errorCode: error.code || 'IMPORT_DATABASE_FAILED', durationMs: Date.now() - startedAt }
+        })
+        throw error
+      } finally {
+        taskRegistry.finish(operationId, { status })
+      }
+      await appLogger.close()
       app.relaunch()
       app.exit(0)
     } else {
@@ -1914,10 +2028,7 @@ ipcMain.handle('import-sqlite', async (event, bookList, sqlitePath) => {
       filters: [{ name: 'SQLite', extensions: ['sqlite'] }]
     })
     if (result.canceled) {
-      return {
-        success: false,
-        canceled: true
-      }
+      return null
     }
     sqlitePath = result.filePaths[0]
   }
@@ -1931,27 +2042,19 @@ ipcMain.handle('import-sqlite', async (event, bookList, sqlitePath) => {
       bookDetailService.invalidateTagCatalog()
       notifyLibraryChanged({ sourceWebContents: event.sender })
       setProgressBar(-1)
-      return {
-        success: true,
-        bookList,
-        matchedCount: workerResult.matchedCount,
-        processedCount: workerResult.processedCount
-      }
+      return { ...workerResult, bookList }
     } catch (e) {
       console.log(e)
       setProgressBar(-1)
       sendMessageToWebContents(`Import api_dump.sqlite failed because ${e.message || e}`)
       return {
-        success: false,
+        status: 'failed',
         error: e.message || String(e)
       }
     }
   }
 
-    return {
-      success: false,
-      canceled: true
-    }
+    return null
   })
 })
 
@@ -1975,6 +2078,7 @@ const appService = createAppService({
   Manga, getMetadata: () => Metadata, getMetadataPath: () => metadataSqliteFile,
   getSetting: () => setting, getCollectionList: () => collectionList, getDatabaseReady: () => databaseReady,
   auditWorkspaceManager, dedupeReviewService, aiReviewService, pageRecoveryManager, bookDetailService,
+  logger: appLogger, taskRegistry,
   libraryTaskCoordinator, saveCollectionList: saveCollectionListToFile, getRendererState: getMainRendererState,
   onBookChanged: notifyBookChanged,
   onLibraryChanged: ({ rendererState } = {}) => {
@@ -2003,8 +2107,9 @@ const desktopLibrary = createLibraryApplication({
   metadata: desktopMetadata,
   coordinator: libraryTaskCoordinator,
   books: bookDetailService,
+  logger: appLogger,
+  taskRegistry,
   onProgress: ({ completed, total }) => setProgressBar(total > 0 ? completed / total : 1),
-  onLog: ({ message }) => sendMessageToWebContents(message),
   removePath: target => removeLibraryPath(target, { trashItem: value => shell.trashItem(value) })
 })
 
@@ -2016,7 +2121,9 @@ ipcMain.handle('audit:open-window', async () => {
 ipcMain.handle('audit:get-workspace-state', async () => appService.getWorkspaceState())
 ipcMain.handle('audit:get-report', async (event, taskType) => await appService.getReport(taskType))
 ipcMain.handle('audit:get-review', async (event, taskType) => await appService.getReview(taskType))
-ipcMain.handle('audit:get-logs', async (event, limit) => await appService.getLogs(limit))
+ipcMain.handle('runtime:get-state', async () => taskRegistry.snapshot())
+ipcMain.handle('runtime:get-logs', async (event, limit, filter) => await appLogger.getRecent(limit, filter))
+ipcMain.handle('runtime:cancel-task', async (_event, operationId) => taskRegistry.requestCancel(operationId))
 ipcMain.handle('audit:get-book-preview', async (event, bookId) => {
   return await appService.getBookPreview(bookId)
 })

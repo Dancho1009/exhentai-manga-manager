@@ -143,6 +143,7 @@ const createAppRuntime = (options = {}) => {
     metadataPath: options.metadataPath || env.METADATA_PATH || path.join(storePath, 'metadata.sqlite'),
     metadataDirectory: options.metadataDirectory || path.dirname(options.metadataPath || env.METADATA_PATH || path.join(storePath, 'metadata.sqlite')),
     auditPath: options.auditPath || path.join(storePath, 'audit'),
+    logsPath: options.logsPath || path.join(storePath, 'logs'),
     libraryPath: options.libraryDir || options.libraryPath || env.LIBRARY_DIR || path.join(storePath, 'library'),
     quarantinePath: options.quarantinePath || null,
     sevenZipPath: options.sevenZipPath || env.SEVEN_ZIP_PATH || (process.platform === 'win32'
@@ -173,7 +174,7 @@ const createAppRuntime = (options = {}) => {
     toLocalPath: pathMapper.toLocalPath, toClientPath: pathMapper.toClientPath, mapPath: pathMapper.mapPath,
     getPaths: () => ({ ...paths }), getCapabilities: () => ({ ...capabilities }),
     ensureDirectories: async () => {
-      await Promise.all([paths.storePath, paths.tempPath, paths.coverPath, paths.viewerPath, paths.auditPath, paths.libraryPath, paths.metadataDirectory, paths.quarantinePath].filter(Boolean).map(directory => fs.promises.mkdir(directory, { recursive: true })))
+      await Promise.all([paths.storePath, paths.tempPath, paths.coverPath, paths.viewerPath, paths.auditPath, paths.logsPath, paths.libraryPath, paths.metadataDirectory, paths.quarantinePath].filter(Boolean).map(directory => fs.promises.mkdir(directory, { recursive: true })))
       return paths
     }
   })

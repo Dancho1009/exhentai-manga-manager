@@ -66,6 +66,32 @@ const run = async (service, request = { task: 'dedupe', reportId: 'fixture-repor
   return service.getState()
 }
 
+test('semantic source request options equal the actual compatible request fields for each protocol', async t => {
+  for (const protocol of ['chat_completions', 'responses']) await t.test(protocol, async t => {
+    const fixture = await fixtureFor(t, { count: 2, config: { compatibleReasoningProtocol: protocol, compatibleThinkingMode: 'enabled', compatibleReasoningEffort: 'high', compatibleMaxOutputTokens: 2048, compatibleOutputTokenField: 'auto' } })
+    const requests = []
+    const service = createAiService({ getConfig: () => fixture.config, getApiKey: () => '', fetchImpl: async (_url, request) => {
+      const body = JSON.parse(request.body)
+      requests.push(body)
+      const payload = JSON.parse(protocol === 'responses' ? body.input.find(message => message.role === 'user').content[0].text : body.messages[1].content)
+      const value = responseFor(payload).value
+      return new Response(Readable.from([JSON.stringify(protocol === 'responses'
+        ? { status: 'completed', output: [{ content: [{ type: 'output_text', text: JSON.stringify(value) }] }] }
+        : { choices: [{ message: { content: JSON.stringify(value) }, finish_reason: 'stop' }] })]))
+    } })
+    fixture.options.aiService.analyze = options => service.analyze(options)
+    const state = await run(fixture.service, { task: 'discovery' })
+    assert.equal(state.status, 'completed', state.error)
+    const cache = await AuditCache.open(fixture.auditStorePath)
+    for (const book of await fixture.loadBooks()) {
+      const saved = await cache.getAiResult(stableId('ai-semantic-v4', bookSnapshotKey(book), AI_PROMPT_VERSION))
+      const expected = Object.fromEntries(Object.entries(requests[0]).filter(([key]) => ['thinking', 'reasoning', 'reasoning_effort', 'max_tokens', 'max_completion_tokens', 'max_output_tokens'].includes(key)))
+      assert.deepEqual(saved.source.requestOptions, expected)
+    }
+    await cache.close()
+  })
+})
+
 test('AI snapshot uses effective database metadata and changes its key with semantic input', async t => {
   const fixture = await fixtureFor(t, { count: 2 })
   const first = (await fixture.loadBooks())[0]
@@ -455,6 +481,155 @@ test('a rejected reasoning or output parameter stops dispatch instead of repeati
   assert.equal(state.status,'failed')
   assert.equal(state.error,'AI_REQUEST_OPTIONS_UNSUPPORTED')
   assert.equal(fixture.calls.length,1)
+})
+
+for (const task of ['discovery', 'dedupe']) {
+  for (const [parameter, errorCode] of [['response_format', 'AI_RESPONSE_FORMAT_UNSUPPORTED'], ['input', 'AI_REQUEST_OPTIONS_UNSUPPORTED'], ['reasoning.effort', 'AI_REASONING_UNSUPPORTED']]) {
+    for (const savedBeforeFailure of [0, 1]) {
+      const phase = task === 'discovery' ? 'normalization' : 'classification'
+      test(`${parameter} rejection stops ${phase} after ${savedBeforeFailure} saved results and preserves their cache`, async t => {
+        let rejectFormat = true
+        const fixture = await fixtureFor(t, { count: 4, config: { normalizationBatchSize: 1, concurrency: 1 },
+          analyze: ({ payload }, count) => {
+            if (rejectFormat && count === savedBeforeFailure + 1) {
+              throw Object.assign(new Error(`${parameter} rejected`), { code: errorCode, requestParameter: parameter })
+            }
+            return responseFor(payload)
+          } })
+        const request = { task, ...(task === 'dedupe' ? { reportId: fixture.report.reportId } : {}) }
+        const failed = await run(fixture.service, request)
+        assert.equal(fixture.calls.length, savedBeforeFailure + 1, 'No remaining item is dispatched after the first format rejection')
+        assert.equal(failed.requests, savedBeforeFailure + 1)
+        assert.equal(failed.status, 'failed')
+        assert.equal(failed.error, errorCode)
+        assert.deepEqual(failed.errorDetail, { requestParameter: parameter })
+        const persisted = JSON.parse(await fs.readFile(path.join(fixture.root, 'audit/ai/state.json'), 'utf8'))
+        assert.deepEqual(persisted.errorDetail, { requestParameter: parameter })
+        if (task === 'discovery') {
+          assert.equal(failed.normalizationSaved, savedBeforeFailure)
+          assert.equal(failed.normalizationSubmitted, savedBeforeFailure + 1)
+          assert.equal(failed.normalizationRetryPending, 0, 'Format rejection does not schedule member recovery')
+          assert.ok(fixture.calls.every(call => call.payload.task === 'normalize'))
+        } else {
+          assert.equal(failed.classificationSucceeded, savedBeforeFailure)
+          assert.equal(failed.classificationFailed, 1)
+          assert.ok(fixture.calls.every(call => call.payload.task === 'dedupe'))
+        }
+
+        rejectFormat = false
+        const boundary = fixture.calls.length
+        const recovered = await run(fixture.service, request)
+        const pendingCount = (task === 'discovery' ? 4 : 6) - savedBeforeFailure
+        const resumedCalls = fixture.calls.slice(boundary).filter(call => call.payload.task === (task === 'discovery' ? 'normalize' : 'dedupe'))
+        assert.equal(recovered.status, 'completed')
+        assert.equal(recovered.error, null)
+        assert.equal(recovered.cached, savedBeforeFailure)
+        assert.equal(task === 'discovery' ? recovered.normalizationCached : recovered.classificationCached, savedBeforeFailure)
+        assert.equal(resumedCalls.length, pendingCount, 'Only failed and previously undispatched items in this phase need requests')
+        if (savedBeforeFailure) {
+          for (const call of resumedCalls) assert.notDeepEqual(call.payload, fixture.calls[0].payload, 'The successful item is reused from cache')
+        }
+      })
+    }
+  }
+}
+
+for (const compatibleReasoningProtocol of ['openai', 'deepseek']) {
+  test(`fixed pre-change Chat pair cache directly serves legacy ${compatibleReasoningProtocol} configuration through Responses and back`, async t => {
+    // Captured from the unmodified AiReviewService on 2026-11-08 using these
+    // fixture books, localhost/v1, test-model, json_schema and classify v7.
+    const legacyProfile = '03b8fb5d490c24cb8bb63cdb87d3d9b8b057bbca'
+    const legacyPairKey = '3ab6f27b7f2d127bb5a8591d05bb7efd9eb0257b'
+    const legacyResult = { value: { relations: [{ leftId: 'a', rightId: 'b', relation: 'same_work_different_edition', reason: 'Saved legacy fixture.' }] },
+      model: 'test-model', usage: { total_tokens: 4 } }
+    const fixture = await fixtureFor(t, { count: 2, config: { provider: 'compatible', baseUrl: 'http://localhost/v1', model: 'test-model',
+      responseMode: 'json_schema', compatibleReasoningProtocol }, analyze: ({ payload }) => responseFor(payload, 'unrelated') })
+    const cache = await AuditCache.open(fixture.auditStorePath)
+    await cache.putAiResult(legacyPairKey, legacyResult)
+    await cache.close()
+
+    const state = await run(fixture.service)
+    assert.equal(state.status, 'completed')
+    assert.equal(state.requests, 0)
+    assert.equal(state.classificationCached, 1)
+    assert.equal(fixture.calls.length, 0)
+    const manifest = JSON.parse(await fs.readFile(path.join(fixture.root, 'audit', 'ai', 'runs', `${state.runId}.json`), 'utf8'))
+    assert.equal(manifest.profile, legacyProfile)
+    const [result] = await fixture.service.getResults({ task: 'dedupe' })
+    assert.equal(result.fromCache, true)
+    assert.equal(result.inputFingerprint, legacyPairKey)
+    assert.deepEqual(result.relations, legacyResult.value.relations)
+
+    fixture.config.compatibleReasoningProtocol = 'responses'
+    const responses = await run(fixture.service)
+    assert.equal(responses.status, 'completed')
+    assert.equal(responses.requests, 1, 'Responses must classify the pair in its own transport group')
+    assert.equal(responses.classificationCached, 0)
+    assert.equal(fixture.calls.length, 1)
+    const responsesManifest = JSON.parse(await fs.readFile(path.join(fixture.root, 'audit', 'ai', 'runs', `${responses.runId}.json`), 'utf8'))
+    assert.notEqual(responsesManifest.profile, legacyProfile)
+    const [responsesResult] = await fixture.service.getResults({ task: 'dedupe' })
+    assert.notEqual(responsesResult.inputFingerprint, legacyPairKey)
+    assert.equal(responsesResult.fromCache, false)
+    assert.equal(responsesResult.relations[0].relation, 'unrelated')
+    const repeatResponses = await run(fixture.service)
+    assert.equal(repeatResponses.requests, 0)
+    assert.equal(repeatResponses.classificationCached, 1)
+    assert.equal(fixture.calls.length, 1)
+
+    fixture.config.compatibleReasoningProtocol = 'chat_completions'
+    const restoredChat = await run(fixture.service)
+    assert.equal(restoredChat.status, 'completed')
+    assert.equal(restoredChat.requests, 0)
+    assert.equal(restoredChat.classificationCached, 1)
+    assert.equal(fixture.calls.length, 1)
+    const [restoredResult] = await fixture.service.getResults({ task: 'dedupe' })
+    assert.equal(restoredResult.fromCache, true)
+    assert.equal(restoredResult.inputFingerprint, legacyPairKey)
+    assert.deepEqual(restoredResult.relations, legacyResult.value.relations)
+  })
+}
+
+test('Responses discovery reuses unchanged single-book semantic cache while classifying pairs in its own group', async t => {
+  const fixture = await fixtureFor(t, { count: 2, config: { compatibleReasoningProtocol: 'chat_completions' } })
+  const chat = await run(fixture.service, { task: 'discovery' })
+  assert.equal(chat.status, 'completed')
+  assert.equal(chat.normalizationSaved, 2)
+  const [chatResult] = await fixture.service.getResults({ task: 'discovery' })
+  const books = await fixture.loadBooks()
+  const semanticKeys = books.map(book => stableId('ai-semantic-v4', bookSnapshotKey(book), AI_PROMPT_VERSION))
+  const originalCache = await AuditCache.open(fixture.auditStorePath)
+  const savedSemantics = await Promise.all(semanticKeys.map(key => originalCache.getAiResult(key)))
+  await originalCache.close()
+  assert.ok(savedSemantics.every(saved => saved?.kind === 'book-semantic'))
+
+  const boundary = fixture.calls.length
+  fixture.config.compatibleReasoningProtocol = 'responses'
+  const responses = await run(fixture.service, { task: 'discovery' })
+  assert.equal(responses.status, 'completed')
+  assert.equal(responses.normalizationCached, 2)
+  assert.equal(responses.normalizationRequested, 0)
+  assert.equal(responses.normalizationMigrated, 0)
+  assert.equal(responses.classificationCached, 0)
+  assert.equal(responses.requests, 1)
+  assert.deepEqual(fixture.calls.slice(boundary).map(call => call.payload.task), ['dedupe'])
+  const [responsesResult] = await fixture.service.getResults({ task: 'discovery' })
+  assert.notEqual(responsesResult.inputFingerprint, chatResult.inputFingerprint)
+  const reusedCache = await AuditCache.open(fixture.auditStorePath)
+  for (const [index, key] of semanticKeys.entries()) {
+    assert.deepEqual(await reusedCache.getAiResult(key), savedSemantics[index], 'The original semantic cache key and saved envelope are retained without rewriting')
+  }
+  await reusedCache.close()
+
+  fixture.config.compatibleReasoningProtocol = 'chat_completions'
+  const restoredChat = await run(fixture.service, { task: 'discovery' })
+  assert.equal(restoredChat.status, 'completed')
+  assert.equal(restoredChat.requests, 0)
+  assert.equal(restoredChat.normalizationCached, 2)
+  assert.equal(restoredChat.classificationCached, 1)
+  assert.equal(fixture.calls.length, boundary + 1)
+  const [restoredResult] = await fixture.service.getResults({ task: 'discovery' })
+  assert.equal(restoredResult.inputFingerprint, chatResult.inputFingerprint)
 })
 
 test('a malformed member field does not discard valid neighbors or retry their books', async t => {

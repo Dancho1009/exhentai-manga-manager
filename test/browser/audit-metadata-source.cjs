@@ -28,7 +28,7 @@ module.exports = async ({ chromium, executablePath, baseUrl, imageDataUrl, scree
       getWorkspaceState: async () => ({ activeTask: null, channels: { anomaly: { status: 'completed', latestReportId: report.reportId } }, lock: { locked: false } }),
       getReport: async type => type === 'anomaly' ? report : null,
       getReview: async () => review,
-      getLogs: async () => [], onState: () => () => {}, onLog: () => () => {},
+      getRuntimeLogs: async () => [], onState: () => () => {}, onRuntimeLog: () => () => {}, getRuntimeState: async () => ({ tasks: [] }), onRuntimeState: () => () => {}, cancelRuntimeTask: async () => ({ status: 'not-found' }),
       getBookPreview: async id => ({ id, title: 'Metadata source fixture', coverPath: image, url: id === 'other-book' ? 'https://example.com/book/1' : nhUrl, filecount: 59 }),
       pageRecovery: { listLatest: async () => [], getLatest: async () => null },
       buildManualSourceAction: async request => {

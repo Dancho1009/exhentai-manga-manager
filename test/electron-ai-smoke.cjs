@@ -35,13 +35,9 @@ const waitUntil = async (read, label) => {
   }
   throw new Error('Timed out: ' + label)
 }
-const calls = [], broadcasts = [], rendererErrors = [], terminalAiLogs = []
-const originalConsoleInfo = console.info.bind(console)
-console.info = (...values) => {
-  const line = values.map(String).join(' ')
-  if (line.startsWith('[AI] ')) terminalAiLogs.push(line)
-  originalConsoleInfo(...values)
-}
+const calls = [], broadcasts = [], rendererErrors = []
+const runtimeLogPath = path.join(fixtureRoot, 'logs', 'desktop.jsonl')
+let previousRuntimeLog = ''
 const expectedModels = ['fixture-model', 'fixture-model-vision']
 const reasoningEfforts = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']
 const codexClientId = 'app_EMoamEEZ73f0CkXaXp7hrann'
@@ -220,7 +216,23 @@ const openMock = async () => {
         response.end(JSON.stringify({ object: 'list', data: expectedModels.map(id => ({ id, object: 'model' })) }))
         return
       }
-      const body = JSON.parse(text), payload = JSON.parse(body.messages.find(message => message.role === 'user').content)
+      const body = JSON.parse(text), usesResponses = request.url.endsWith('/responses')
+      const payload = JSON.parse(usesResponses ? body.input.find(message => message.role === 'user').content[0].text : body.messages.find(message => message.role === 'user').content)
+      assert.equal(body.temperature, undefined, 'Compatible protocols omit sampling temperature')
+      if (usesResponses) {
+        if (body.text.format.type === 'json_object' && !body.input.some(message => message.content.some(part => /json/i.test(part.text)))) {
+          response.writeHead(400, { 'Content-Type': 'application/json' })
+          return response.end(JSON.stringify({ error: { param: 'input', message: 'Input messages must contain JSON instructions for json_object.' } }))
+        }
+        assert.deepEqual(body.input.map(message => message.role), ['system', 'user'])
+        assert.equal(body.instructions, undefined)
+        assert.match(body.input[0].content[0].text, /JSON/)
+        assert.equal(body.store, false)
+        assert.equal(body.max_output_tokens, 4096)
+        assert.equal(body.reasoning?.effort, 'high')
+        assert.equal(body.messages, undefined)
+        assert.equal(body.response_format, undefined)
+      }
       if (payload.task !== 'normalize' && payload.books?.some(book => book.id === 'u2')) {
         assert.equal(payload.books.find(book => book.id === 'u2').aiHints.chapter.start, 3, 'Pair classification receives previous AI semantics even when local chapter parsing differs')
       }
@@ -228,7 +240,11 @@ const openMock = async () => {
       assert.ok(!text.includes(fixtureRoot) && !text.includes(secret), 'Payload excludes local paths and credentials')
       assert.equal(typeof body.stream, 'boolean')
       calls.push({ task: payload.task || 'test', ids: payload.books?.map(book => book.id) || [], pairs: payload.pairs || [],
-        model: body.model, stream: body.stream, responseMode: body.response_format?.type, hasAuthorization: Boolean(request.headers.authorization) })
+        model: body.model, stream: body.stream, protocol: usesResponses ? 'responses' : 'chat_completions', responseMode: usesResponses ? body.text.format.type : body.response_format?.type, hasAuthorization: Boolean(request.headers.authorization) })
+      if (['fixture-param-unsupported', 'fixture-input-unsupported'].includes(body.model)) {
+        response.writeHead(400, { 'Content-Type': 'application/json' })
+        return response.end(JSON.stringify({ error: { param: body.model === 'fixture-input-unsupported' ? 'input' : usesResponses ? 'text.format' : 'temperature', message: 'Unsupported parameter with private upstream detail' } }))
+      }
       if (body.model === 'fixture-format-unsupported' && body.response_format?.type === 'json_schema') {
         response.statusCode = 400
         response.setHeader('Content-Type', 'application/json')
@@ -240,6 +256,12 @@ const openMock = async () => {
       if (body.model === 'fixture-invalid-result' && result.relations?.length) result.relations[0].relation = 'private-invalid-relation'
       const send = () => {
         if (response.destroyed) return
+        if (usesResponses) {
+          const completed = { status: 'completed', model: 'fixture-model', output: [{ type: 'message', content: [{ type: 'output_text', text: JSON.stringify(result) }] }],
+            usage: { input_tokens: 5, output_tokens: 11, total_tokens: 16, output_tokens_details: { reasoning_tokens: 7 } } }
+          response.setHeader('Content-Type', body.stream ? 'text/event-stream' : 'application/json')
+          return response.end(body.stream ? 'data: ' + JSON.stringify({ type: 'response.completed', response: completed }) + '\n\n' : JSON.stringify(completed))
+        }
         if (body.stream) {
           response.setHeader('Content-Type', 'text/event-stream')
           response.end('data: ' + JSON.stringify({ model: 'fixture-model', choices: [{ delta: { content: JSON.stringify(result) }, finish_reason: 'stop' }],
@@ -307,29 +329,63 @@ const assertUsage = (state, webAccount) => {
   assert.equal(state.usage.primary.windowSeconds, 18000)
   assert.equal(state.usage.secondary.windowSeconds, 604800)
 }
-const inspectTerminalLogs = () => {
-  const records = terminalAiLogs.map(line => {
-    const match = line.match(/^\[AI\] ([a-z]+:[a-z]+) (\{.*\})$/)
-    assert.ok(match, 'The terminal emitted a parseable AI event')
-    return { event: match[1], ...JSON.parse(match[2]) }
-  })
-  for (const event of ['task:start', 'task:finish', 'request:start', 'request:finish', 'cache:hit', 'result:validated', 'result:invalid']) {
-    assert.ok(records.some(record => record.event === event), 'Observed actual terminal output for ' + event)
+const inspectRuntimeLogs = async readMain => {
+  // getRuntimeLogs waits for the real AppLogger queue before either file read.
+  const auditRecords = await evaluate('window.auditApi.getRuntimeLogs(10000, {module:"ai"})')
+  const mainRecords = await readMain('window.appApi.getRuntimeLogs(10000, {module:"ai"})')
+  const content = fs.readFileSync(runtimeLogPath, 'utf8')
+  assert.ok(content.startsWith(previousRuntimeLog), 'Restart appends without replacing any previous JSONL bytes')
+  const allRecords = content.trim().split('\n').map(line => JSON.parse(line)).filter(record => record.module === 'ai')
+  assert.deepEqual(auditRecords, allRecords, 'Audit preload returns the actual desktop.jsonl AI summaries')
+  assert.deepEqual(mainRecords, allRecords, 'Main preload returns the same persisted AI summaries')
+  const records = content.slice(previousRuntimeLog.length).trim().split('\n').filter(Boolean)
+    .map(line => JSON.parse(line)).filter(record => record.module === 'ai')
+  const expected = resume ? ['ai.request.start', 'ai.request.finish']
+    : ['ai.task.start', 'ai.task.finish', 'ai.request.start', 'ai.request.finish']
+  for (const event of expected) assert.ok(records.some(record => record.event === event), 'This process produced ' + event)
+  assert.ok(records.some(record => record.event === 'ai.request.finish' && record.details.status === 'completed' && Number.isInteger(record.details.durationMs)))
+  const terminalRecords = allRecords.filter(record => ['ai.request.finish', 'ai.task.finish'].includes(record.event))
+  for (const record of terminalRecords) {
+    const expectedLevel = record.details.status === 'failed' ? 'error'
+      : ['partial', 'limited'].includes(record.details.status) ? 'warn' : 'info'
+    assert.equal(record.level, expectedLevel, 'Persisted AI terminal severity follows its actual status: ' + record.event)
   }
-  assert.ok(records.some(record => record.event === 'request:finish' && record.status === 'completed' && Number.isInteger(record.durationMs)))
-  assert.ok(records.some(record => record.event === 'result:invalid' && record.validationReason === 'INVALID_VALUE' && record.fieldPath === 'relations[0].relation'))
-  const serialized = terminalAiLogs.join('\n')
+  assert.ok(terminalRecords.some(record => record.event === 'ai.task.finish' && record.details.status === 'failed'
+    && record.details.errorCode === 'AI_RESULT_INVALID' && record.level === 'error'), 'The real validation failure persists an error task summary')
+  assert.ok(records.every(record => record.runtime === 'desktop' && ['info', 'warn', 'error'].includes(record.level)))
+  assert.ok(records.every(record => ['ai.task.start', 'ai.task.progress', 'ai.task.finish', 'ai.request.start', 'ai.request.retry', 'ai.request.finish'].includes(record.event)))
+  const serialized = JSON.stringify(allRecords)
   for (const privateValue of [secret, draftSecret, oauthSecret, fixtureRoot, 'Fixture Author', '夜の航路', 'Spring Extra Ω', 'Invented citation', 'Return exactly']) {
-    assert.ok(!serialized.includes(privateValue), 'Terminal events exclude credentials, library paths, titles, response bodies and original prompts')
+    assert.ok(!serialized.includes(privateValue), 'Shared AI summaries exclude credentials, library paths, titles, response bodies and original prompts')
   }
   assert.ok(!/"(?:apiKey|access_token|refresh_token|prompt|messages|payload|title|filepath|quote)"/.test(serialized))
-  fs.writeFileSync(path.join(outputRoot, 'ai-terminal.log'), serialized + '\n')
-  return { recordCount: records.length, events: [...new Set(records.map(record => record.event))],
-    validated: records.filter(record => record.event === 'result:validated').length,
-    invalid: records.filter(record => record.event === 'result:invalid') }
+  fs.writeFileSync(path.join(outputRoot, resume ? 'ai-runtime-resume.jsonl' : 'ai-runtime.jsonl'), records.map(record => JSON.stringify(record)).join('\n') + '\n')
+  return { previousBytes: Buffer.byteLength(previousRuntimeLog), previousAiRecords: allRecords.length - records.length,
+    currentAiRecords: records.length, totalAiRecords: allRecords.length, events: [...new Set(records.map(record => record.event))] }
+}
+const inspectTraceValidation = async runId => {
+  const snapshot = await evaluate('window.auditApi.aiTrace.snapshot(' + JSON.stringify({ runId }) + ')')
+  const diagnostics = []
+  for (const batch of snapshot.batches) {
+    for (const attempt of batch.attempts || []) {
+      const folder = path.join(fixtureRoot, 'audit', 'ai', 'trace', runId, batch.batchId, `${batch.requestId}-${attempt.attempt}`)
+      const filename = path.join(folder, 'validation.txt')
+      if (!fs.existsSync(filename)) continue
+      const validation = JSON.parse(fs.readFileSync(filename, 'utf8'))
+      if (validation.status !== 'failed') continue
+      assert.equal(validation.errorCode, 'AI_RESULT_INVALID')
+      assert.deepEqual(validation.errorDetail, { reason: 'INVALID_VALUE', path: 'relations[0].relation' })
+      assert.ok(fs.readFileSync(path.join(folder, 'content.txt'), 'utf8').includes('private-invalid-relation'), 'Full response evidence remains in trace')
+      diagnostics.push({ batchId: batch.batchId, requestId: batch.requestId, validation })
+    }
+  }
+  assert.ok(diagnostics.length, 'Detailed validation.txt survives independently of shared runtime summaries')
+  return diagnostics
 }
 const run = async () => {
   await prepareFixture()
+  previousRuntimeLog = fs.existsSync(runtimeLogPath) ? fs.readFileSync(runtimeLogPath, 'utf8') : ''
+  if (resume) assert.ok(previousRuntimeLog.length, 'Resume requires persisted runtime history from the initial run')
   await app.whenReady()
   secret = resume ? await new AiCredentialStore({ storePath: fixtureRoot, safeStorage }).get() : randomBytes(24).toString('hex')
   draftSecret = randomBytes(24).toString('hex')
@@ -360,9 +416,9 @@ const run = async () => {
     assert.equal(browserAuthorization.searchParams.get('code_challenge_method'), 'S256')
     assert.ok(browserAuthorization.searchParams.get('code_challenge'))
   }
-  await openFrontend()
+  if (!packagedMode) await openFrontend()
   if (packagedMode) Object.defineProperty(app,'isPackaged',{value:true})
-  if (packagedMode) {
+  {
     const oauthModule = require('../modules/ai_oauth.js')
     const AiOAuthManager = oauthModule.AiOAuthManager
     oauthModule.AiOAuthManager = class extends AiOAuthManager {
@@ -536,10 +592,11 @@ const run = async () => {
     assert.equal(failed.errorDetail.path, 'relations[0].relation')
     const recoveredUnknown = (await evaluate("window.auditApi.ai.getResults({task:'discovery'})")).find(result => result.analysisBooks?.some(book => book.id === 'u1'))
     assert.ok(recoveredUnknown.analysisBooks.some(book => book.id === 'u1' && book.publication.issue === '春季増刊号' && book.chapter.start === 3))
-    assert.ok(terminalAiLogs.some(line => line.startsWith('[AI] request:start ')) && terminalAiLogs.some(line => line.startsWith('[AI] request:finish ')))
-    fs.writeFileSync(path.join(outputRoot, 'ai-terminal-resume.log'), terminalAiLogs.join('\n') + '\n')
+    const runtimeLogSummary = await inspectRuntimeLogs(mainEvaluate)
+    assert.ok(runtimeLogSummary.previousAiRecords > 0, 'Old history and newly produced request summaries are both present')
+    const traceValidation = await inspectTraceValidation(failed.runId)
     fs.writeFileSync(path.join(outputRoot, 'ai-electron-resume.json'), JSON.stringify({ success: true, recoveredCredential: true, recoveredSeries: true,
-      recoveredDiagnostics: true, recoveredUnknownSemantics: recoveredUnknown.analysisBooks, terminalLogCount: terminalAiLogs.length, modelLists, formatErrors, requests: calls.length }, null, 2))
+      recoveredDiagnostics: true, recoveredUnknownSemantics: recoveredUnknown.analysisBooks, runtimeLogSummary, traceValidation, modelLists, formatErrors, requests: calls.length }, null, 2))
     console.log('ELECTRON_AI_RESUME_OK')
     closeServers(); app.quit(); return
   }
@@ -590,6 +647,71 @@ const run = async () => {
   assert.equal(unknownInterpretation.analysisBooks.find(book => book.id === 'u1').publication.issue, '春季増刊号')
   assert.ok(unknownInterpretation.analysisBooks.find(book => book.id === 'u2').uncertainties.some(value => value.includes('AI chapter differs')),
     'Known local chapter disagreement is visible as uncertainty without failing the result')
+  const compatibleProtocolChecks = {}
+  const responsesConfig = { ...config, provider: 'compatible', compatibleReasoningProtocol: 'responses', compatibleThinkingMode: 'enabled',
+    compatibleReasoningEffort: 'high', compatibleMaxOutputTokens: 4096, compatibleOutputTokenField: 'auto' }
+  await mainEvaluate('window.aiApi.saveConfig(' + JSON.stringify({ config: responsesConfig }) + ')')
+  assert.equal((await evaluate('window.auditApi.ai.getConfig()')).config.compatibleReasoningProtocol, 'responses')
+  for (const stream of [false, true]) assert.equal((await mainEvaluate('window.aiApi.testConnection(' + JSON.stringify({ config: { ...responsesConfig, stream } }) + ')')).ok, true)
+  await evaluate("window.auditApi.ai.start({task:'discovery'})")
+  const responseDiscovery = await finishAi('discovery')
+  assert.equal(responseDiscovery.normalizationRequested, 0)
+  assert.equal(responseDiscovery.normalizationCached, discoveryState.totalBooks)
+  assert.ok(responseDiscovery.requests > 0)
+  compatibleProtocolChecks.responses = { requests: responseDiscovery.requests, normalizationCached: responseDiscovery.normalizationCached }
+  const responseTrace = await evaluate('window.auditApi.aiTrace.snapshot(' + JSON.stringify({ runId: responseDiscovery.runId }) + ')')
+  const responseBatch = responseTrace.batches.find(row => row.attempts?.length)
+  assert.equal(responseBatch.reasoningProtocol, 'responses')
+  assert.equal(responseBatch.outputTokenField, 'max_output_tokens')
+  assert.equal(responseBatch.reasoningEffort, 'high')
+  assert.equal(responseBatch.attempts[0].usage.completion_tokens_details.reasoning_tokens, 7)
+  await evaluate("window.auditApi.ai.start({task:'discovery'})")
+  const responsesReplay = await finishAi('discovery')
+  assert.equal(responsesReplay.requests, 0, 'Responses replay uses its pair cache')
+  compatibleProtocolChecks.responsesReplay = { requests: responsesReplay.requests, normalizationCached: responsesReplay.normalizationCached }
+  await mainEvaluate('window.aiApi.saveConfig(' + JSON.stringify({ config }) + ')')
+  assert.equal((await evaluate('window.auditApi.ai.getConfig()')).config.compatibleReasoningProtocol, 'chat_completions')
+  await evaluate("window.auditApi.ai.start({task:'discovery'})")
+  const restoredChat = await finishAi('discovery')
+  assert.equal(restoredChat.requests, 0, 'Switching back to Chat reuses original cache')
+  compatibleProtocolChecks.restoredChat = { requests: restoredChat.requests, normalizationCached: restoredChat.normalizationCached }
+  // Real IPC discards custom error fields. The translated Vue UI must recover
+  // the known parameter from the safe message returned by the main process.
+  await evaluate(`document.querySelector('#tab-ai-series').click()`)
+  await waitUntil(() => evaluate('Boolean(document.querySelector("[data-ai-task=series] .ai-toolbar"))'), 'series tab')
+  await evaluate(`[...document.querySelectorAll('[data-ai-task=series] button')].find(button => button.textContent.trim() === 'AI 辅助判断').click()`)
+  await waitUntil(() => evaluate('Boolean(document.querySelector(".ai-settings"))'), 'AI settings for protocol errors')
+  for (const [currentConfig, parameter] of [[config, 'temperature'], [responsesConfig, 'text.format'], [responsesConfig, 'input']]) {
+    const failingConfig = { ...currentConfig, model: parameter === 'input' ? 'fixture-input-unsupported' : 'fixture-param-unsupported' }
+    await mainEvaluate('window.aiApi.saveConfig(' + JSON.stringify({ config: failingConfig }) + ')')
+    // Reopen so the component obtains the persisted configuration through IPC.
+    await evaluate('document.querySelector(".ai-settings").closest(".el-dialog").querySelector(".el-dialog__headerbtn").click()')
+    await waitUntil(() => evaluate('!document.querySelector(".ai-settings")'), 'closed protocol settings')
+    await evaluate(`[...document.querySelectorAll('[data-ai-task=series] button')].find(button => button.textContent.trim() === 'AI 辅助判断').click()`)
+    await waitUntil(() => evaluate('Boolean(document.querySelector(".ai-settings"))'), 'reopened protocol settings')
+    await waitUntil(() => evaluate('Boolean(document.querySelector("[data-testid=ai-model]")?.textContent.includes(' + JSON.stringify(failingConfig.model) + '))'), 'restored IPC settings')
+    await evaluate(`[...document.querySelectorAll('.ai-settings button')].find(button => button.textContent.trim() === '测试连接').click()`)
+    await waitUntil(() => evaluate('Boolean(document.querySelector(".ai-settings .el-alert--error")?.textContent.includes(' + JSON.stringify(parameter) + '))'), 'specific IPC parameter ' + parameter)
+    const parameterText = await evaluate('document.querySelector(".ai-settings .el-alert--error").textContent')
+    assert.equal(parameterText.split(parameter).length - 1, 1)
+    compatibleProtocolChecks[parameter] = true
+  }
+  await wait(300)
+  fs.writeFileSync(path.join(outputRoot, 'ai-electron-protocol-settings.png'), (await audit.webContents.capturePage()).toPNG())
+  await evaluate('document.querySelector(".ai-settings").closest(".el-dialog").querySelector(".el-dialog__headerbtn").click()')
+  await mainEvaluate('window.aiApi.saveConfig(' + JSON.stringify({ config: { ...responsesConfig, model: 'fixture-input-unsupported', concurrency: 1 } }) + ')')
+  await evaluate('window.auditApi.ai.start({task:"series",force:true})')
+  const failedInput = await waitUntil(async () => {
+    const state = await evaluate('window.auditApi.ai.getState()')
+    return state.task === 'series' && state.status === 'failed' ? state : null
+  }, 'input parameter task failure')
+  assert.equal(failedInput.error, 'AI_REQUEST_OPTIONS_UNSUPPORTED')
+  assert.deepEqual(failedInput.errorDetail, { requestParameter: 'input' })
+  assert.equal(failedInput.requests, 1)
+  await waitUntil(() => evaluate('Boolean(document.querySelector("[data-ai-task=series] .el-alert--error")?.textContent.includes("input"))'), 'task input parameter in Vue')
+  compatibleProtocolChecks.taskInputError = { error: failedInput.error, detail: failedInput.errorDetail, requests: failedInput.requests }
+  await evaluate('document.querySelector("#tab-dedupe").click()')
+  await mainEvaluate('window.aiApi.saveConfig(' + JSON.stringify({ config }) + ')')
   await evaluate('window.auditApi.ai.verifyCandidates(' + JSON.stringify({ resultIds: [stars.id, unknownInterpretation.id] }) + ')')
   await waitUntil(async () => await evaluate("window.auditApi.getWorkspaceState().then(value=>!value.activeTask && value.channels.dedupe.status==='completed')"), 'candidate local verification')
   const verified = await evaluate("window.auditApi.getReport('dedupe')")
@@ -613,8 +735,7 @@ const run = async () => {
   const traced = traceSnapshot.batches.find(batch => batch.phase === 'normalizing' && batch.attempts?.length)
   assert.ok(traced && traced.savedCount > 0, 'Real AI requests are associated with validated and saved batch results')
   assert.ok(traceSnapshot.run.queueGroups !== undefined, 'Local content verification records its final review queue')
-  await evaluate('document.querySelector(".log-header").click()')
-  await waitUntil(async()=>await evaluate('Boolean(document.querySelector(".ai-trace-panel .el-table__body-wrapper tbody tr")?.getBoundingClientRect().height) && document.querySelector(".el-collapse-item__wrap").getBoundingClientRect().height > 100'),'visible audit batch telemetry list')
+  await waitUntil(async()=>await evaluate('Boolean(document.querySelector(".runtime-log-panel .ai-trace-panel .el-table__body-wrapper tbody tr")?.getBoundingClientRect().height)'),'visible shared-panel batch telemetry list')
   assert.match(await evaluate('document.querySelector(".trace-summary").textContent'),/全库本数/)
   fs.writeFileSync(path.join(outputRoot,'ai-electron-batches.png'),(await audit.webContents.capturePage()).toPNG())
   await evaluate('window.auditApi.aiTrace.open(' + JSON.stringify({runId:autoQueue.runId,batchId:traced.batchId}) + ')')
@@ -690,6 +811,7 @@ const run = async () => {
     return state.status === 'failed' && !workspace.lock?.locked ? state : null
   }, 'validation rejection through real IPC')
   assert.deepEqual(diagnosticState.errorDetail, { reason: 'INVALID_VALUE', path: 'relations[0].relation' })
+  const traceValidation = await inspectTraceValidation(diagnosticState.runId)
   assert.equal(diagnosticState.classificationSucceeded, 0)
   assert.deepEqual(await evaluate("window.auditApi.getReview('dedupe')"), diagnosticReview, 'Rejected AI output preserves review choices')
   await evaluate('document.querySelector("#tab-dedupe").click()')
@@ -718,13 +840,13 @@ const run = async () => {
   assert.ok(!fs.readFileSync(path.join(fixtureRoot, 'setting.json'), 'utf8').includes(secret), 'General settings on disk exclude the credential')
   assert.ok(!fs.readFileSync(path.join(fixtureRoot, 'setting.json'), 'utf8').includes(draftSecret), 'General settings on disk exclude the unsaved credential')
   assert.equal(rendererErrors.length, 0, 'Renderer errors: ' + rendererErrors.join('; '))
-  const terminalLogSummary = inspectTerminalLogs()
+  const runtimeLogSummary = await inspectRuntimeLogs(mainEvaluate)
   fs.writeFileSync(path.join(outputRoot, 'ai-electron-validation.json'), JSON.stringify({ success: true, fixtureRoot, dedupeState, seriesState, discoveryState,
     seriesMembers: moon.members.map(book => book.id), candidateGroupId: candidateGroup.id, encryptedCredential: true,
     preservedReview: true, cancelled: true, reopened: true, diagnosticState, diagnosticText, modelLists, formatErrors, frontendOrigin,
     oauthCalls, oauthLoginAndInference: true, nativeLoginMigration: true, usageQuota: true, reasoningEfforts, publicationEvidence: true,
-    unknownSemanticResult: unknownInterpretation.analysisBooks, localIsolationGate: unknownCandidateGroup.eligible, terminalLogSummary,
-    credentialMutationsBlockedWhileRunning: true, requests: calls, broadcasts: broadcasts.length }, null, 2))
+    unknownSemanticResult: unknownInterpretation.analysisBooks, localIsolationGate: unknownCandidateGroup.eligible, runtimeLogSummary, traceValidation,
+    credentialMutationsBlockedWhileRunning: true, compatibleProtocolChecks, requests: calls, broadcasts: broadcasts.length }, null, 2))
   console.log('ELECTRON_AI_SMOKE_OK')
   closeServers(); app.quit()
 }

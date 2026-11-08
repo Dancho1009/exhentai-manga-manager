@@ -51,6 +51,7 @@ module.exports = async ({ chromium, executablePath, baseUrl, screenshotDir }) =>
         return null
       }
     }
+    window.appApi = { cancelRuntimeTask: operationId => window.ipcRenderer.invoke('runtime:cancel-task', operationId) }
     window.electronFunction = { 'get-zoom-level': () => 0, 'set-zoom-level': () => {}, 'insert-css': () => {} }
     window.aiApi = { getConfig: async () => {
       window.fixtureCalls.push({ channel: 'ai-get-config' })

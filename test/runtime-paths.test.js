@@ -21,6 +21,19 @@ test('storage path resolver accepts the storage root and descendants', async t =
   await assert.rejects(resolveStoragePath(path.parse(storageRoot).root, { storageRoot }), /INVALID_STORAGE_PATH/)
 })
 
+test('desktop and web runtimes expose logs paths below custom storePath and create them', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'manga-runtime-logs-'))
+  t.after(() => fs.rm(root, { recursive: true, force: true }))
+  for (const mode of ['desktop', 'web']) {
+    const storePath = path.join(root, mode, 'store')
+    const runtime = require('../modules/runtime/app_runtime.js').createAppRuntime({ mode, storePath })
+
+    assert.equal(runtime.paths.logsPath, path.join(storePath, 'logs'))
+    await runtime.ensureDirectories()
+    assert.equal((await fs.stat(runtime.paths.logsPath)).isDirectory(), true)
+  }
+})
+
 test('storage path resolver accepts descendants of arbitrary mounted roots', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'manga-mounted-roots-'))
   t.after(() => fs.rm(root, { recursive: true, force: true }))
@@ -85,6 +98,137 @@ test('web runtime reads saved storage paths before creating its models', async t
     assert.equal(runtime.platform.paths.libraryPath, library)
     assert.equal(runtime.platform.paths.metadataPath, path.join(metadata, 'metadata.sqlite'))
     for (const directory of [library, metadata, quarantine]) assert.equal((await fs.stat(directory)).isDirectory(), true)
+  } finally {
+    await runtime.close()
+  }
+})
+
+test('web runtime lists SQLite files from the mapped metadata directory', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'manga-metadata-files-'))
+  t.after(() => fs.rm(root, { recursive: true, force: true }))
+  const dataDir = path.join(root, 'data')
+  const storageRoot = path.join(root, 'storage')
+  const metadata = path.join(storageRoot, 'Metadata')
+  await fs.mkdir(metadata, { recursive: true })
+  await fs.mkdir(dataDir, { recursive: true })
+  await fs.writeFile(path.join(dataDir, 'setting.json'), JSON.stringify({ metadataPath: metadata }))
+  await Promise.all([
+    fs.writeFile(path.join(metadata, 'api_dump.sqlite'), ''),
+    fs.writeFile(path.join(metadata, 'metadata.sqlite'), ''),
+    fs.writeFile(path.join(metadata, 'notes.txt'), ''),
+    fs.mkdir(path.join(metadata, 'nested'))
+  ])
+
+  const { createWebRuntime } = require('../server/runtime.js')
+  const runtime = createWebRuntime({ dataDir, storageRoot, sevenZipPath: path.join(root, 'missing-7z.exe') })
+  await runtime.ready
+  try {
+    assert.deepEqual(await runtime.listMetadataFiles(), {
+      path: metadata,
+      files: [
+        { name: 'api_dump.sqlite', path: path.join(metadata, 'api_dump.sqlite') },
+        { name: 'metadata.sqlite', path: path.join(metadata, 'metadata.sqlite') }
+      ]
+    })
+  } finally {
+    await runtime.close()
+  }
+})
+
+test('web runtime imports a selected SQLite file from the mapped metadata directory', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'manga-metadata-import-'))
+  t.after(() => fs.rm(root, { recursive: true, force: true }))
+  const dataDir = path.join(root, 'data')
+  const storageRoot = path.join(root, 'storage')
+  const metadata = path.join(storageRoot, 'Metadata')
+  const bookPath = path.join(storageRoot, 'Library', 'Book')
+  const sqlitePath = path.join(metadata, 'api_dump.sqlite')
+  await fs.mkdir(bookPath, { recursive: true })
+  await fs.mkdir(dataDir, { recursive: true })
+  await fs.mkdir(metadata, { recursive: true })
+  await fs.writeFile(path.join(dataDir, 'setting.json'), JSON.stringify({ library: path.join(storageRoot, 'Library'), metadataPath: metadata }))
+  await fs.writeFile(path.join(bookPath, '.ehviewer'), 'VERSION2\nFixture title\n123456\nabcdef1234\n')
+
+  const sqlite3 = require('sqlite3')
+  const { open } = require('sqlite')
+  const database = await open({ filename: sqlitePath, driver: sqlite3.Database })
+  await database.exec('CREATE TABLE gallery (gid TEXT, token TEXT, title TEXT, title_jpn TEXT, torrents TEXT, thumb TEXT, language TEXT, filecount INTEGER, rating REAL, posted INTEGER, filesize INTEGER, category TEXT)')
+  await database.run('INSERT INTO gallery(gid, token, title, title_jpn, filecount, rating, posted, filesize, category) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', ['123456', 'abcdef1234', 'Imported title', 'Imported JP', 12, 4.5, 100, 2048, 'Manga'])
+  await database.close()
+
+  const { createWebRuntime } = require('../server/runtime.js')
+  const runtime = createWebRuntime({ dataDir, storageRoot, sevenZipPath: path.join(root, 'missing-7z.exe') })
+  await runtime.ready
+  try {
+    const saved = []
+    runtime.library.saveBook = async patch => { saved.push(patch); return patch }
+    const result = await runtime.importSqlite({
+      sqlitePath,
+      bookList: [{ id: 'book-1', status: 'non-tag', filepath: bookPath, type: 'folder', title: 'local-name', coverHash: 'local-hash' }]
+    })
+    assert.equal(result.status, 'completed')
+    assert.equal(result.matchedCount, 1)
+    assert.equal(saved.length, 1)
+    assert.deepEqual(saved[0], {
+      id: 'book-1', title: 'Imported title', title_jpn: 'Imported JP', filecount: 12, rating: 4.5, posted: 100,
+      filesize: 2048, category: 'Manga', url: 'https://exhentai.org/g/123456/abcdef1234/', status: 'tagged',
+      tags: { language: undefined, parody: undefined, character: undefined, group: undefined, artist: undefined,
+        male: undefined, female: undefined, mixed: undefined, other: undefined, cosplayer: undefined, rest: undefined }
+    })
+  } finally {
+    await runtime.close()
+  }
+})
+
+test('web runtime exports the active metadata database into the mapped metadata directory', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'manga-metadata-export-'))
+  t.after(() => fs.rm(root, { recursive: true, force: true }))
+  const dataDir = path.join(root, 'data')
+  const storageRoot = path.join(root, 'storage')
+  const metadata = path.join(storageRoot, 'Metadata')
+  await fs.mkdir(dataDir, { recursive: true })
+  await fs.mkdir(metadata, { recursive: true })
+  await fs.writeFile(path.join(dataDir, 'setting.json'), JSON.stringify({ metadataPath: metadata }))
+
+  const { createWebRuntime } = require('../server/runtime.js')
+  const runtime = createWebRuntime({ dataDir, storageRoot, sevenZipPath: path.join(root, 'missing-7z.exe') })
+  await runtime.ready
+  try {
+    const result = await runtime.exportMetadata()
+    assert.match(result.name, /^metadata-backup-\d+\.sqlite$/)
+    assert.equal(result.path, path.join(metadata, result.name))
+    assert.equal((await fs.stat(result.path)).isFile(), true)
+  } finally {
+    await runtime.close()
+  }
+})
+
+test('web runtime restores metadata from a selected SQLite file in the mapped directory', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'manga-metadata-restore-'))
+  t.after(() => fs.rm(root, { recursive: true, force: true }))
+  const dataDir = path.join(root, 'data')
+  const storageRoot = path.join(root, 'storage')
+  const metadata = path.join(storageRoot, 'Metadata')
+  const sourcePath = path.join(metadata, 'metadata-backup.sqlite')
+  await fs.mkdir(dataDir, { recursive: true })
+  await fs.mkdir(metadata, { recursive: true })
+  await fs.writeFile(path.join(dataDir, 'setting.json'), JSON.stringify({ metadataPath: metadata }))
+  const sqlite3 = require('sqlite3')
+  const { open } = require('sqlite')
+  const source = await open({ filename: sourcePath, driver: sqlite3.Database })
+  await source.exec('CREATE TABLE restore_marker (value TEXT)')
+  await source.run('INSERT INTO restore_marker(value) VALUES (?)', ['restored'])
+  await source.close()
+
+  const { createWebRuntime } = require('../server/runtime.js')
+  const runtime = createWebRuntime({ dataDir, storageRoot, sevenZipPath: path.join(root, 'missing-7z.exe') })
+  await runtime.ready
+  try {
+    const result = await runtime.importMetadata(sourcePath)
+    assert.deepEqual(result, { status: 'completed', name: 'metadata-backup.sqlite' })
+    const restored = await open({ filename: runtime.metadataPath, driver: sqlite3.Database })
+    assert.deepEqual(await restored.get('SELECT value FROM restore_marker'), { value: 'restored' })
+    await restored.close()
   } finally {
     await runtime.close()
   }

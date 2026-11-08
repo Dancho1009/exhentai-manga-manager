@@ -49,6 +49,62 @@ test('web runtime lists storage directories through the server API', async () =>
   assert.equal(requests[0].credentials, 'same-origin')
 })
 
+test('web runtime lists mapped metadata files through the server API', async () => {
+  const { createWebRuntime } = await loadModule('web.js')
+  const requests = []
+  const api = createWebRuntime({ fetchImpl: async (url, options) => {
+    requests.push({ url, ...options })
+    return { ok: true, status: 200, json: async () => ({ path: '/storage/Metadata', files: [{ name: 'api_dump.sqlite', path: '/storage/Metadata/api_dump.sqlite' }] }) }
+  } })
+  assert.deepEqual(await api.storage.listMetadataFiles(), {
+    path: '/storage/Metadata',
+    files: [{ name: 'api_dump.sqlite', path: '/storage/Metadata/api_dump.sqlite' }]
+  })
+  assert.equal(requests[0].url, '/api/v1/storage/metadata-files')
+  assert.equal(requests[0].method, 'GET')
+})
+
+test('web runtime imports a selected mapped SQLite file through the server API', async () => {
+  const { createWebRuntime } = await loadModule('web.js')
+  const requests = []
+  const api = createWebRuntime({ fetchImpl: async (url, options) => {
+    requests.push({ url, ...options })
+    return { ok: true, status: 200, json: async () => ({ status: 'completed', matchedCount: 1, bookList: [] }) }
+  } })
+  const books = [{ id: 'book-1', status: 'non-tag' }]
+  const sqlitePath = '/storage/Metadata/api_dump.sqlite'
+  assert.deepEqual(await api.importSqlite(books, sqlitePath), { status: 'completed', matchedCount: 1, bookList: [] })
+  assert.equal(requests[0].url, '/api/v1/storage/import-sqlite')
+  assert.equal(requests[0].method, 'POST')
+  assert.deepEqual(JSON.parse(requests[0].body), { bookList: books, sqlitePath })
+})
+
+test('web runtime exports metadata through the mapped storage API', async () => {
+  const { createWebRuntime } = await loadModule('web.js')
+  const requests = []
+  const api = createWebRuntime({ fetchImpl: async (url, options) => {
+    requests.push({ url, ...options })
+    return { ok: true, status: 200, json: async () => ({ name: 'metadata-backup-1.sqlite', path: '/storage/Metadata/metadata-backup-1.sqlite' }) }
+  } })
+  assert.deepEqual(await api.exportDatabase(), { name: 'metadata-backup-1.sqlite', path: '/storage/Metadata/metadata-backup-1.sqlite' })
+  assert.equal(requests[0].url, '/api/v1/storage/export-metadata')
+  assert.equal(requests[0].method, 'POST')
+})
+
+test('web runtime restores metadata from a selected mapped SQLite file through the server API', async () => {
+  const { createWebRuntime } = await loadModule('web.js')
+  const requests = []
+  const api = createWebRuntime({ fetchImpl: async (url, options) => {
+    requests.push({ url, ...options })
+    return { ok: true, status: 200, json: async () => ({ status: 'completed' }) }
+  } })
+  const sqlitePath = '/storage/Metadata/metadata-backup-1.sqlite'
+  assert.deepEqual(await api.importDatabase(sqlitePath), { status: 'completed' })
+  assert.equal(requests[0].url, '/api/v1/storage/import-metadata')
+  assert.equal(requests[0].method, 'POST')
+  assert.deepEqual(JSON.parse(requests[0].body), { sqlitePath })
+})
+
 test('web book detail opens with a short URL and restores navigation ids from same-origin storage', async () => {
   const { createWebRuntime } = await loadModule('web.js')
   const values = new Map()
@@ -129,11 +185,11 @@ test('web SSE shares one connection and releases it when all views unsubscribe',
   const api = createWebRuntime({ EventSourceImpl: Events })
   const states = [], logs = []
   const removeState = api.onState(value => states.push(value))
-  const removeLog = api.onLog(value => logs.push(value))
+  const removeLog = api.onRuntimeLog(value => logs.push(value))
   assert.equal(sources.length, 1)
   assert.equal(sources[0].url, '/api/v1/events')
   sources[0].dispatch('audit:state', { activeTask: 'dedupe' })
-  sources[0].dispatch('audit:log', { message: 'reading' })
+  sources[0].dispatch('runtime:log', { message: 'reading' })
   assert.deepEqual(states, [{ activeTask: 'dedupe' }])
   assert.deepEqual(logs, [{ message: 'reading' }])
   removeState()
@@ -177,7 +233,7 @@ test('desktop adapter preserves preload events and review signatures', async () 
   const { createDesktopRuntime } = await loadModule('desktop.js')
   const calls = []
   let removed = false
-  const api = createDesktopRuntime({ saveReview: (...args) => { calls.push(args); return { saved: true } }, onState: () => () => { removed = true } })
+  const api = createDesktopRuntime({ saveReview: (...args) => { calls.push(args); return { saved: true } }, cancelRuntimeTask: async () => ({ status: 'not-found' }), onState: () => () => { removed = true } })
   const review = { decisions: {} }
   assert.deepEqual(await api.saveReview('dedupe', review), { saved: true })
   assert.deepEqual(calls, [['dedupe', review]])
@@ -193,7 +249,7 @@ test('desktop main-window adapter maps lock-state IPC when audit preload is abse
     removeListener: channel => listeners.delete(channel),
     sendSync: () => '\\'
   }
-  const api = createDesktopRuntime({ ipcRenderer: ipc })
+  const api = createDesktopRuntime({ ipcRenderer: ipc, cancelRuntimeTask: async () => ({ status: 'not-found' }) })
   const states = []
   const unsubscribe = api.onState(value => states.push(value))
   listeners.get('audit:lock-state')({}, { auditRunning: true })
@@ -209,7 +265,7 @@ test('desktop runtime exposes shared library operations through preload IPC', as
     sendSync: channel => channel === 'get-path-sep' ? '\\' : null,
     invoke: async (channel, ...args) => { calls.push([channel, args]); return true }
   }
-  const api = createDesktopRuntime({ ipcRenderer: ipc })
+  const api = createDesktopRuntime({ ipcRenderer: ipc, cancelRuntimeTask: async () => ({ status: 'not-found' }) })
   assert.equal(api.pathSeparator, '\\')
   await api.library.saveBook({ id: 'book-a' })
   await api.library.operation('get-ex-webpage', [{ url: 'https://e-hentai.org/' }])
@@ -228,6 +284,7 @@ test('desktop runtime prefers the explicit app API for main-window actions', asy
   const calls = []
   const api = createDesktopRuntime({
     pathSeparator: '\\',
+    cancelRuntimeTask: async () => ({ status: 'not-found' }),
     loadSetting: () => ({ language: 'zh-CN' }),
     aiTrace: {
       open: request => { calls.push(['aiTrace.open', request]); return { ok: true } }
@@ -269,7 +326,7 @@ test('desktop main-window adapter maps audit bootstrap methods through generic I
     invoke: async (channel, ...args) => { calls.push([channel, args]); return channel === 'load-setting' ? { language: 'zh-CN' } : 'zh-CN' },
     sendSync: () => '\\'
   }
-  const api = createDesktopRuntime({ ipcRenderer: ipc })
+  const api = createDesktopRuntime({ ipcRenderer: ipc, cancelRuntimeTask: async () => ({ status: 'not-found' }) })
   assert.deepEqual(await api.loadSetting(), { language: 'zh-CN' })
   assert.equal(await api.getLocale(), 'zh-CN')
   await api.getWorkspaceState()
@@ -309,10 +366,7 @@ test('web library and recovery requests preserve their server contracts and one 
   const requests = []
   const api = createWebRuntime({ fetchImpl: async (url, options) => {
     requests.push({ url, ...options })
-    return { ok: true, status: 200, json: async () => url.endsWith('/settings') ? { pathSeparator: '\\' }
-      : url.endsWith('/library/tasks/load') ? { jobId: 'library-test' }
-      : url.endsWith('/library/tasks/library-test') ? { status: 'completed', result: [] }
-      : { ok: true } }
+    return { ok: true, status: 200, json: async () => url.endsWith('/settings') ? { pathSeparator: '\\' } : { ok: true } }
   } })
   await api.loadSetting()
   assert.equal(api.pathSeparator, '\\')
@@ -320,60 +374,70 @@ test('web library and recovery requests preserve their server contracts and one 
   await api.library.getReader('book-a')
   await api.library.operation('get-ex-webpage', [{ url: 'https://e-hentai.org/' }])
   await api.pageRecovery.cleanup('recovery-a')
-  assert.equal(requests[1].url, '/api/v1/library/tasks/load')
-  assert.deepEqual(JSON.parse(requests[1].body), { args: [{ scan: true, mode: 'deep' }] })
-  assert.deepEqual(JSON.parse(requests[3].body), { bookId: 'book-a' })
-  assert.deepEqual(JSON.parse(requests[4].body), { args: [{ url: 'https://e-hentai.org/' }] })
-  assert.deepEqual(JSON.parse(requests[5].body), { recoveryId: 'recovery-a' })
-  assert.equal(requests[5].url, '/api/v1/audit/page-recovery/cleanup')
+  assert.equal(requests[1].url, '/api/v1/library/load')
+  assert.deepEqual(JSON.parse(requests[1].body), { scan: true, mode: 'deep' })
+  assert.deepEqual(JSON.parse(requests[2].body), { bookId: 'book-a' })
+  assert.deepEqual(JSON.parse(requests[3].body), { args: [{ url: 'https://e-hentai.org/' }] })
+  assert.deepEqual(JSON.parse(requests[4].body), { recoveryId: 'recovery-a' })
+  assert.equal(requests[4].url, '/api/v1/audit/page-recovery/cleanup')
   assert.equal(new Set(requests.map(request => request.headers['X-Client-Id'])).size, 1)
 })
 
-test('web library load forwards the explicit quick scan mode to the server job', async () => {
+test('web library load forwards the explicit quick scan mode to the direct library operation', async () => {
   const { createWebRuntime } = await loadModule('web.js')
   const requests = []
   const api = createWebRuntime({ fetchImpl: async (url, options) => {
     requests.push({ url, ...options })
-    return { ok: true, status: 200, json: async () => url.endsWith('/library/tasks/load')
-      ? { jobId: 'library-quick' } : url.endsWith('/library/tasks/library-quick')
-        ? { status: 'completed', result: [] } : { ok: true } }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) }
   } })
   await api.library.load({ scan: true, mode: 'quick' })
-  assert.equal(requests[0].url, '/api/v1/library/tasks/load')
-  assert.deepEqual(JSON.parse(requests[0].body), { args: [{ scan: true, mode: 'quick' }] })
+  assert.equal(requests[0].url, '/api/v1/library/load')
+  assert.deepEqual(JSON.parse(requests[0].body), { scan: true, mode: 'quick' })
 })
 
-test('renderer bridge translates server logs, progress, and reader URLs for existing views', async () => {
+test('renderer bridge preserves messages, runtime snapshots, menu actions and reader URLs', async () => {
   const { createRendererBridge } = await loadModule('renderer.js')
   const listeners = {}, operations = []
   const page = { id: 'book-a_1', index: 1, total: 1, filepath: '/api/v1/assets/page', relativePath: '001.jpg', width: 600, height: 900 }
   const thumb = { ...page, thumbId: 'thumb_book-a_1', thumbnailPath: '/api/v1/assets/thumb' }
   const runtime = {
     runtime: 'web', pathSeparator: '/',
+    onRuntimeState: listener => { listeners.state = listener; return () => { delete listeners.state } },
+    setProgressBar: async value => { operations.push(['native-progress', value]) },
     library: {
       onMessage: listener => { listeners.message = listener },
-      onProgress: listener => { listeners.progress = listener },
+      onAction: listener => { listeners.action = listener; return () => { delete listeners.action } },
       getReader: async bookId => { assert.equal(bookId, 'book-a'); return { bookId, images: [page], thumbnails: [thumb] } },
       operation: async (name, args) => { operations.push([name, args]); return true },
       closeReader: async () => true
     }
   }
   const { ipcRenderer } = createRendererBridge({ runtime, browser: { location: { search: '' } } })
-  const messages = [], actions = [], pages = [], thumbnails = []
+  const messages = [], actions = [], states = [], pages = [], thumbnails = []
   ipcRenderer.on('send-message', (_event, value) => messages.push(value))
-  ipcRenderer.on('send-action', (_event, value) => actions.push(value))
+  const removeAction = ipcRenderer.on('send-action', (_event, value) => actions.push(value))
+  const removeState = ipcRenderer.on('runtime:state', (_event, value) => states.push(value))
   ipcRenderer.on('manga-image', (_event, value) => pages.push(value))
   ipcRenderer.on('manga-thumbnail-image', (_event, value) => thumbnails.push(value))
   listeners.message({ at: '2026-10-29', message: 'scan complete' })
-  listeners.progress({ phase: 'scan', completed: 3, total: 10 })
-  listeners.progress({ phase: 'scan', completed: 0, total: 0 })
+  const state = { tasks: [{ operationId: 'import', module: 'library', task: 'import', status: 'running', phase: 'import', completed: 3, total: 10 }] }
+  listeners.state(state)
+  listeners.state({ tasks: [] })
+  listeners.action({ action: 'setting' })
   assert.deepEqual(messages, ['scan complete'])
-  assert.deepEqual(actions, [{ action: 'send-progress', progress: 0.3 }, { action: 'send-progress', progress: 0 }])
+  assert.deepEqual(states, [state, { tasks: [] }])
+  assert.deepEqual(actions, [{ action: 'setting' }], 'Runtime progress never becomes a menu action')
+  await ipcRenderer.invoke('set-progress-bar', 0.3)
+  assert.deepEqual(actions, [{ action: 'setting' }], 'Native progress does not emit a frontend progress alias')
+  removeAction()
+  removeState()
+  assert.equal(listeners.action, undefined)
+  assert.equal(listeners.state, undefined)
   assert.deepEqual(await ipcRenderer.invoke('load-manga-image-list', { id: 'book-a' }), [page])
   assert.deepEqual(pages, [page])
   assert.deepEqual(thumbnails, [thumb])
   await ipcRenderer.invoke('load-tag-translation')
-  assert.deepEqual(operations, [['load-tag-translation', []]])
+  assert.deepEqual(operations, [['native-progress', 0.3], ['load-tag-translation', []]])
 })
 
 test('web book detail renderer restores stored navigation ids without putting them back in the URL', async () => {
@@ -394,4 +458,17 @@ test('web book detail renderer restores stored navigation ids without putting th
   assert.equal(parsed.searchParams.get('bookId'), 'book-c')
   assert.equal(parsed.searchParams.get('navigationContext'), 'context-1')
   assert.equal(parsed.searchParams.has('navigationIds'), false)
+})
+
+test('web runtime sends a runtime task cancel request through the shared API', async () => {
+  const { createWebRuntime } = await loadModule('web.js')
+  const requests = []
+  const api = createWebRuntime({ fetchImpl: async (url, options) => {
+    requests.push({ url, ...options })
+    return { ok: true, status: 200, json: async () => ({ ok: true, data: { status: 'cancelling' } }) }
+  } })
+  assert.deepEqual(await api.cancelRuntimeTask('scan-1'), { status: 'cancelling' })
+  assert.equal(requests[0].url, '/api/v1/runtime/tasks/scan-1/cancel')
+  assert.equal(requests[0].method, 'POST')
+  assert.equal(requests[0].body, undefined)
 })

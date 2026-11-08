@@ -59,7 +59,7 @@ module.exports = async ({ chromium, executablePath, baseUrl, imageDataUrl, scree
         if (type === 'dedupe' && sessionStorage.getItem('hold-dedupe-review')) await new Promise(resolve => { window.releaseReview = resolve })
         return type === 'dedupe' ? review : { reportId: null, actionIds: [] }
       },
-      getLogs: async () => [], onState: () => () => {}, onLog: () => () => {}, pageRecovery: { listLatest: async () => [] },
+      getRuntimeLogs: async () => [], onState: () => () => {}, onRuntimeLog: () => () => {}, getRuntimeState: async () => ({ tasks: [] }), onRuntimeState: () => () => {}, cancelRuntimeTask: async () => ({ status: 'not-found' }), pageRecovery: { listLatest: async () => [] },
       saveReview: async (_type, value) => { if (window.holdNextSave) { window.holdNextSave = false; await new Promise(resolve => { window.releaseSave = resolve }) } if (window.failNextSave) { window.failNextSave = false; throw new Error('fixture save failed') } review = value; sessionStorage.setItem('dedupe-review', JSON.stringify(value)); window.fixtureCalls.push({ type: 'save', value }); return value },
       getDedupeComparison: async request => {
         window.fixtureCalls.push({ type: 'comparison', request })
