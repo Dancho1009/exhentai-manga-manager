@@ -72,3 +72,36 @@ test('SQLite import worker returns source URL data without deriving identity fro
   assert.equal(matched.metadata.title, 'Imported title')
   assert.equal(matched.metadata.url, 'https://exhentai.org/g/123456/abcdef1234/')
 })
+
+test('SQLite import worker accepts cancel before starting the next book and reports actual completion', async t => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'emm-import-worker-cancel-'))
+  const externalPath = path.join(root, 'ehviewer.sqlite')
+  const bookPath = path.join(root, 'Book')
+  await fs.promises.mkdir(bookPath)
+  const database = await open({ filename: externalPath, driver: sqlite3.Database })
+  await database.exec('CREATE TABLE gallery (gid TEXT, token TEXT, title TEXT, title_jpn TEXT, torrents TEXT, thumb TEXT, language TEXT, filecount INTEGER, rating REAL, posted INTEGER, filesize INTEGER, category TEXT)')
+  await database.close()
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true }))
+
+  const worker = new Worker(path.join(__dirname, '..', 'modules', 'import_sqlite_worker.js'), {
+    workerData: {
+      workerId: 0,
+      sqlitePath: externalPath,
+      tempPath: root,
+      sevenZipPath: null,
+      bookList: [1, 2, 3].map(id => ({ id: `book-${id}`, status: 'non-tag', filepath: bookPath, type: 'folder', title: `book-${id}`, coverHash: '' }))
+    }
+  })
+  worker.postMessage({ type: 'cancel' })
+  const done = await new Promise((resolve, reject) => {
+    worker.on('message', message => {
+      if (message.type === 'error') reject(new Error(message.error))
+      if (message.type === 'done') resolve(message)
+    })
+    worker.on('error', reject)
+  })
+
+  assert.equal(done.status, 'cancelled')
+  assert.ok(done.completedCount < 3)
+  assert.equal(typeof done.matchedCount, 'number')
+})

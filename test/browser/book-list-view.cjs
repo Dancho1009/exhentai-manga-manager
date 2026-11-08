@@ -43,6 +43,7 @@ module.exports = async ({ chromium, executablePath, baseUrl, screenshotDir }) =>
         return null
       }
     }
+    window.appApi = { cancelRuntimeTask: operationId => window.ipcRenderer.invoke('runtime:cancel-task', operationId) }
     window.electronFunction = { 'get-zoom-level': () => 0, 'set-zoom-level': () => {}, 'insert-css': () => {} }
   }
   await context.addInitScript(installFixture)
@@ -238,7 +239,7 @@ module.exports = async ({ chromium, executablePath, baseUrl, screenshotDir }) =>
     await switchTo('list')
     assert.equal(await app(vm => vm.auditLocked), true)
     assert.equal(await page.evaluate(() => window.fixtureCalls.filter(call => call.channel === 'save-setting').length), saveCount, 'View switch must not save settings during an audit')
-    assert.equal(await page.locator('button[title="手动扫描"]').isDisabled(), true)
+    assert.equal(await page.locator('button[title="深度扫描"]').isDisabled(), true)
     assert.equal(await row('book-1').locator('.book-list-read-external').isDisabled(), false)
     assert.equal(await row('book-1').locator('.book-list-read-internal').isDisabled(), false)
     const callsBeforeAuditRead = await page.evaluate(() => window.fixtureCalls.filter(call => call.channel === 'open-local-book').length)

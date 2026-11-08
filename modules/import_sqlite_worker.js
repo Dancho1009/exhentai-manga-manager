@@ -12,6 +12,11 @@ const { readEhviewerFile } = require('../fileLoader/ehviewer.js')
 const { readEhviewerBuffer } = require('../fileLoader/ehviewer.js')
 
 const { workerId = 0, sqlitePath, bookList, tempPath, sevenZipPath } = workerData
+let cancelRequested = false
+const onParentMessage = message => {
+  if (message?.type === 'cancel') cancelRequested = true
+}
+parentPort.on('message', onParentMessage)
 
 const spawnPromise = (commmand, argument, timeoutMs = 30 * 1000) => {
   return new Promise((resolve, reject) => {
@@ -208,15 +213,17 @@ const createProgressPoster = (processedCount) => {
   let matchedCount = 0
   let completedCount = 0
   const postThrottledProgress = createProgressPoster(processedCount)
-  const db = await open({
-    filename: sqlitePath,
-    mode: sqlite3.OPEN_READONLY,
-    driver: sqlite3.Database
-  })
+  let db
   let dbClosed = false
 
   try {
+    db = await open({
+      filename: sqlitePath,
+      mode: sqlite3.OPEN_READONLY,
+      driver: sqlite3.Database
+    })
     for (const book of pendingBookList) {
+      if (cancelRequested) break
       try {
         const metadata = await matchBook(db, book)
         if (metadata) {
@@ -237,11 +244,13 @@ const createProgressPoster = (processedCount) => {
     parentPort.postMessage({
       type: 'done',
       workerId,
+      status: cancelRequested ? 'cancelled' : 'completed',
       matchedCount,
-      processedCount
+      completedCount
     })
   } finally {
-    if (!dbClosed) {
+    parentPort.off('message', onParentMessage)
+    if (db && !dbClosed) {
       try {
         await db.close()
       } catch {
