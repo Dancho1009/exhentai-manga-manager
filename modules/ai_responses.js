@@ -1,6 +1,6 @@
 const { StringDecoder } = require('node:string_decoder')
 const { version: appVersion } = require('../package.json')
-const { reasoningEfforts } = require('./ai_provider_capabilities.json')
+const { reasoningEfforts, requestParameters } = require('./ai_provider_capabilities.json')
 const { safeAiLog } = require('./ai_logger.js')
 const { MAX_STREAM_BYTES, responseLimit } = require('./ai_response_limits.js')
 const { normalizeAiJsonText } = require('./ai_json_parser.js')
@@ -42,27 +42,32 @@ const readBoundedBody = async (response, observer) => {
 
 const responseFailure = (body, status) => {
   const code = body?.error?.code ?? body?.response?.error?.code ?? body?.code
-  const parameter = body?.error?.param ?? body?.response?.error?.param
-  const message = body?.error?.message ?? body?.response?.error?.message
-  if ([400, 422].includes(status) && (['reasoning.effort', 'reasoning_effort'].includes(parameter) ||
-    (typeof message === 'string' && /reasoning[._ ]effort/i.test(message) && /unsupported|not supported|invalid|not allowed/i.test(message)))) {
-    return aiError('AI_REASONING_UNSUPPORTED', '当前模型不支持所选思考程度，请选择模型支持的档位。', status)
-  }
+  const declaredParameter = body?.error?.param ?? body?.response?.error?.param ?? body?.param
+  const message = body?.error?.message ?? body?.response?.error?.message ?? body?.message
   if (status === 401 || status === 403 || code === 'invalid_api_key' || code === 'token_expired') {
-    return aiError('AI_AUTH_FAILED', 'ChatGPT 登录已失效或没有调用权限，请重新登录或导入凭据。', status)
+    return aiError('AI_AUTH_FAILED', 'AI 服务鉴权失败，请检查凭据和调用权限。', status)
   }
   if (status === 429 || ['subscription_sharing_usage_limit_exceeded', 'rate_limit_exceeded', 'usage_limit_reached', 'insufficient_quota'].includes(code)) {
-    return aiError('AI_RATE_LIMITED', 'ChatGPT 额度已用完或请求过于频繁，请稍后重试。', status)
+    return aiError('AI_RATE_LIMITED', 'AI 服务额度已用完或请求过于频繁，请稍后重试。', status)
   }
   if (code === 'subscription_sharing_usage_unavailable') {
     return aiError('AI_PLAN_UNAVAILABLE', '当前 ChatGPT 账户暂时无法使用套餐额度，请检查账户权限。', status)
   }
   if (code === 'model_not_found' || code === 'unsupported_model') {
-    return aiError('AI_MODEL_UNAVAILABLE', '当前 ChatGPT 账户无法使用所选模型，请重新获取模型列表。', status)
+    return aiError('AI_MODEL_UNAVAILABLE', 'AI 服务无法使用所选模型，请重新获取模型列表。', status)
+  }
+  const parameter = typeof declaredParameter === 'string'
+    ? (requestParameters.includes(declaredParameter) ? declaredParameter : null)
+    : (typeof message === 'string' && /unsupported|unavailable|unknown|unrecognized|not supported|not available|invalid|not allowed/i.test(message)
+        ? requestParameters.find(field => new RegExp(`\\b${field.replace(/\./g, '\\.')}\\b`, 'i').test(message)) : null)
+  if (parameter) {
+    const errorCode = ['reasoning.effort', 'reasoning_effort'].includes(parameter) ? 'AI_REASONING_UNSUPPORTED'
+      : ['response_format', 'response_format.type', 'text.format'].includes(parameter) ? 'AI_RESPONSE_FORMAT_UNSUPPORTED' : 'AI_REQUEST_OPTIONS_UNSUPPORTED'
+    return Object.assign(aiError(errorCode, `上游拒绝请求参数：${parameter}，请调整对应设置后重试。`, status), { requestParameter: parameter })
   }
   return status
-    ? aiError('AI_HTTP_ERROR', `ChatGPT 请求失败（HTTP ${status}）。`, status)
-    : aiError('AI_RESPONSE_FAILED', 'ChatGPT 未完成本次分析，请稍后重试。')
+    ? aiError('AI_HTTP_ERROR', `AI 服务请求失败（HTTP ${status}）。`, status)
+    : aiError('AI_RESPONSE_FAILED', 'AI 服务未完成本次分析，请稍后重试。')
 }
 
 const parseJsonObject = content => {
@@ -82,21 +87,28 @@ const parseJsonObject = content => {
 }
 
 const completedResult = async (response, deltas, requestedModel, observer) => {
+  if (response?.status === 'failed' || response?.error) throw responseFailure(response)
   if (!response || (response.status && response.status !== 'completed')) {
-    throw aiError('AI_RESPONSE_TRUNCATED', 'ChatGPT 返回内容未完整结束，请缩小本次分析范围后重试。')
+    const reason = response?.incomplete_details?.reason
+    if (reason === 'content_filter') throw aiError('AI_REFUSED', 'AI 服务未完成本次内容分析。')
+    throw Object.assign(aiError('AI_RESPONSE_TRUNCATED', 'AI 服务返回内容未完整结束。'), {
+      truncationReason: reason === 'max_output_tokens' ? 'length' : 'stream_incomplete'
+    })
   }
   const output = Array.isArray(response.output) ? response.output : []
   const content = output.flatMap(item => Array.isArray(item?.content) ? item.content : [])
   if (content.some(item => item?.type === 'refusal')) throw aiError('AI_REFUSED', 'AI 服务未完成本次内容分析。')
   const texts = content.filter(item => item?.type === 'output_text' && typeof item.text === 'string').map(item => item.text)
   const text = texts.length ? texts.join('') : deltas
-  if (!text) throw aiError('AI_INVALID_RESPONSE', 'ChatGPT 未返回可解析的消息内容。')
+  if (!text) throw aiError('AI_INVALID_RESPONSE', 'AI 服务未返回可解析的消息内容。')
   responseLimit('content', Buffer.byteLength(text))
   await observer?.text('content', text, true)
   const usage = {}
   for (const [source, target] of [['input_tokens', 'prompt_tokens'], ['output_tokens', 'completion_tokens'], ['total_tokens', 'total_tokens']]) {
     if (Number.isSafeInteger(response.usage?.[source]) && response.usage[source] >= 0) usage[target] = response.usage[source]
   }
+  const reasoningTokens = response.usage?.output_tokens_details?.reasoning_tokens
+  if (Number.isSafeInteger(reasoningTokens) && reasoningTokens >= 0) usage.completion_tokens_details = { reasoning_tokens: reasoningTokens }
   observer?.usage(usage, response.model)
   const value = parseJsonObject(text)
   await observer?.parsed(value)
@@ -105,7 +117,7 @@ const completedResult = async (response, deltas, requestedModel, observer) => {
 
 const parseResponseStream = async (response, requestedModel, signal, onData, observer) => {
   checkResponseLength(response)
-  if (!response.body) throw aiError('AI_INVALID_RESPONSE', 'ChatGPT 未返回响应流。')
+  if (!response.body) throw aiError('AI_INVALID_RESPONSE', 'AI 服务未返回响应流。')
   const decoder = new StringDecoder('utf8')
   let pending = ''
   let length = 0
@@ -117,7 +129,7 @@ const parseResponseStream = async (response, requestedModel, signal, onData, obs
     if (!data || data === '[DONE]') return null
     let event
     try { event = JSON.parse(data) } catch {
-      throw aiError('AI_INVALID_RESPONSE', 'ChatGPT 返回的响应事件格式无效。')
+      throw aiError('AI_INVALID_RESPONSE', 'AI 服务返回的响应事件格式无效。')
     }
     const type = event?.type || lines.find(line => line.startsWith('event:'))?.slice(6).trim()
     if (type === 'response.output_text.delta' && typeof event.delta === 'string') {
@@ -129,7 +141,7 @@ const parseResponseStream = async (response, requestedModel, signal, onData, obs
     if (['response.reasoning_summary_text.delta', 'response.reasoning_text.delta'].includes(type) && typeof event.delta === 'string') await observer?.text('reasoning', event.delta)
     if (type === 'response.refusal.delta' || type === 'response.refusal.done') throw aiError('AI_REFUSED', 'AI 服务未完成本次内容分析。')
     if (type === 'response.failed' || type === 'error') throw responseFailure(event)
-    if (type === 'response.incomplete') throw aiError('AI_RESPONSE_TRUNCATED', 'ChatGPT 返回内容被截断，请缩小本次分析范围。')
+    if (type === 'response.incomplete') return completedResult({ ...event.response, status: 'incomplete' }, deltas, requestedModel, observer)
     if (type === 'response.completed') { observer?.received(); return completedResult(event.response, deltas, requestedModel, observer) }
     return null
   }
@@ -155,7 +167,7 @@ const parseResponseStream = async (response, requestedModel, signal, onData, obs
     const result = await consume(pending)
     if (result) return result
   }
-  throw aiError('AI_RESPONSE_TRUNCATED', 'ChatGPT 响应流提前结束，请重试。')
+  throw Object.assign(aiError('AI_RESPONSE_TRUNCATED', 'AI 服务响应流提前结束，请重试。'), { truncationReason: 'stream_incomplete' })
 }
 
 const parseChatGptModels = text => {
@@ -295,4 +307,4 @@ const createResponsesTransport = ({ fetchImpl, getOAuthCredential, logger }) => 
   }
 }
 
-module.exports = { SIWC_BASE_URL, CODEX_BASE_URL, createResponsesTransport }
+module.exports = { SIWC_BASE_URL, CODEX_BASE_URL, createResponsesTransport, parseResponseStream, completedResult, responseFailure }

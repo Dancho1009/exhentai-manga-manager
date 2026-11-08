@@ -1,9 +1,13 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
+const fs = require('node:fs/promises')
+const os = require('node:os')
+const path = require('node:path')
 const { Readable } = require('node:stream')
 const { Response } = require('node-fetch')
 const { createAiLogger, safeAiLog } = require('../modules/ai_logger.js')
 const { createAiService } = require('../modules/ai_service.js')
+const { createAppLogger } = require('../modules/app_logger.js')
 
 const response = (value, status = 200, headers = {}) => new Response(Readable.from([typeof value === 'string' ? value : JSON.stringify(value)]), { status, headers })
 const completion = (value = { ok: true }) => ({ model: 'upstream-model-private', choices: [{ message: { content: JSON.stringify(value) }, finish_reason: 'stop' }],
@@ -19,6 +23,39 @@ const collector = () => {
 }
 const streamed = (value = { ok: true }) => `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { status: 'completed', model: 'private-upstream-model',
   output: [{ content: [{ type: 'output_text', text: JSON.stringify(value) }] }], usage: { input_tokens: 9, output_tokens: 4, total_tokens: 13 } } })}\n\n`
+
+test('compatible request logs show actual Chat and Responses params rather than auto or unsent effort', async () => {
+  for (const protocol of ['chat_completions', 'responses']) for (const mode of ['inherit', 'enabled', 'disabled']) {
+    const c = collector()
+    let sent
+    const service = createAiService({ getConfig: () => ({ ...config, compatibleReasoningProtocol: protocol, compatibleThinkingMode: mode,
+      compatibleReasoningEffort: 'high', compatibleOutputTokenField: 'auto', compatibleMaxOutputTokens: 2048 }), logger: c.logger,
+      fetchImpl: async (_url, request) => {
+        sent = JSON.parse(request.body)
+        return response(protocol === 'responses' ? { status: 'completed', output: [{ content: [{ type: 'output_text', text: '{"ok":true}' }] }] } : completion())
+      } })
+    await service.analyze(options)
+    const started = c.records.find(row => row.event === 'request:start')
+    const field = protocol === 'responses' ? 'max_output_tokens' : 'max_completion_tokens'
+    assert.equal(started.reasoningProtocol, protocol)
+    assert.equal(started.thinkingMode, mode)
+    assert.equal(started.reasoningEffort, mode === 'inherit' ? undefined : mode === 'disabled' ? 'none' : 'high')
+    assert.equal(started.outputTokenField, field)
+    assert.equal(started.maxOutputTokens, sent[field])
+  }
+  const c = collector()
+  const service = createAiService({ getConfig: () => config, logger: c.logger, fetchImpl: async () => response(completion()) })
+  await service.analyze(options)
+  const started = c.records.find(row => row.event === 'request:start')
+  assert.equal(started.reasoningEffort, undefined)
+  assert.equal(started.outputTokenField, undefined)
+  assert.equal(started.maxOutputTokens, undefined)
+  for (const requestParameter of require('../modules/ai_provider_capabilities.json').requestParameters) {
+    c.logger('request:finish', { status: 'failed', requestParameter, provider: 'deepseek' })
+    assert.equal(c.records.at(-1).requestParameter, requestParameter)
+    assert.equal(c.records.at(-1).provider, 'deepseek')
+  }
+})
 
 test('AI logger emits only fixed fields and never expands arbitrary objects or terminal controls', () => {
   const c = collector()
@@ -47,6 +84,57 @@ test('injected loggers receive the same safe fields, and sync or async logger fa
     createAiLogger({ write: fail }), createAiLogger({ now: fail }), createAiLogger({ write: async () => { throw new Error('private-async-error') } })]
   for (const logger of loggers) safeAiLog(logger, 'request:start', { bookCount: 1 })
   await new Promise(resolve => setImmediate(resolve))
+})
+
+test('AI terminal summaries use status levels and respect real AppLogger LOG_LEVEL filtering', async t => {
+  const previousLevel = process.env.LOG_LEVEL
+  t.after(() => {
+    if (previousLevel === undefined) delete process.env.LOG_LEVEL
+    else process.env.LOG_LEVEL = previousLevel
+  })
+
+  for (const [level, includedLevels] of [
+    ['info', ['info', 'warn', 'error']],
+    ['warn', ['warn', 'error']],
+    ['error', ['error']]
+  ]) await t.test(`LOG_LEVEL=${level}`, async t => {
+    process.env.LOG_LEVEL = level
+    const storePath = await fs.mkdtemp(path.join(os.tmpdir(), 'manga-ai-logger-level-'))
+    const appLogger = createAppLogger({ storePath, runtime: 'desktop' })
+    t.after(async () => {
+      await appLogger.close()
+      await fs.rm(storePath, { recursive: true, force: true })
+    })
+    const emitted = [], legacy = [], expected = []
+    appLogger.onEntry(record => emitted.push(record))
+    const logger = createAiLogger({ appLogger, write: line => legacy.push(line) })
+
+    for (const [event, sharedEvent] of [['request:finish', 'ai.request.finish'], ['task:finish', 'ai.task.finish']]) {
+      for (const [status, expectedLevel] of [
+        ['failed', 'error'], ['partial', 'warn'], ['limited', 'warn'],
+        ['completed', 'info'], ['cancelled', 'info'], ['cached', 'info'], ['running', 'info'], [undefined, 'info']
+      ]) {
+        logger(event, { runId: 'run-1', task: 'dedupe', status, errorCode: status === 'failed' ? 'AI_RESULT_INVALID' : undefined })
+        if (includedLevels.includes(expectedLevel)) expected.push([sharedEvent, status, expectedLevel])
+      }
+    }
+    for (const [event, sharedEvent, expectedLevel] of [
+      ['request:start', 'ai.request.start', 'info'], ['task:start', 'ai.task.start', 'info'],
+      ['task:progress', 'ai.task.progress', 'info'], ['request:retry', 'ai.request.retry', 'warn']
+    ]) {
+      logger(event, { runId: 'run-1', task: 'dedupe', status: 'failed' })
+      if (includedLevels.includes(expectedLevel)) expected.push([sharedEvent, 'failed', expectedLevel])
+    }
+
+    const records = await appLogger.getRecent(100, { module: 'ai' })
+    assert.deepEqual(records.map(record => [record.event, record.details.status, record.level]), expected)
+    assert.deepEqual(emitted, records)
+    assert.deepEqual((await appLogger.getRecent(100, { module: 'ai', level: 'error' }))
+      .map(record => [record.event, record.details.errorCode]), [
+      ['ai.request.finish', 'AI_RESULT_INVALID'], ['ai.task.finish', 'AI_RESULT_INVALID']
+    ])
+    assert.equal(legacy.length, 20, 'Detailed AI output remains available at every AppLogger threshold')
+  })
 })
 
 test('TPS logging preserves fractional values and real zero but omits missing or invalid speeds', () => {

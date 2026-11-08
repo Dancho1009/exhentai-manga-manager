@@ -57,6 +57,32 @@ test('DeepSeek uses the API-key channel without requesting OAuth state', async (
   assert.equal(result.ready, true)
 })
 
+test('compatible legacy settings load canonically without writes and persist canonical values only on save', async () => {
+  for (const protocol of ['openai', 'deepseek']) {
+    let saved = 0
+    const setting = { ai: { provider: 'compatible', baseUrl: 'https://fixture.invalid/v1', model: 'fixture', compatibleReasoningProtocol: protocol, compatibleOutputTokenField: 'max_tokens' } }
+    const drafts = []
+    const app = createAiApplication({ getSetting: () => setting, persistSetting: async () => { saved++ },
+      credentials: { has: async () => false }, coordinator: { runMutation: async (_name, callback) => callback() },
+      oauth: { getState: () => assert.fail('Compatible API does not use OAuth') },
+      service: { testConnection: async args => { drafts.push(args.config); return { model: args.config.model } }, listModels: async args => { drafts.push(args.config); return { models: ['fixture'] } } } })
+    const loaded = await app.getConfig()
+    assert.equal(loaded.config.compatibleReasoningProtocol, 'chat_completions')
+    assert.equal(setting.ai.compatibleReasoningProtocol, protocol)
+    assert.equal(saved, 0)
+    const draft = { ...loaded.config, model: 'draft-model', compatibleReasoningProtocol: 'responses' }
+    await app.testConnection({ config: draft })
+    await app.listModels({ config: draft })
+    assert.ok(drafts.every(item => item.model === 'draft-model' && item.compatibleReasoningProtocol === 'responses'))
+    assert.equal(saved, 0)
+    const result = await app.saveConfig({ config: { ...loaded.config, compatibleReasoningProtocol: protocol } })
+    assert.equal(saved, 1)
+    assert.equal(result.config.compatibleReasoningProtocol, 'chat_completions')
+    assert.equal(setting.ai.compatibleReasoningProtocol, 'chat_completions')
+    assert.equal(setting.ai.compatibleOutputTokenField, 'max_tokens')
+  }
+})
+
 test('Account login defaults to the Account provider and does not rewrite unchanged settings', async () => {
   const fixture = createFixture({ provider: 'chatgpt-account' })
 

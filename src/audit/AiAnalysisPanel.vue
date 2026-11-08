@@ -98,7 +98,10 @@ const formatError = (error, detail) => {
     const message = t('ai.validation_' + detail.reason)
     return detail.path ? t('ai.validationField', { message, field: detail.path }) : message
   }
-  return code && te('ai.error_' + code) ? t('ai.error_' + code) : raw
+  const parameter = detail?.requestParameter
+  const text = code && te('ai.error_' + code) ? t('ai.error_' + code, { parameter: parameter || '' }) : raw
+  return parameter && ['AI_RESPONSE_FORMAT_UNSUPPORTED', 'AI_REASONING_UNSUPPORTED'].includes(code)
+    ? `${text} ${t('ai.rejectedParameter', { parameter })}` : text
 }
 const relationTitles = (result, relation) => [relation.leftId, relation.rightId].map(id => result.books?.find(book => book.id === id)?.title || result.books?.find(book => book.id === id)?.title_jpn || id).join(' ↔ ')
 const ordinalText = value => value == null ? '' : typeof value === 'object' ? String(value.text ?? value.value ?? (value.start != null ? [value.start, value.end].filter(item => item != null).join('–') : '')) : String(value)

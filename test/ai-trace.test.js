@@ -26,6 +26,35 @@ const fixture = async t => {
   return {folder,store,lines}
 }
 
+test('compatible trace persists actual nested reasoning and resolved output fields with parameter failures', async t => {
+  for (const protocol of ['chat_completions', 'responses']) await t.test(protocol, async t => {
+    const { store } = await fixture(t)
+    let requestBody
+    let reject = false
+    const service = createAiService({ traceStore: store, getConfig: () => ({ ...config, stream: false,
+      compatibleReasoningProtocol: protocol, compatibleThinkingMode: 'enabled', compatibleReasoningEffort: 'high', compatibleMaxOutputTokens: 4096, compatibleOutputTokenField: 'auto' }),
+      fetchImpl: async (_url, request) => {
+        requestBody = JSON.parse(request.body)
+        return response(JSON.stringify(reject ? { error: { param: protocol === 'responses' ? 'text.format' : 'response_format', message: 'unsupported' } }
+          : protocol === 'responses' ? { status: 'completed', output: [{ content: [{ type: 'output_text', text: '{"ok":true}' }] }], usage: { output_tokens: 9, output_tokens_details: { reasoning_tokens: 7 } } }
+          : { choices: [{ finish_reason: 'stop', message: { content: '{"ok":true}' } }], usage: { completion_tokens: 9, completion_tokens_details: { reasoning_tokens: 7 } } }), reject ? 400 : 200)
+      } })
+    await service.analyze(options)
+    const snapshot = await store.snapshot({ runId: 'fixture-run' })
+    const [batch] = snapshot.batches
+    const field = protocol === 'responses' ? 'max_output_tokens' : 'max_completion_tokens'
+    assert.equal(batch.reasoningProtocol, protocol)
+    assert.equal(batch.reasoningEffort, 'high')
+    assert.equal(batch.outputTokenField, field)
+    assert.equal(batch.maxOutputTokens, requestBody[field])
+    assert.equal(batch.attempts[0].usage.completion_tokens_details.reasoning_tokens, 7)
+    reject = true
+    await assert.rejects(service.analyze({ ...options, traceContext: { ...options.traceContext, batchId: 'normalize-error' } }), error => error.code === 'AI_RESPONSE_FORMAT_UNSUPPORTED')
+    const failure = (await store.snapshot({ runId: 'fixture-run' })).batches.find(row => row.batchId === 'normalize-error')
+    assert.equal(failure.attempts[0].requestParameter, protocol === 'responses' ? 'text.format' : 'response_format')
+  })
+})
+
 test('TPS uses per-attempt output usage including reasoning, excludes local validation and survives history reload', async t => {
   const { folder, store, lines } = await fixture(t)
   let clock = Date.parse('2026-10-17T00:00:00Z')

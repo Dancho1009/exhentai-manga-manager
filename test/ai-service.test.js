@@ -36,6 +36,93 @@ const mockService = async (t, handler, overrides = {}) => {
 const analyze = (service, overrides = {}) => service.analyze({ payload: { books: [{ id: 'A', title: 'Example' }] }, systemPrompt: 'Classify the input.', schema, ...overrides })
 const codeIs = code => error => error.code === code && !error.message.includes('private-test-key')
 
+test('compatible Chat canonicalizes legacy protocol values without changing standalone DeepSeek controls', () => {
+  assert.equal(normalizeAiConfig().compatibleReasoningProtocol, 'chat_completions')
+  assert.equal(normalizeAiConfig().compatibleOutputTokenField, 'auto')
+  for (const compatibleReasoningProtocol of ['openai', 'deepseek', 'chat_completions']) {
+    const original = { provider: 'compatible', compatibleReasoningProtocol, compatibleOutputTokenField: 'max_tokens' }
+    const normalized = normalizeAiConfig(original)
+    assert.equal(normalized.compatibleReasoningProtocol, 'chat_completions')
+    assert.equal(normalized.compatibleOutputTokenField, 'max_tokens')
+    assert.equal(original.compatibleReasoningProtocol, compatibleReasoningProtocol)
+  }
+  for (const compatibleReasoningProtocol of ['deepseek', 'openai']) {
+    const current = normalizeAiConfig({ provider: 'deepseek', compatibleReasoningProtocol })
+    assert.equal(current.compatibleReasoningProtocol, compatibleReasoningProtocol)
+    assert.equal(current.compatibleOutputTokenField, 'max_tokens')
+  }
+})
+
+test('compatible Chat omits temperature and uses explicit length overrides or auto', async t => {
+  const target = await mockService(t, (_req, res, record) => {
+    if ('temperature' in record.body) return respond(res, { error: { param: 'temperature', message: 'Unsupported value' } }, 400)
+    respond(res)
+  })
+  for (const [field, expected] of [['auto', 'max_completion_tokens'], ['max_tokens', 'max_tokens'], ['max_completion_tokens', 'max_completion_tokens']]) {
+    await analyze(target.service, { config: { ...target.config, compatibleMaxOutputTokens: 1234, compatibleOutputTokenField: field } })
+    const body = target.requests.at(-1).body
+    assert.equal(body[expected], 1234)
+    assert.equal(Object.keys(body).filter(key => key.startsWith('max_')).length, 1)
+    assert.equal(body.temperature, undefined)
+  }
+  await analyze(target.service)
+  assert.equal(Object.keys(target.requests.at(-1).body).some(key => key.startsWith('max_')), false)
+})
+
+test('compatible Chat URL construction replaces known endpoints and preserves prefix and query', async t => {
+  const target = await mockService(t, (_req, res, record) => record.method === 'GET' ? respond(res, { data: [{ id: 'test-model' }] }) : respond(res))
+  for (const suffix of ['', '/chat/completions/', '/responses']) {
+    const config = { ...target.config, baseUrl: target.config.baseUrl + '/gateway' + suffix + '?route=fixture' }
+    await analyze(target.service, { config })
+    assert.equal(target.requests.at(-1).url, '/v1/gateway/chat/completions?route=fixture')
+    assert.deepEqual(await target.service.listModels({ config }), { models: ['test-model'] })
+    assert.equal(target.requests.at(-1).url, '/v1/gateway/models?route=fixture')
+  }
+})
+
+test('compatible Chat stream options follow stream selection and rejected known params are precise without replay', async t => {
+  for (const stream of [false, true]) {
+    const target = await mockService(t, (_req, res) => respond(res), { stream })
+    await analyze(target.service)
+    assert.deepEqual(target.requests[0].body.stream_options, stream ? { include_usage: true } : undefined)
+  }
+  for (const param of ['temperature', 'reasoning_effort', 'reasoning.effort', 'max_tokens', 'max_completion_tokens', 'max_output_tokens', 'stream_options', 'stream_options.include_usage', 'response_format', 'text.format']) {
+    for (const stream of [false, true]) {
+      const target = await mockService(t, (_req, res) => {
+        const error = { param, message: 'Unsupported parameter with private-test-key' }
+        if (!stream) return respond(res, { error }, 400)
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+        res.end('data: ' + JSON.stringify({ error }) + '\n\n')
+      }, { stream })
+      await assert.rejects(analyze(target.service), error => {
+        assert.equal(error.code, ['response_format', 'text.format'].includes(param) ? 'AI_RESPONSE_FORMAT_UNSUPPORTED' : 'AI_REQUEST_OPTIONS_UNSUPPORTED')
+        assert.equal(error.requestParameter, param)
+        assert.doesNotMatch(error.message, /private/)
+        return true
+      })
+      assert.equal(target.requests.length, 1)
+    }
+  }
+  const messageOnly = await mockService(t, (_req, res) => respond(res, { error: { message: 'Unsupported stream_options.include_usage' } }, 422))
+  await assert.rejects(analyze(messageOnly.service), error => error.requestParameter === 'stream_options.include_usage')
+  const explicit = await mockService(t, (_req, res) => respond(res, { error: { param: 'max_tokens', message: 'unsupported temperature' } }, 400))
+  await assert.rejects(analyze(explicit.service), error => error.requestParameter === 'max_tokens')
+})
+
+test('standalone DeepSeek retains old reasoning protocol and explicit output settings', async t => {
+  const target = await mockService(t, (_req, res) => respond(res))
+  const service = createAiService({ getApiKey: () => '', fetchImpl: (_url, options) => require('node-fetch')(target.config.baseUrl, options) })
+  for (const protocol of ['deepseek', 'openai']) {
+    await analyze(service, { config: { ...target.config, provider: 'deepseek', deepseekModel: 'deepseek-chat', compatibleReasoningProtocol: protocol, compatibleThinkingMode: 'enabled', compatibleReasoningEffort: protocol === 'openai' ? 'medium' : 'low', compatibleMaxOutputTokens: 4096, compatibleOutputTokenField: 'max_tokens' } })
+    const body = target.requests.at(-1).body
+    assert.equal(body.temperature, 0)
+    assert.equal(body.max_tokens, 4096)
+    assert.equal(body.response_format.type, 'json_object')
+    assert.equal(body.reasoning_effort, protocol === 'openai' ? 'medium' : 'low')
+    assert.deepEqual(body.thinking, protocol === 'deepseek' ? { type: 'enabled' } : undefined)
+  }
+})
+
 test('compatible controls are opt-in, use the selected protocol, and reach connection tests too', async t => {
   const target = await mockService(t, (_req, res) => respond(res))
   await analyze(target.service)
@@ -44,12 +131,12 @@ test('compatible controls are opt-in, use the selected protocol, and reach conne
   assert.equal(target.requests[0].body.max_tokens, undefined)
   Object.assign(target.config, { compatibleThinkingMode:'disabled', compatibleMaxOutputTokens:32768 })
   await target.service.testConnection()
-  assert.deepEqual(target.requests[1].body.thinking, {type:'disabled'})
-  assert.equal(target.requests[1].body.max_tokens, 32768)
-  assert.equal(target.requests[1].body.reasoning_effort, undefined)
+  assert.equal(target.requests[1].body.thinking, undefined)
+  assert.equal(target.requests[1].body.max_completion_tokens, 32768)
+  assert.equal(target.requests[1].body.reasoning_effort, 'none')
   Object.assign(target.config, { compatibleThinkingMode:'enabled', compatibleReasoningEffort:'low' })
   await analyze(target.service)
-  assert.deepEqual(target.requests[2].body.thinking, {type:'enabled'})
+  assert.equal(target.requests[2].body.thinking, undefined)
   assert.equal(target.requests[2].body.reasoning_effort, 'low')
   Object.assign(target.config, { compatibleReasoningProtocol:'openai', compatibleThinkingMode:'disabled', compatibleOutputTokenField:'max_completion_tokens' })
   await analyze(target.service)
@@ -73,8 +160,8 @@ test('compatible output lengths are user-controlled and unsupported controls are
   const streamed = await mockService(t, (_req,res)=>{res.writeHead(200,{'Content-Type':'text/event-stream'});res.end('data: {"error":{"message":"unsupported max_tokens","param":"max_tokens"}}\n\n')}, {stream:true,compatibleMaxOutputTokens:32768})
   await assert.rejects(analyze(streamed.service),error=>error.code==='AI_REQUEST_OPTIONS_UNSUPPORTED'&&error.requestParameter==='max_tokens')
   assert.equal(streamed.requests.length,1)
-  assert.deepEqual(target.requests[0].body.thinking,{type:'disabled'})
-  Object.assign(target.config,{compatibleThinkingMode:'enabled',compatibleReasoningEffort:'medium'})
+  assert.equal(target.requests[0].body.thinking,undefined)
+  Object.assign(target.config,{provider:'deepseek',compatibleReasoningProtocol:'deepseek',compatibleThinkingMode:'enabled',compatibleReasoningEffort:'medium'})
   await assert.rejects(analyze(target.service),codeIs('AI_REASONING_UNSUPPORTED'))
   assert.equal(target.requests.length,1)
 })
@@ -147,10 +234,10 @@ test('DeepSeek channel uses the official chat completions endpoint and JSON obje
   assert.equal(target.requests[0].headers.authorization, 'Bearer private-test-key')
 })
 
-test('AI selects JSON object mode only for exact known provider hosts', () => {
+test('compatible API never overrides the user response mode based on the host', () => {
   for (const baseUrl of ['https://api.deepseek.com/', 'https://api.deepseek.com/v1', 'https://api.deepseek.com/v1/chat/completions', ' https://API.DEEPSEEK.COM:443/v1 ']) {
     const config = { baseUrl, responseMode: 'json_schema' }
-    assert.equal(normalizeAiConfig(config).responseMode, 'json_object')
+    assert.equal(normalizeAiConfig(config).responseMode, 'json_schema')
     assert.equal(config.responseMode, 'json_schema', 'normalization must not mutate the caller config')
   }
   for (const baseUrl of ['https://api.deepseek.com.example.com/v1', 'https://proxy.api.deepseek.com/v1', 'https://example.com/api.deepseek.com', 'https://example.com/?provider=api.deepseek.com', 'http://localhost:1234/v1', 'not a url', '']) {
@@ -166,7 +253,7 @@ test('AI DeepSeek connection and analysis use supported JSON mode with the full 
       respond(res, { error: { message: 'This response_format type is unavailable now (request_id:private-request-id)' } }, 400)
     } else respond(res)
   })
-  const config = { ...target.config, enabled: false, baseUrl: 'https://api.deepseek.com/', model: 'deepseek-flash', responseMode: 'json_schema' }
+  const config = { ...target.config, enabled: false, provider: 'deepseek', deepseekModel: 'deepseek-flash', baseUrl: 'https://api.deepseek.com/', model: 'deepseek-flash', responseMode: 'json_schema' }
   const upstreamUrls = []
   const service = createAiService({ getConfig: () => config, getApiKey: () => 'private-test-key', fetchImpl: (url, options) => {
     upstreamUrls.push(url)
@@ -176,7 +263,7 @@ test('AI DeepSeek connection and analysis use supported JSON mode with the full 
   } })
   assert.deepEqual((await service.testConnection()).value, { ok: true })
   assert.deepEqual((await analyze(service, { config: { ...config, enabled: true, baseUrl: 'https://api.deepseek.com/v1/chat/completions' } })).value, { ok: true })
-  assert.deepEqual(upstreamUrls, ['https://api.deepseek.com/chat/completions', 'https://api.deepseek.com/v1/chat/completions'])
+  assert.deepEqual(upstreamUrls, ['https://api.deepseek.com/chat/completions', 'https://api.deepseek.com/chat/completions'])
   assert.equal(target.requests.length, 2)
   assert.ok(target.requests.every(request => request.body.response_format.type === 'json_object'))
   assert.ok(target.requests.every(request => request.body.response_format.json_schema === undefined))
@@ -413,7 +500,8 @@ test('AI identifies unsupported response formats without exposing upstream detai
     await assert.rejects(service.testConnection(), error => {
       assert.equal(error.code, 'AI_RESPONSE_FORMAT_UNSUPPORTED')
       assert.equal(error.status, status)
-      assert.equal(error.message, 'AI 服务不支持当前输出格式，请在设置中选择 JSON 对象模式后重试。')
+      assert.equal(error.requestParameter, errorBody.param || 'response_format')
+      assert.match(error.message, /response_format/)
       assert.doesNotMatch(JSON.stringify(error), /private-test-key|private-request-id/)
       return true
     })
@@ -424,7 +512,6 @@ test('AI identifies unsupported response formats without exposing upstream detai
 
 test('AI does not misclassify other HTTP errors as unsupported response formats', async t => {
   const cases = [
-    [400, { error: { message: 'Unsupported temperature', param: 'temperature' } }],
     [422, { error: { message: 'Invalid response_format JSON schema' } }],
     [400, { error: { message: 'The model is unavailable', param: 'model' } }],
     [500, { error: { message: 'This response_format type is unavailable now' } }],

@@ -1,7 +1,7 @@
 const nodeFetch = require('node-fetch')
 const { StringDecoder } = require('node:string_decoder')
-const { jsonObjectOnlyHosts, reasoningEfforts, compatibleReasoningEfforts } = require('./ai_provider_capabilities.json')
-const { SIWC_BASE_URL, createResponsesTransport } = require('./ai_responses.js')
+const { reasoningEfforts, compatibleReasoningEfforts, requestParameters } = require('./ai_provider_capabilities.json')
+const { SIWC_BASE_URL, createResponsesTransport, parseResponseStream, completedResult, responseFailure } = require('./ai_responses.js')
 const { createAiLogger, safeAiLog } = require('./ai_logger.js')
 const { MAX_STREAM_BYTES, responseLimit } = require('./ai_response_limits.js')
 const { normalizeAiJsonText } = require('./ai_json_parser.js')
@@ -17,10 +17,10 @@ const DEFAULT_AI_CONFIG = Object.freeze({
   chatgptJsonModel: '',
   chatgptAccountModel: '',
   reasoningEffort: 'medium',
-  compatibleReasoningProtocol: 'deepseek',
+  compatibleReasoningProtocol: 'chat_completions',
   compatibleThinkingMode: 'inherit',
   compatibleReasoningEffort: 'low',
-  compatibleOutputTokenField: 'max_tokens',
+  compatibleOutputTokenField: 'auto',
   compatibleMaxOutputTokens: null,
   chatgptJsonReasoningEffort: 'medium',
   chatgptAccountReasoningEffort: 'medium',
@@ -51,10 +51,8 @@ const boundedInteger = (value, fallback, min, max) => {
 const normalizeAiConfig = value => {
   const source = value && typeof value === 'object' ? value : {}
   const baseUrl = typeof source.baseUrl === 'string' ? source.baseUrl.trim() : ''
-  let responseMode = source.responseMode === 'json_object' ? 'json_object' : 'json_schema'
-  try {
-    if (jsonObjectOnlyHosts.includes(new URL(baseUrl).hostname)) responseMode = 'json_object'
-  } catch {}
+  const provider = ['deepseek', 'chatgpt-json', 'chatgpt-account'].includes(source.provider) ? source.provider : 'compatible'
+  const responseMode = source.responseMode === 'json_object' ? 'json_object' : 'json_schema'
   const outputValue = source.compatibleMaxOutputTokens
   const maxOutputTokens = outputValue == null || outputValue === '' ? null : Number(outputValue)
   if (maxOutputTokens !== null && (!Number.isSafeInteger(maxOutputTokens) || maxOutputTokens < 1)) {
@@ -62,17 +60,20 @@ const normalizeAiConfig = value => {
   }
   return {
     enabled: source.enabled === true,
-    provider: ['deepseek', 'chatgpt-json', 'chatgpt-account'].includes(source.provider) ? source.provider : 'compatible',
+    provider,
     baseUrl,
     model: typeof source.model === 'string' ? source.model.trim() : '',
     deepseekModel: typeof source.deepseekModel === 'string' ? source.deepseekModel.trim() : '',
     chatgptJsonModel: typeof source.chatgptJsonModel === 'string' ? source.chatgptJsonModel.trim() : '',
     chatgptAccountModel: typeof source.chatgptAccountModel === 'string' ? source.chatgptAccountModel.trim() : '',
     reasoningEffort: reasoningEfforts.includes(source.reasoningEffort) ? source.reasoningEffort : 'medium',
-    compatibleReasoningProtocol: Object.hasOwn(compatibleReasoningEfforts, source.compatibleReasoningProtocol) ? source.compatibleReasoningProtocol : 'deepseek',
+    compatibleReasoningProtocol: provider === 'compatible'
+      ? (source.compatibleReasoningProtocol === 'responses' ? 'responses' : 'chat_completions')
+      : (['deepseek', 'openai'].includes(source.compatibleReasoningProtocol) ? source.compatibleReasoningProtocol : 'deepseek'),
     compatibleThinkingMode: ['enabled', 'disabled'].includes(source.compatibleThinkingMode) ? source.compatibleThinkingMode : 'inherit',
     compatibleReasoningEffort: ['minimal', ...reasoningEfforts].includes(source.compatibleReasoningEffort) ? source.compatibleReasoningEffort : 'low',
-    compatibleOutputTokenField: source.compatibleOutputTokenField === 'max_completion_tokens' ? 'max_completion_tokens' : 'max_tokens',
+    compatibleOutputTokenField: ['max_tokens', 'max_completion_tokens'].includes(source.compatibleOutputTokenField)
+      ? source.compatibleOutputTokenField : (provider === 'compatible' ? 'auto' : 'max_tokens'),
     compatibleMaxOutputTokens: maxOutputTokens,
     chatgptJsonReasoningEffort: reasoningEfforts.includes(source.chatgptJsonReasoningEffort) ? source.chatgptJsonReasoningEffort : 'medium',
     chatgptAccountReasoningEffort: reasoningEfforts.includes(source.chatgptAccountReasoningEffort) ? source.chatgptAccountReasoningEffort : 'medium',
@@ -88,15 +89,19 @@ const normalizeAiConfig = value => {
 
 const buildCompatibleRequestOptions = current => {
   const options = {}
+  const useResponses = current.provider === 'compatible' && current.compatibleReasoningProtocol === 'responses'
   if (current.compatibleThinkingMode !== 'inherit') {
     const enabled = current.compatibleThinkingMode === 'enabled'
     if (enabled && !compatibleReasoningEfforts[current.compatibleReasoningProtocol]?.includes(current.compatibleReasoningEffort)) {
       throw aiError('AI_REASONING_UNSUPPORTED', '所选思考协议不支持这个思考等级，请修改设置。')
     }
-    if (current.compatibleReasoningProtocol === 'deepseek') options.thinking = { type: current.compatibleThinkingMode }
-    if (enabled || current.compatibleReasoningProtocol === 'openai') options.reasoning_effort = enabled ? current.compatibleReasoningEffort : 'none'
+    if (useResponses) options.reasoning = { effort: enabled ? current.compatibleReasoningEffort : 'none' }
+    else {
+      if (current.provider !== 'compatible' && current.compatibleReasoningProtocol === 'deepseek') options.thinking = { type: current.compatibleThinkingMode }
+      if (current.provider === 'compatible' || enabled || current.compatibleReasoningProtocol === 'openai') options.reasoning_effort = enabled ? current.compatibleReasoningEffort : 'none'
+    }
   }
-  if (current.compatibleMaxOutputTokens !== null) options[current.compatibleOutputTokenField] = current.compatibleMaxOutputTokens
+  if (current.compatibleMaxOutputTokens !== null) options[useResponses ? 'max_output_tokens' : current.compatibleOutputTokenField === 'auto' ? 'max_completion_tokens' : current.compatibleOutputTokenField] = current.compatibleMaxOutputTokens
   return options
 }
 
@@ -118,7 +123,7 @@ const resolveAiConfig = value => {
   }
 }
 
-const completionUrl = baseUrl => {
+const apiUrl = (baseUrl, endpoint) => {
   let url
   try { url = new URL(baseUrl) } catch {
     throw aiError('AI_INVALID_URL', '请填写有效的 AI 服务地址。')
@@ -126,8 +131,8 @@ const completionUrl = baseUrl => {
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.hash) {
     throw aiError('AI_INVALID_URL', 'AI 服务地址必须使用 HTTP 或 HTTPS，且不能包含账号、密码或锚点。')
   }
-  const pathname = url.pathname.replace(/\/+$/, '')
-  url.pathname = pathname.endsWith('/chat/completions') ? pathname : `${pathname}/chat/completions`
+  const pathname = url.pathname.replace(/\/+$/, '').replace(/\/(?:chat\/completions|responses)$/, '')
+  url.pathname = `${pathname}/${endpoint}`
   return url.toString()
 }
 
@@ -178,8 +183,8 @@ const parseCompletion = async (text, requestedModel, observer, streamed = false)
     throw aiError('AI_INVALID_RESPONSE', 'AI 服务返回的响应不是有效 JSON。')
   }
   observer?.usage(body?.usage, body?.model)
-  const rejectedOption = body?.error && rejectedRequestOption(text)
-  if (rejectedOption) throw Object.assign(aiError('AI_REQUEST_OPTIONS_UNSUPPORTED', `上游拒绝请求参数：${rejectedOption}，请调整思考协议或输出长度设置。`), { requestParameter: rejectedOption })
+  const parameterError = body?.error && requestOptionError(text)
+  if (parameterError) throw parameterError
   const choice = body?.choices?.[0]
   const content = choice?.message?.content
   if (!streamed && typeof content === 'string') {
@@ -230,8 +235,8 @@ const parseCompletionStream = async (response, requestedModel, signal, onData, o
     let chunk
     try { chunk = JSON.parse(data) } catch { throw aiError('AI_INVALID_RESPONSE', 'AI 返回的响应事件格式无效。') }
     if (chunk?.error) {
-      const rejectedOption = rejectedRequestOption(data)
-      if (rejectedOption) throw Object.assign(aiError('AI_REQUEST_OPTIONS_UNSUPPORTED', `上游拒绝请求参数：${rejectedOption}，请调整思考协议或输出长度设置。`), { requestParameter: rejectedOption })
+      const parameterError = requestOptionError(data)
+      if (parameterError) throw parameterError
       throw aiError('AI_RESPONSE_FAILED', 'AI 服务未完成本次分析。')
     }
     if (typeof chunk?.model === 'string') model = chunk.model
@@ -289,23 +294,20 @@ const parseModelList = text => {
   return { models: [...new Set(models)].sort() }
 }
 
-const isResponseFormatUnsupported = text => {
-  let error
-  try { error = JSON.parse(text)?.error } catch { return false }
-  const message = typeof error?.message === 'string' ? error.message : ''
-  const parameter = typeof error?.param === 'string' ? error.param : ''
-  return /\bresponse_format\b/i.test(`${parameter} ${message}`) &&
-    /\b(?:unsupported|unavailable|not supported|not available)\b/i.test(message)
-}
-
 const rejectedRequestOption = text => {
   let error
   try { error = JSON.parse(text)?.error } catch { return null }
-  const fields = ['thinking', 'reasoning_effort', 'max_completion_tokens', 'max_tokens']
-  if (fields.includes(error?.param)) return error.param
+  if (typeof error?.param === 'string') return requestParameters.includes(error.param) ? error.param : null
   const message = typeof error?.message === 'string' ? error.message : ''
-  if (!/unsupported|unknown|unrecognized|not supported|invalid parameter/i.test(message)) return null
-  return fields.find(field => new RegExp(`\\b${field}\\b`, 'i').test(message)) || null
+  if (!/unsupported|unavailable|unknown|unrecognized|not supported|not available|invalid parameter/i.test(message)) return null
+  return requestParameters.find(field => new RegExp(`\\b${field.replace(/\./g, '\\.')}\\b`, 'i').test(message)) || null
+}
+
+const requestOptionError = (text, status) => {
+  const parameter = rejectedRequestOption(text)
+  if (!parameter) return null
+  const code = ['response_format', 'response_format.type', 'text.format'].includes(parameter) ? 'AI_RESPONSE_FORMAT_UNSUPPORTED' : 'AI_REQUEST_OPTIONS_UNSUPPORTED'
+  return Object.assign(aiError(code, `上游拒绝请求参数：${parameter}，请调整对应设置后重试。`, status), { requestParameter: parameter })
 }
 
 const createAiService = ({ getConfig = () => DEFAULT_AI_CONFIG, getApiKey = () => '', getOAuthCredential = async () => null, fetchImpl = nodeFetch,
@@ -326,9 +328,10 @@ const createAiService = ({ getConfig = () => DEFAULT_AI_CONFIG, getApiKey = () =
         ...(isApiProvider(current.provider) ? {} : { reasoningEffort: current.reasoningEffort }) })
       if (isApiProvider(current.provider) && task !== 'models') {
         const options = buildCompatibleRequestOptions(current)
+        const outputTokenField = ['max_tokens', 'max_completion_tokens', 'max_output_tokens'].find(field => Object.hasOwn(options, field))
         Object.assign(trace.details, { reasoningProtocol: current.compatibleReasoningProtocol,
-          thinkingMode: current.compatibleThinkingMode, reasoningEffort: options.reasoning_effort,
-          maxOutputTokens: current.compatibleMaxOutputTokens, outputTokenField: current.compatibleOutputTokenField })
+          thinkingMode: current.compatibleThinkingMode, reasoningEffort: options.reasoning_effort ?? options.reasoning?.effort,
+          maxOutputTokens: outputTokenField ? options[outputTokenField] : null, outputTokenField })
       }
       trace.observer = traceStore?.createRequest(trace.details, requestId)
       safeAiLog(logger, 'request:start', trace.details)
@@ -402,11 +405,13 @@ const createAiService = ({ getConfig = () => DEFAULT_AI_CONFIG, getApiKey = () =
           }
           if ([401, 403].includes(response.status)) throw aiError('AI_AUTH_FAILED', 'AI 服务鉴权失败，请检查 API Key 和权限。', response.status)
           if (response.status === 429) throw aiError('AI_RATE_LIMITED', 'AI 服务请求过于频繁，请稍后重试。', response.status)
-          if ([400, 422].includes(response.status) && isResponseFormatUnsupported(text)) {
-            throw aiError('AI_RESPONSE_FORMAT_UNSUPPORTED', 'AI 服务不支持当前输出格式，请在设置中选择 JSON 对象模式后重试。', response.status)
+          if (current.provider === 'compatible' && current.compatibleReasoningProtocol === 'responses') {
+            let errorBody
+            try { errorBody = JSON.parse(text) } catch {}
+            throw responseFailure(errorBody, response.status)
           }
-          const rejectedOption = [400, 422].includes(response.status) && rejectedRequestOption(text)
-          if (rejectedOption) throw Object.assign(aiError('AI_REQUEST_OPTIONS_UNSUPPORTED', `上游拒绝请求参数：${rejectedOption}，请调整思考协议或输出长度设置。`, response.status), { requestParameter: rejectedOption })
+          const parameterError = [400, 422].includes(response.status) && requestOptionError(text, response.status)
+          if (parameterError) throw parameterError
           throw aiError('AI_HTTP_ERROR', `AI 服务请求失败（HTTP ${response.status}）。`, response.status)
         }
         return text
@@ -426,7 +431,8 @@ const createAiService = ({ getConfig = () => DEFAULT_AI_CONFIG, getApiKey = () =
 
   const request = async ({ payload, systemPrompt, schema, signal, apiKey }, allowDisabled, current, trace) => {
     if (!allowDisabled && !current.enabled) throw aiError('AI_DISABLED', '请先在设置中启用 AI 辅助判断。')
-    const url = isApiProvider(current.provider) ? completionUrl(current.baseUrl) : null
+    const useResponses = current.provider === 'compatible' && current.compatibleReasoningProtocol === 'responses'
+    const url = isApiProvider(current.provider) ? apiUrl(current.baseUrl, useResponses ? 'responses' : 'chat/completions') : null
     if (!current.model) throw aiError('AI_MODEL_REQUIRED', '请填写 AI 模型名称。')
     if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
       throw aiError('AI_SCHEMA_REQUIRED', '本次分析缺少 JSON 结果格式定义。')
@@ -436,12 +442,23 @@ const createAiService = ({ getConfig = () => DEFAULT_AI_CONFIG, getApiKey = () =
     try {
       const systemContent = `${String(systemPrompt || '')}\nReturn one JSON object only.` +
         (current.responseMode === 'json_object' ? `\nThe result must follow this JSON schema exactly:\n${JSON.stringify(schema)}` : '')
-      body = JSON.stringify({
+      body = JSON.stringify(useResponses ? {
+        model: current.model,
+        ...buildCompatibleRequestOptions(current),
+        input: [
+          { role: 'system', content: [{ type: 'input_text', text: systemContent }] },
+          { role: 'user', content: [{ type: 'input_text', text: JSON.stringify(payload) }] }
+        ],
+        text: { format: current.responseMode === 'json_schema'
+          ? { type: 'json_schema', name: 'audit_relation', strict: true, schema } : { type: 'json_object' } },
+        store: false,
+        stream: current.stream
+      } : {
         model: current.model,
         ...buildCompatibleRequestOptions(current),
         stream: current.stream,
         ...(current.stream ? { stream_options: { include_usage: true } } : {}),
-        temperature: 0,
+        ...(current.provider === 'deepseek' ? { temperature: 0 } : {}),
         response_format: current.responseMode === 'json_schema'
           ? { type: 'json_schema', json_schema: { name: 'audit_relation', strict: true, schema } }
           : { type: 'json_object' },
@@ -456,6 +473,16 @@ const createAiService = ({ getConfig = () => DEFAULT_AI_CONFIG, getApiKey = () =
     if (Buffer.byteLength(body, 'utf8') > MAX_REQUEST_BYTES) {
       throw aiError('AI_INPUT_TOO_LARGE', 'AI 请求内容超过 128 KiB 限制，请缩小本次分析范围。')
     }
+    if (useResponses) return fetchText({ url, method: 'POST', body, signal, current, apiKey, trace,
+      readResponse: async (response, requestSignal, onData, observer) => {
+        if (current.stream && !response.headers.get('content-type')?.includes('application/json')) {
+          return parseResponseStream(response, current.model, requestSignal, onData, observer)
+        }
+        const text = await readBoundedBody(response, requestSignal, onData, observer)
+        let completed
+        try { completed = JSON.parse(text) } catch { throw aiError('AI_INVALID_RESPONSE', 'AI 服务返回的响应不是有效 JSON。') }
+        return completedResult(completed, '', current.model, observer)
+      } })
     if (current.stream) return fetchText({ url, method: 'POST', body, signal, current, apiKey, trace,
       readResponse: (response, requestSignal, onData, observer) => parseCompletionStream(response, current.model, requestSignal, onData, observer) })
     return parseCompletion(await fetchText({ url, method: 'POST', body, signal, current, apiKey, trace }), current.model, trace?.observer)
@@ -467,10 +494,9 @@ const createAiService = ({ getConfig = () => DEFAULT_AI_CONFIG, getApiKey = () =
     listModels: (options = {}) => loggedRequest('models', options, async (current, trace) => {
       const { apiKey, signal } = options
       if (!isApiProvider(current.provider)) return responses.listModels({ current, signal, trace })
-      const url = new URL(completionUrl(current.baseUrl))
-      url.pathname = url.pathname.replace(/\/chat\/completions$/, '/models')
+      const url = apiUrl(current.baseUrl, 'models')
       const key = typeof apiKey === 'string' && apiKey.trim() ? apiKey : undefined
-      return parseModelList(await fetchText({ url: url.toString(), method: 'GET', signal, current, apiKey: key, trace,
+      return parseModelList(await fetchText({ url, method: 'GET', signal, current, apiKey: key, trace,
         readResponse: (response, requestSignal, onData, observer) => readBoundedBody(response, requestSignal, onData, observer, 'content') }))
     }),
     testConnection: (options = {}) => loggedRequest('connection', options, async (current, trace) => {

@@ -34,6 +34,155 @@ const fixture = (handler, options = {}) => {
   return { service, requests, authCalls }
 }
 
+const apiConfig = { enabled: true, provider: 'compatible', baseUrl: 'https://gateway.invalid/prefix/v1/chat/completions?route=test', model: 'api-model',
+  compatibleReasoningProtocol: 'responses', compatibleOutputTokenField: 'auto' }
+const completedBody = (extra = {}) => ({ status: 'completed', model: 'actual-api-model',
+  output: [{ type: 'message', content: [{ type: 'output_text', text: '{"ok":true}' }] }],
+  usage: { input_tokens: 7, output_tokens: 11, total_tokens: 18, output_tokens_details: { reasoning_tokens: 8 } }, ...extra })
+const apiFixture = (handler, overrides = {}) => {
+  const requests = []
+  const current = { ...apiConfig, ...overrides }
+  const service = createAiService({ getConfig: () => current, getApiKey: () => 'private-api-key',
+    getOAuthCredential: () => assert.fail('API-key Responses must not use OAuth'),
+    fetchImpl: async (url, options) => {
+      const record = { url, ...options, body: options.body ? JSON.parse(options.body) : undefined }
+      requests.push(record)
+      return handler(record, requests.length)
+    } })
+  return { service, requests, config: current }
+}
+
+test('API-key Responses JSON input succeeds when the upstream checks input messages for JSON instructions', async () => {
+  for (const stream of [false, true]) {
+    const target = apiFixture(record => {
+      const hasJsonInstruction = record.body.input.some(message => message.content.some(part => /json/i.test(part.text)))
+      if (!hasJsonInstruction) return response(JSON.stringify({ error: { param: 'input', code: null,
+        message: "Response input messages must contain the word 'json' in some form to use 'text.format' of type 'json_object'." } }), 400)
+      return response(stream ? event('response.completed', { response: completedBody() }) : JSON.stringify(completedBody()))
+    }, { stream, responseMode: 'json_object' })
+    assert.deepEqual((await target.service.testConnection()).value, { ok: true })
+    assert.equal(target.requests.length, 1)
+  }
+})
+
+test('API-key Responses uses the selected endpoint and nonstored request for all thinking and format modes', async () => {
+  for (const stream of [false, true]) for (const responseMode of ['json_object', 'json_schema']) for (const mode of ['inherit', 'enabled', 'disabled']) {
+    const target = apiFixture(() => response(stream ? event('response.completed', { response: completedBody() }) : JSON.stringify(completedBody())),
+      { stream, responseMode, compatibleThinkingMode: mode, compatibleReasoningEffort: 'high', compatibleMaxOutputTokens: 2048, compatibleOutputTokenField: 'max_tokens' })
+    const result = await analyze(target.service)
+    assert.deepEqual(result, { value: { ok: true }, model: 'actual-api-model', usage: { prompt_tokens: 7, completion_tokens: 11, total_tokens: 18, completion_tokens_details: { reasoning_tokens: 8 } } })
+    const [request] = target.requests
+    assert.equal(request.url, 'https://gateway.invalid/prefix/v1/responses?route=test')
+    assert.equal(request.headers.Authorization, 'Bearer private-api-key')
+    assert.equal(request.headers.Accept, stream ? 'text/event-stream' : undefined)
+    assert.equal(request.body.store, false)
+    assert.equal(request.body.stream, stream)
+    assert.equal(request.body.temperature, undefined)
+    assert.equal(request.body.stream_options, undefined)
+    assert.equal(request.body.messages, undefined)
+    assert.equal(request.body.response_format, undefined)
+    assert.equal(request.body.reasoning_effort, undefined)
+    assert.deepEqual(request.body.reasoning, mode === 'inherit' ? undefined : { effort: mode === 'enabled' ? 'high' : 'none' })
+    assert.equal(request.body.max_output_tokens, 2048)
+    assert.equal(request.body.max_tokens, undefined)
+    assert.equal(request.body.max_completion_tokens, undefined)
+    assert.equal(request.body.text.format.type, responseMode)
+    if (responseMode === 'json_schema') {
+      assert.equal(request.body.text.format.strict, true)
+      assert.equal(request.body.text.format.name, 'audit_relation')
+      assert.deepEqual(request.body.text.format.schema, schema)
+    } else assert.ok(request.body.input.find(message => message.role === 'system').content[0].text.includes(JSON.stringify(schema)))
+    assert.equal(request.body.instructions, undefined)
+    assert.deepEqual(request.body.input.map(message => message.role), ['system', 'user'])
+    const system = request.body.input[0]
+    assert.equal(system.content[0].type, 'input_text')
+    assert.ok(system.content[0].text.startsWith('Classify this input.\nReturn one JSON object only.'))
+    assert.equal(JSON.stringify(request.body).split('Classify this input.').length - 1, 1)
+    const user = request.body.input.find(message => message.role === 'user')
+    assert.deepEqual(user.content, [{ type: 'input_text', text: JSON.stringify({ books: [{ id: 'A', title: '示例' }] }) }])
+    assert.equal(request.redirect, 'error')
+  }
+  const target = apiFixture(() => response(JSON.stringify(completedBody())))
+  await target.service.testConnection()
+  assert.equal(target.requests[0].body.max_output_tokens, undefined)
+  assert.deepEqual(JSON.parse(target.requests[0].body.input.find(message => message.role === 'user').content[0].text), { test: 'connection' })
+})
+
+test('API-key Responses classifies HTTP, top-level SSE and failed errors with precise safe params', async () => {
+  const cases = [
+    [{ param: 'input', message: "Response input messages must contain the word 'json' for json_object." }, 'AI_REQUEST_OPTIONS_UNSUPPORTED', 'input'],
+    [{ param: 'input', message: 'Invalid input content private' }, 'AI_REQUEST_OPTIONS_UNSUPPORTED', 'input'],
+    [{ param: 'unknown_field', message: 'Unsupported private input' }, 'AI_RESPONSE_FAILED'],
+    [{ param: 'reasoning.effort', message: 'private unsupported' }, 'AI_REASONING_UNSUPPORTED', 'reasoning.effort'],
+    [{ param: 'max_output_tokens', message: 'private invalid' }, 'AI_REQUEST_OPTIONS_UNSUPPORTED', 'max_output_tokens'],
+    [{ param: 'text.format', message: 'private unsupported' }, 'AI_RESPONSE_FORMAT_UNSUPPORTED', 'text.format'],
+    [{ message: 'unsupported stream_options.include_usage private' }, 'AI_REQUEST_OPTIONS_UNSUPPORTED', 'stream_options.include_usage'],
+    [{ code: 'rate_limit_exceeded', message: 'private' }, 'AI_RATE_LIMITED'],
+    [{ code: 'invalid_api_key', message: 'private' }, 'AI_AUTH_FAILED'],
+    [{ code: 'other', message: 'private' }, 'AI_RESPONSE_FAILED']
+  ]
+  for (const [error, code, parameter] of cases) for (const shape of ['http', 'error', 'failed', 'completed-failed', 'json']) {
+    const target = apiFixture(() => {
+      if (shape === 'http') return response(JSON.stringify({ error }), 400)
+      if (shape === 'json') return response(JSON.stringify({ status: 'failed', error }))
+      if (shape === 'error') return response(event('error', error))
+      return response(event(shape === 'failed' ? 'response.failed' : 'response.completed', { response: { status: 'failed', error } }))
+    }, { stream: !['http', 'json'].includes(shape) })
+    await assert.rejects(analyze(target.service), failure => {
+      assert.equal(failure.code, shape === 'http' && code === 'AI_RESPONSE_FAILED' ? 'AI_HTTP_ERROR' : code)
+      assert.equal(failure.requestParameter, parameter)
+      assert.equal(failure.truncationReason, undefined)
+      assert.doesNotMatch(failure.message, /private/)
+      return true
+    })
+    assert.equal(target.requests.length, 1)
+  }
+})
+
+test('API-key Responses distinguishes incomplete length, refusal and missing terminal without replay', async () => {
+  for (const stream of [false, true]) for (const [reason, code, truncationReason] of [
+    ['max_output_tokens', 'AI_RESPONSE_TRUNCATED', 'length'], ['content_filter', 'AI_REFUSED', undefined], ['other', 'AI_RESPONSE_TRUNCATED', 'stream_incomplete']
+  ]) {
+    const body = completedBody({ status: 'incomplete', incomplete_details: { reason } })
+    const target = apiFixture(() => response(stream ? event('response.incomplete', { response: body }) : JSON.stringify(body)), { stream })
+    await assert.rejects(analyze(target.service), error => error.code === code && error.truncationReason === truncationReason)
+    assert.equal(target.requests.length, 1)
+  }
+  const target = apiFixture(() => response(event('response.output_text.delta', { delta: '{"ok":true}' }) + 'data: [DONE]\n\n'), { stream: true })
+  await assert.rejects(analyze(target.service), error => error.code === 'AI_RESPONSE_TRUNCATED' && error.truncationReason === 'stream_incomplete')
+})
+
+test('API-key Responses reuses HTTP retry and handles JSON responses to stream requests', async () => {
+  const target = apiFixture((_record, count) => count === 1 ? response('{}', 503, { 'Retry-After': '0' }) : response(JSON.stringify(completedBody()), 200, { 'Content-Type': 'application/json' }), { stream: true })
+  assert.deepEqual((await analyze(target.service)).value, { ok: true })
+  assert.equal(target.requests.length, 2)
+  assert.deepEqual(target.requests[0].body, target.requests[1].body)
+})
+
+test('API-key Responses retains cancellation and streaming-idle versus nonstream-total deadlines', async () => {
+  for (const stream of [false, true]) {
+    const target = apiFixture(record => {
+      const body = new Readable({ read() {} })
+      if (stream) body.push(': keepalive\n\n')
+      record.signal.addEventListener('abort', () => body.destroy(new Error('private abort')), { once: true })
+      return response(body)
+    }, { stream, timeoutMs: 1000 })
+    await assert.rejects(analyze(target.service), codeIs('AI_TIMEOUT'))
+    assert.equal(target.requests.length, 1)
+    const controller = new AbortController()
+    const pending = analyze(target.service, { signal: controller.signal })
+    await new Promise(resolve => setImmediate(resolve))
+    controller.abort()
+    await assert.rejects(pending, codeIs('AI_CANCELLED'))
+    assert.equal(target.requests.length, 2)
+  }
+  const progressing = apiFixture(() => response(Readable.from((async function* () {
+    for (let i = 0; i < 5; i++) { yield ': ping\n\n'; await new Promise(resolve => setTimeout(resolve, 300)) }
+    yield event('response.completed', { response: completedBody() })
+  })())), { stream: true, timeoutMs: 1000 })
+  assert.deepEqual((await analyze(progressing.service)).value, { ok: true })
+})
+
 test('AI provider configuration preserves each saved model and the existing API endpoint', () => {
   assert.deepEqual(normalizeAiConfig(), DEFAULT_AI_CONFIG)
   assert.equal(normalizeAiConfig({ provider: 'unknown' }).provider, 'compatible')

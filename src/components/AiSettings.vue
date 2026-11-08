@@ -94,9 +94,10 @@
         <p v-if="reasoningUnsupported" class="ai-help ai-model-note">{{ t('ai.reasoningUnsupported') }}</p>
       </el-form-item>
       <div v-if="compatible" class="ai-settings-grid">
-        <el-form-item :label="t('ai.compatibleReasoningProtocol')">
-          <el-select v-model="config.compatibleReasoningProtocol" :aria-label="t('ai.compatibleReasoningProtocol')" data-testid="ai-thinking-protocol">
-            <el-option label="DeepSeek" value="deepseek" /><el-option label="OpenAI Chat Completions" value="openai" />
+        <el-form-item :label="t(config.provider === 'compatible' ? 'ai.compatibleApiProtocol' : 'ai.compatibleReasoningProtocol')">
+          <el-select v-model="config.compatibleReasoningProtocol" :aria-label="t(config.provider === 'compatible' ? 'ai.compatibleApiProtocol' : 'ai.compatibleReasoningProtocol')" data-testid="ai-thinking-protocol">
+            <template v-if="config.provider === 'compatible'"><el-option label="Chat Completions" value="chat_completions" /><el-option label="Responses" value="responses" /></template>
+            <template v-else><el-option label="DeepSeek" value="deepseek" /><el-option label="OpenAI Chat Completions" value="openai" /></template>
           </el-select>
         </el-form-item>
         <el-form-item :label="t('ai.compatibleThinkingMode')">
@@ -109,17 +110,22 @@
             <el-option v-for="level in compatibleLevels" :key="level" :label="t('ai.reasoning_' + level)" :value="level" />
           </el-select>
           <p v-if="!compatibleLevels.includes(config.compatibleReasoningEffort)" class="ai-help">{{ t('ai.compatibleEffortUnsupported') }}</p>
+          <p v-if="config.provider === 'compatible'" class="ai-help">{{ t('ai.compatibleApiEffortHelp') }}</p>
         </el-form-item>
         <el-form-item :label="t('ai.maxOutputTokens')">
           <el-input-number v-model="config.compatibleMaxOutputTokens" :min="1" :precision="0" :placeholder="t('ai.thinking_inherit')" :aria-label="t('ai.maxOutputTokens')" data-testid="ai-max-output-tokens" />
         </el-form-item>
-        <el-form-item v-if="config.compatibleMaxOutputTokens != null" :label="t('ai.outputTokenField')">
-          <el-select v-model="config.compatibleOutputTokenField" :aria-label="t('ai.outputTokenField')" data-testid="ai-output-token-field">
+        <el-form-item v-if="config.compatibleMaxOutputTokens != null || responses" :label="t('ai.outputTokenField')">
+          <span v-if="responses" data-testid="ai-output-token-field">max_output_tokens</span>
+          <el-select v-else v-model="config.compatibleOutputTokenField" :aria-label="t('ai.outputTokenField')" data-testid="ai-output-token-field">
+            <el-option v-if="config.provider === 'compatible'" :label="t('ai.outputTokenAuto')" value="auto" />
             <el-option label="max_tokens" value="max_tokens" /><el-option label="max_completion_tokens" value="max_completion_tokens" />
           </el-select>
+          <p v-if="responses" class="ai-help ai-request-note">{{ t('ai.responsesOutputFieldHelp') }}</p>
+          <p v-else-if="config.provider === 'compatible' && config.compatibleOutputTokenField === 'max_tokens'" class="ai-help ai-request-note">{{ t('ai.outputTokenOverrideHelp') }}</p>
         </el-form-item>
       </div>
-      <p v-if="compatible" class="ai-help ai-request-note">{{ t('ai.compatibleThinkingHelp') }} {{ t('ai.maxOutputTokensHelp') }}</p>
+      <p v-if="compatible" class="ai-help ai-request-note">{{ t(config.provider === 'compatible' ? 'ai.compatibleApiThinkingHelp' : 'ai.compatibleThinkingHelp') }} {{ t('ai.maxOutputTokensHelp') }}</p>
       <el-form-item :label="t('ai.streaming')">
         <el-switch v-if="compatible" v-model="config.stream" :aria-label="t('ai.streaming')" data-testid="ai-stream" />
         <el-switch v-else :model-value="true" disabled :aria-label="t('ai.streaming')" data-testid="ai-stream" />
@@ -156,28 +162,34 @@
 import { runtimeApi } from '../runtime/index.js'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { jsonObjectOnlyHosts, compatibleReasoningEfforts } from '../../modules/ai_provider_capabilities.json'
+import { compatibleReasoningEfforts, requestParameters } from '../../modules/ai_provider_capabilities.json'
 
 const props = defineProps({ api: { type: Object, default: null } })
 const emit = defineEmits(['saved'])
 const { t, te } = useI18n()
 const api = computed(() => props.api || runtimeApi.ai)
 const webLogin = runtimeApi.runtime === 'web'
-const config = reactive({ enabled: false, provider: 'compatible', baseUrl: '', model: '', deepseekModel: '', chatgptJsonModel: '', chatgptAccountModel: '', reasoningEffort: 'medium', compatibleReasoningProtocol:'deepseek', compatibleThinkingMode:'inherit', compatibleReasoningEffort:'low', compatibleOutputTokenField:'max_tokens', compatibleMaxOutputTokens:null, chatgptJsonReasoningEffort: 'medium', chatgptAccountReasoningEffort: 'medium', responseMode: 'json_schema', stream: false, timeoutMs: 30000, normalizationBatchSize: 8, concurrency: 2, dedupeEnabled: true, seriesEnabled: true })
+const config = reactive({ enabled: false, provider: 'compatible', baseUrl: '', model: '', deepseekModel: '', chatgptJsonModel: '', chatgptAccountModel: '', reasoningEffort: 'medium', compatibleReasoningProtocol:'chat_completions', compatibleThinkingMode:'inherit', compatibleReasoningEffort:'low', compatibleOutputTokenField:'auto', compatibleMaxOutputTokens:null, chatgptJsonReasoningEffort: 'medium', chatgptAccountReasoningEffort: 'medium', responseMode: 'json_schema', stream: false, timeoutMs: 30000, normalizationBatchSize: 8, concurrency: 2, dedupeEnabled: true, seriesEnabled: true })
 const compatibleLevels = computed(() => compatibleReasoningEfforts[config.compatibleReasoningProtocol] || [])
 const compatible = computed(() => ['compatible', 'deepseek'].includes(config.provider))
+const responses = computed(() => config.provider === 'compatible' && config.compatibleReasoningProtocol === 'responses')
+const providerControlDrafts = {}
+watch(() => config.provider, (provider, previous) => {
+  if (['compatible', 'deepseek'].includes(previous)) {
+    providerControlDrafts[previous] = { compatibleReasoningProtocol: config.compatibleReasoningProtocol, compatibleThinkingMode: config.compatibleThinkingMode,
+      compatibleReasoningEffort: config.compatibleReasoningEffort, compatibleOutputTokenField: config.compatibleOutputTokenField }
+  }
+  if (['compatible', 'deepseek'].includes(provider)) {
+    Object.assign(config, providerControlDrafts[provider] || { compatibleReasoningProtocol: provider === 'compatible' ? 'chat_completions' : 'deepseek',
+      compatibleThinkingMode: 'inherit', compatibleReasoningEffort: 'low', compatibleOutputTokenField: provider === 'compatible' ? 'auto' : 'max_tokens' })
+  }
+}, { flush: 'sync' })
 const modelField = computed(() => config.provider === 'compatible' ? 'model' : config.provider === 'deepseek' ? 'deepseekModel' : config.provider === 'chatgpt-json' ? 'chatgptJsonModel' : 'chatgptAccountModel')
 const selectedModel = computed({ get: () => config[modelField.value], set: value => { config[modelField.value] = value } })
 const reasoningLevels = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']
 const reasoningField = computed(() => compatible.value ? 'reasoningEffort' : config.provider === 'chatgpt-json' ? 'chatgptJsonReasoningEffort' : 'chatgptAccountReasoningEffort')
 const selectedReasoningEffort = computed({ get: () => config[reasoningField.value], set: value => { config[reasoningField.value] = value } })
-const jsonObjectOnly = computed(() => {
-  if (config.provider === 'deepseek') return true
-  try { return jsonObjectOnlyHosts.includes(new URL(config.baseUrl).hostname) } catch { return false }
-})
-watch([jsonObjectOnly, () => config.responseMode], ([required, mode]) => {
-  if (required && mode !== 'json_object') config.responseMode = 'json_object'
-}, { flush: 'sync', immediate: true })
+const jsonObjectOnly = computed(() => config.provider === 'deepseek')
 const apiKey = ref(''), hasApiKey = ref(false), loading = ref(false), pending = ref(''), message = ref(''), messageType = ref('info')
 const oauthJson = ref(''), editingJson = ref(false)
 const loginUrl = ref(''), callbackUrl = ref('')
@@ -269,11 +281,21 @@ const applyAuth = value => {
   clock.value = Date.now()
   if (value.provider === config.provider && changed) invalidateModels()
 }
-const applyConfig = value => { Object.assign(config, value.config); hasApiKey.value = Boolean(value.hasApiKey); apiKey.value = ''; if (value.auth) applyAuth(value.auth) }
+const applyConfig = value => {
+  config.provider = value.config.provider
+  Object.assign(config, value.config)
+  if (config.provider === 'compatible') {
+    config.compatibleReasoningProtocol = config.compatibleReasoningProtocol === 'responses' ? 'responses' : 'chat_completions'
+  }
+  hasApiKey.value = Boolean(value.hasApiKey); apiKey.value = ''; if (value.auth) applyAuth(value.auth)
+}
 const formatError = error => {
   const raw = String(error?.message || error), code = error?.code || raw.match(/AI_[A-Z_]+/)?.[0]
-  if (code === 'AI_REQUEST_OPTIONS_UNSUPPORTED') return t('ai.error_AI_REQUEST_OPTIONS_UNSUPPORTED', { parameter: raw.match(/\b(thinking|reasoning_effort|max_completion_tokens|max_tokens)\b/)?.[1] || '' })
-  return code && te('ai.error_' + code) ? t('ai.error_' + code) : raw
+  const mentioned = raw.match(/[a-z_]+(?:\.[a-z_]+)*/g) || []
+  const parameter = requestParameters.includes(error?.requestParameter) ? error.requestParameter : requestParameters.find(parameter => mentioned.includes(parameter))
+  const text = code && te('ai.error_' + code) ? t('ai.error_' + code, { parameter: parameter || '' }) : raw
+  return parameter && ['AI_RESPONSE_FORMAT_UNSUPPORTED', 'AI_REASONING_UNSUPPORTED'].includes(code)
+    ? `${text} ${t('ai.rejectedParameter', { parameter })}` : text
 }
 const formatAuthError = error => {
   const raw = String(error?.message || error), code = error?.code || raw.match(/AI_[A-Z_]+/)?.[0]
@@ -281,7 +303,7 @@ const formatAuthError = error => {
   return code && te('ai.error_' + code) ? t('ai.error_' + code) : t('ai.error_AI_AUTH_OPERATION_FAILED')
 }
 const showError = error => { message.value = compatible.value ? formatError(error) : formatAuthError(error); messageType.value = 'error' }
-const draftRequest = () => ({ config: { ...config }, ...(compatible.value && apiKey.value ? { apiKey: apiKey.value } : {}) })
+const draftRequest = () => ({ config: { ...config, ...(jsonObjectOnly.value ? { responseMode: 'json_object' } : {}) }, ...(compatible.value && apiKey.value ? { apiKey: apiKey.value } : {}) })
 const loadModels = async () => {
   if (pending.value) return
   const revision = modelRevision
