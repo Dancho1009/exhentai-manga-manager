@@ -97,6 +97,23 @@ services:
 
 旧版使用 `/library`、`/metadata` 和 `/quarantine` 时，先使用 `scripts/migrate-data.cjs` 迁移数据，再按 Compose 中实际的容器目标路径检查设置并在 WebUI 中执行一次书库扫描。迁移工具运行在迁移机上，`--library-from` 和 `--metadata-from` 必须指向迁移机实际可访问的旧书库目录和 `metadata.sqlite` 文件。旧容器内的 `/library`、`/metadata` 需要先通过宿主机目录或只读副本提供给迁移机。
 
+## 运行日志与任务状态
+
+桌面版和 WebUI 共用日志格式与“运行日志”面板。主界面点击“活动任务”可查看任务名、阶段、完成数/总数、当前对象和已运行时间；审计窗口也显示同一面板。面板保留最近 400 条，可按等级和模块筛选，默认跟随最新日志，向上查看历史时暂停跟随，滚回底部后恢复。“清空显示”只清除当前界面的记录，不删除磁盘日志。
+
+运行日志追加到应用状态目录 `storePath` 下：桌面版为 `storePath/logs/desktop.jsonl`，Web 版为 `storePath/logs/web.jsonl`。Docker 默认对应 `/data/logs/web.jsonl`。每个文件默认上限 50 MB（`50 * 1024 * 1024` 字节），超出时滚动，保留 `.1` 至 `.5` 共 5 个历史文件；`.1` 最新。重启会保留并读取这些历史记录。
+
+默认等级为 `INFO`，记录任务生命周期、进度摘要、警告和失败。排查问题时，在启动进程前设置 `LOG_LEVEL=DEBUG`；Docker 可在 Compose 的 `environment` 中添加 `LOG_LEVEL: DEBUG` 并重新创建容器，详见 [Docker WebUI 文档](docs/docker-webui.md)。界面等级筛选只能筛选已经生成的日志，不能开启调试记录。
+
+| 记录 | 用途与位置 |
+| --- | --- |
+| 运行日志 | `storePath/logs/desktop.jsonl` 或 `web.jsonl`，记录当前动作、阶段、计数、耗时和错误摘要。 |
+| 审计任务证据 | `storePath/audit/jobs/.../log.jsonl`，保留具体审计任务的详细过程，供报告复核。 |
+| AI trace | `storePath/audit/ai/trace/`，保留批次、请求、响应与 `validation.txt` 等校验诊断，通过审计窗口的 AI 批次面板查看。共享运行日志只记录 AI 生命周期摘要。 |
+| 执行审计 | 执行任务目录中的 `action-audit.jsonl`，记录修复、恢复、隔离等实际动作。 |
+
+旧的 `log.txt` 停止写入、读取和展示；已有文件保留，不迁移到运行日志。当前活动任务状态保存在进程内存中，重启后从新的运行状态开始；历史日志仍可查看。
+
 ## 贡献
 - 请参考[贡献指南](https://github.com/SchneeHertz/exhentai-manga-manager/blob/master/CONTRIBUTING.md)
 
