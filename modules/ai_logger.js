@@ -1,4 +1,5 @@
 const { beijingLogTimestamp } = require('./log_time.js')
+const { requestParameters } = require('./ai_provider_capabilities.json')
 
 const EVENTS = new Set(['request:start', 'request:finish', 'request:retry', 'task:start', 'task:progress', 'task:finish',
   'cache:hit', 'cache:miss', 'result:validated', 'result:invalid', 'candidates:start', 'candidates:finish'])
@@ -8,16 +9,16 @@ const COUNTS = new Set(['requestId', 'bookCount', 'pairCount', 'durationMs', 'ti
   'firstPassSavedCount', 'retrySavedCount', 'retryPendingCount', 'missingBookCount', 'failedBookCount', 'submittedBookCount',
   'cachedCount', 'completedCount', 'failedCount', 'requestCount', 'normalizationBatchSize', 'concurrency', 'verifiedCount', 'candidateCount', 'modelCount', 'totalCount', 'warningCount'])
 const ENUMS = {
-  provider: new Set(['compatible', 'chatgpt-json', 'chatgpt-account']),
+  provider: new Set(['compatible', 'deepseek', 'chatgpt-json', 'chatgpt-account']),
   task: new Set(['analyze', 'normalize', 'dedupe', 'series', 'discovery', 'connection', 'models', 'verify-candidates']),
   status: new Set(['running', 'completed', 'failed', 'cancelled', 'partial', 'limited', 'cached']),
   reasoningEffort: new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']),
-  reasoningProtocol: new Set(['deepseek', 'openai']),
+  reasoningProtocol: new Set(['deepseek', 'openai', 'chat_completions', 'responses']),
   thinkingMode: new Set(['inherit', 'enabled', 'disabled']),
-  outputTokenField: new Set(['max_tokens', 'max_completion_tokens']),
+  outputTokenField: new Set(['max_tokens', 'max_completion_tokens', 'max_output_tokens']),
   finishReason: new Set(['stop', 'length', 'aborted', 'insufficient_system_resource', 'content_filter', 'tool_calls', 'function_call']),
   truncationReason: new Set(['length', 'stream_incomplete']),
-  requestParameter: new Set(['thinking', 'reasoning_effort', 'max_tokens', 'max_completion_tokens']),
+  requestParameter: new Set(requestParameters),
   phase: new Set(['preparing', 'normalizing', 'candidates', 'classifying', 'verifying', 'completed']),
   limitKind: new Set(['stream', 'content']),
   timeoutMode: new Set(['stream_idle', 'request_total']),
@@ -26,6 +27,14 @@ const ENUMS = {
   validationReason: new Set(['INVALID_STRUCTURE', 'INVALID_VALUE', 'UNKNOWN_BOOK', 'EVIDENCE_MISMATCH', 'ORDINAL_EVIDENCE_MISSING',
     'PUBLICATION_EVIDENCE_MISSING', 'INVALID_DATE', 'RELATION_EVIDENCE_MISSING', 'RELATION_CONFLICT', 'UNREQUESTED_RELATION'])
 }
+const SHARED_EVENTS = new Map([
+  ['request:start', ['info', 'ai.request.start']],
+  ['request:retry', ['warn', 'ai.request.retry']],
+  ['request:finish', ['info', 'ai.request.finish']],
+  ['task:start', ['info', 'ai.task.start']],
+  ['task:progress', ['info', 'ai.task.progress']],
+  ['task:finish', ['info', 'ai.task.finish']]
+])
 
 const safeDetails = details => {
   const result = {}
@@ -45,13 +54,26 @@ const safeDetails = details => {
 
 const ignoreAsyncFailure = value => { if (value && typeof value.catch === 'function') value.catch(() => {}) }
 
-const createAiLogger = ({ write = line => console.info(line), now = Date.now } = {}) => {
+const createAiLogger = ({ appLogger, write, now = Date.now } = {}) => {
   const log = (event, details = {}) => {
     try {
       if (!EVENTS.has(event)) return
       const fields = safeDetails(details || {})
       const at = beijingLogTimestamp(now())
-      ignoreAsyncFailure(write(`[AI] ${event} ${JSON.stringify({ at, ...fields })}`))
+      if (write) ignoreAsyncFailure(write(`[AI] ${event} ${JSON.stringify({ at, ...fields })}`))
+      const shared = SHARED_EVENTS.get(event)
+      if (shared && appLogger?.log) {
+        const [defaultLevel, sharedEvent] = shared
+        let level = defaultLevel
+        if (event === 'request:finish' || event === 'task:finish') {
+          level = fields.status === 'failed' ? 'error' : ['partial', 'limited'].includes(fields.status) ? 'warn' : 'info'
+        }
+        ignoreAsyncFailure(appLogger.log(level, 'ai', sharedEvent, `AI ${event}`, {
+          operationId: fields.runId,
+          taskType: fields.task,
+          details: fields
+        }))
+      }
     } catch {}
   }
   log.log = log

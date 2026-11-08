@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head><meta charset="UTF-8"><title>Runtime panel fixture</title></head>
+  <body>
+    <div id="app"></div>
+    <script type="module">
+      import { createApp, h, reactive } from 'vue'
+      import ElementPlus from 'element-plus'
+      import 'element-plus/dist/index.css'
+      import RuntimeLogPanel from '../../src/components/RuntimeLogPanel.vue'
+
+      const state = reactive({ logs: [], tasks: [], cancelCalls: [] })
+      const collapsible = new URLSearchParams(location.search).has('collapsible')
+      const app = createApp({ render: () => h(RuntimeLogPanel, { ...state, collapsible, onCancelTask: operationId => state.cancelCalls.push(operationId) }) })
+      app.use(ElementPlus)
+      app.mount('#app')
+      window.runtimePanelFixture = state
+    </script>
+  </body>
+</html>

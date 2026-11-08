@@ -42,6 +42,7 @@ const libraryChannels = {
   'force-gene-book-list': 'force-gene-book-list',
   'patch-local-metadata': 'patch-local-metadata',
   'patch-local-metadata-by-book': 'patch-local-metadata-by-book',
+  'metadata-refresh-batch': 'metadata-refresh-batch',
   'get-ehviewer-data': 'get-ehviewer-data',
   'nhentai-search': 'nhentai-search',
   'nhentai-metadata': 'nhentai-metadata',
@@ -83,7 +84,9 @@ contextBridge.exposeInMainWorld('appApi', {
   getWorkspaceState: call('audit:get-workspace-state'),
   getReport: call('audit:get-report'),
   getReview: call('audit:get-review'),
-  getLogs: call('audit:get-logs'),
+  getRuntimeState: call('runtime:get-state'),
+  getRuntimeLogs: call('runtime:get-logs'),
+  cancelRuntimeTask: call('runtime:cancel-task'),
   getBookPreview: call('audit:get-book-preview'),
   buildManualSourceAction: call('audit:build-manual-source-action'),
   openBookDetail: call('book-detail:open-window'),
@@ -103,7 +106,8 @@ contextBridge.exposeInMainWorld('appApi', {
   openUrl: call('open-url'),
   selectQuarantine: call('audit:select-quarantine'),
   onState: listen('audit:lock-state', value => ({ lock: value })),
-  onLog: listen('audit:log'),
+  onRuntimeState: listen('runtime:state'),
+  onRuntimeLog: listen('runtime:log'),
   onLibraryChanged: listener => {
     const offAudit = listen('audit:library-changed')(listener)
     const offBookDetail = listen('book-detail:library-changed')(listener)
@@ -131,7 +135,7 @@ contextBridge.exposeInMainWorld('appApi', {
     onReaderThumbnail: listen('manga-thumbnail-image'),
     onReaderError: listen('manga-load-error'),
     onMessage: listen('send-message', value => typeof value === 'string' ? value : value?.message),
-    onProgress: listen('send-action')
+    onAction: listen('send-action')
   },
   openLocalBook: call('open-local-book'),
   copyTextToClipboard: call('copy-text-to-clipboard'),

@@ -2,6 +2,7 @@
 // Only platform actions (clipboard, windows and fullscreen) stay in the adapter.
 const libraryOperations = new Set([
   'force-gene-book-list', 'patch-local-metadata', 'patch-local-metadata-by-book',
+  'metadata-refresh-batch',
   'get-ehviewer-data', 'nhentai-search', 'nhentai-metadata', 'nhentai-comments',
   'ehentai:get-availability', 'ehentai:get-metadata', 'ehentai:get-page',
   'get-ex-webpage', 'post-data-ex', 'get-folder-tree', 'delete-local-book',
@@ -15,6 +16,9 @@ const createDesktopRendererIpc = api => {
       case 'load-setting': return api.loadSetting(...args)
       case 'save-setting': return api.library.saveSetting(value)
       case 'get-locale': return api.getLocale(...args)
+      case 'runtime:get-state': return api.getRuntimeState(...args)
+      case 'runtime:get-logs': return api.getRuntimeLogs(...args)
+      case 'runtime:cancel-task': return api.cancelRuntimeTask(...args)
       case 'load-book-list': return api.library.load(value)
       case 'load-collection-list': return api.library.getCollections(...args)
       case 'save-collection-list': return api.library.saveCollections(value)
@@ -45,6 +49,8 @@ const createDesktopRendererIpc = api => {
   }
   const on = (channel, listener) => {
     switch (channel) {
+      case 'runtime:state': return subscribe(api.onRuntimeState)(listener)
+      case 'runtime:log': return subscribe(api.onRuntimeLog)(listener)
       case 'audit:lock-state':
       case 'book-detail:lock-state': return subscribe(api.onState, value => value?.lock ?? value)(listener)
       case 'audit:library-changed':
@@ -53,7 +59,7 @@ const createDesktopRendererIpc = api => {
       case 'book-detail:setting-changed': return subscribe(api.library.onSettingChanged)(listener)
       case 'book-detail:translation-changed': return subscribe(api.library.onTranslationChanged)(listener)
       case 'send-message': return subscribe(api.library.onMessage)(listener)
-      case 'send-action': return subscribe(api.library.onProgress)(listener)
+      case 'send-action': return subscribe(api.library.onAction)(listener)
       case 'manga-image': return subscribe(api.library.onReaderImage)(listener)
       case 'manga-thumbnail-image': return subscribe(api.library.onReaderThumbnail)(listener)
       case 'manga-load-error': return subscribe(api.library.onReaderError)(listener)
@@ -72,9 +78,17 @@ const createDesktopRendererIpc = api => {
 }
 
 export const createRendererBridge = ({ runtime, browser = globalThis.window } = {}) => {
+  const runtimeStatus = {
+    getRuntimeState: runtime.getRuntimeState,
+    getRuntimeLogs: runtime.getRuntimeLogs,
+    cancelRuntimeTask: runtime.cancelRuntimeTask,
+    onRuntimeState: runtime.onRuntimeState,
+    onRuntimeLog: runtime.onRuntimeLog
+  }
   if (runtime.runtime === 'desktop') {
     return {
-      ipcRenderer: browser.ipcRenderer || createDesktopRendererIpc(browser.appApi || {}),
+      ...runtimeStatus,
+      ipcRenderer: browser.ipcRenderer || createDesktopRendererIpc(browser.appApi || runtime),
       bookDetailApi: browser.bookDetailApi,
       electronFunction: browser.electronFunction
     }
@@ -87,6 +101,8 @@ export const createRendererBridge = ({ runtime, browser = globalThis.window } = 
   const on = (name, listener) => {
     const handler = value => listener(undefined, value)
     switch (name) {
+      case 'runtime:state': return runtime.onRuntimeState(handler)
+      case 'runtime:log': return runtime.onRuntimeLog(handler)
       case 'audit:lock-state':
       case 'book-detail:lock-state': return runtime.onState(value => handler(value.lock))
       case 'audit:library-changed':
@@ -95,9 +111,7 @@ export const createRendererBridge = ({ runtime, browser = globalThis.window } = 
       case 'book-detail:setting-changed': return library.onSettingChanged(handler)
       case 'book-detail:translation-changed': return library.onTranslationChanged(handler)
       case 'send-message': return library.onMessage(value => handler(typeof value === 'string' ? value : value.message))
-      case 'send-action': return library.onProgress(value => handler({
-        action: 'send-progress', progress: typeof value === 'number' ? value : value.total > 0 ? value.completed / value.total : 0
-      }))
+      case 'send-action': return library.onAction(handler)
       default:
         if (!localListeners.has(name)) localListeners.set(name, new Set())
         localListeners.get(name).add(listener)
@@ -110,6 +124,9 @@ export const createRendererBridge = ({ runtime, browser = globalThis.window } = 
       case 'load-setting': return runtime.loadSetting()
       case 'save-setting': return library.saveSetting(value)
       case 'get-locale': return runtime.getLocale()
+      case 'runtime:get-state': return runtime.getRuntimeState(...args)
+      case 'runtime:get-logs': return runtime.getRuntimeLogs(...args)
+      case 'runtime:cancel-task': return runtime.cancelRuntimeTask(...args)
       case 'load-book-list': return library.load(value)
       case 'load-collection-list': return library.getCollections()
       case 'save-collection-list': return library.saveCollections(value)
@@ -150,7 +167,7 @@ export const createRendererBridge = ({ runtime, browser = globalThis.window } = 
         return
       case 'switch-fullscreen': return browser.document.fullscreenElement
         ? browser.document.exitFullscreen() : browser.document.documentElement.requestFullscreen()
-      case 'set-progress-bar': emit('send-action', { action: 'send-progress', progress: value }); return
+      case 'set-progress-bar': return runtime.setProgressBar(value)
       case 'load-manga-image-list': {
         const result = await library.getReader(value.id)
         for (const image of result.images) emit('manga-image', image)
@@ -199,7 +216,7 @@ export const createRendererBridge = ({ runtime, browser = globalThis.window } = 
     'set-zoom-level': value => { zoomLevel = value; browser.document.documentElement.style.zoom = String(1.2 ** value) },
     'insert-css': css => { const style = browser.document.createElement('style'); style.textContent = css; browser.document.head.appendChild(style) }
   }
-  return { ipcRenderer: { invoke, on, sendSync: name => {
+  return { ...runtimeStatus, ipcRenderer: { invoke, on, sendSync: name => {
     if (name === 'get-path-sep') return runtime.pathSeparator
     throw new Error(`Unsupported synchronous action: ${name}`)
   } }, bookDetailApi, electronFunction }

@@ -47,12 +47,14 @@ const sanitizeOptions = (taskType, options = {}) => {
 }
 
 class AuditWorkspaceManager extends EventEmitter {
-  constructor({ storePath, coordinator }) {
+  constructor({ storePath, coordinator, logger, taskRegistry }) {
     super()
     this.repository = new AuditReportRepository(storePath)
     this.storePath = this.repository.storePath
     this.jobsPath = this.repository.jobsPath
     this.coordinator = coordinator
+    this.logger = logger
+    this.taskRegistry = taskRegistry
     this.states = Object.fromEntries(TASK_TYPES.map(taskType => [taskType, createIdleState(taskType)]))
     this.activeTask = null
     this.worker = null
@@ -177,7 +179,12 @@ class AuditWorkspaceManager extends EventEmitter {
   async appendLog(taskType, jobId, message, level = 'info') {
     const entry = { at: beijingLogTimestamp(), taskType, jobId, level, message }
     await this.repository.appendJobLog(taskType, jobId, entry)
-    this.emit('log', entry)
+  }
+
+  logSummary(taskType, jobId, event, message, level = 'info', details = {}) {
+    if (!this.logger) return
+    const method = level === 'warn' || level === 'warning' ? 'warn' : level === 'error' ? 'error' : 'info'
+    this.logger[method]('audit', event, message, { operationId: jobId, taskType, details })
   }
 
   ensureIdle() {
@@ -274,7 +281,9 @@ class AuditWorkspaceManager extends EventEmitter {
         startedAt: new Date().toISOString(),
         completedAt: null
       })
-      await this.appendLog(taskType, jobId, taskType === 'anomaly' ? '启动异常检查' : '启动重复检查')
+      const startMessage = taskType === 'anomaly' ? '启动异常检查' : '启动重复检查'
+      await this.appendLog(taskType, jobId, startMessage)
+      this.logSummary(taskType, jobId, 'audit.task.start', startMessage, 'info', { phase: 'starting' })
       worker = new Worker(path.join(__dirname, workerFilename), {
         workerData: { jobId, jobDir, options }
       })
@@ -295,6 +304,7 @@ class AuditWorkspaceManager extends EventEmitter {
         console.error(`Persist ${taskType} startup failure failed because`, stateError)
         this.emit('state', this.getState())
       }
+        this.logSummary(taskType, jobId, 'audit.task.failed', '审计任务启动失败', 'error', { status: 'failed', errorCode: error.code || 'AUDIT_START_FAILED' })
       throw error
     }
     this.worker = worker
@@ -304,6 +314,7 @@ class AuditWorkspaceManager extends EventEmitter {
 
   bindWorker(worker, taskType, jobId) {
     let terminalHandling = false
+    let lastPhase = 'starting'
     const finalize = async (outcome, payload = {}) => {
       if (terminalHandling) return
       terminalHandling = true
@@ -327,6 +338,7 @@ class AuditWorkspaceManager extends EventEmitter {
             error: null
           })
           await this.appendLog(taskType, jobId, '检查完成')
+          this.logSummary(taskType, jobId, 'audit.task.finish', '检查完成', 'info', { status: 'completed' })
         } else if (outcome === 'cancelled') {
           await this.setChannelState(taskType, {
             activeJobId: null,
@@ -339,6 +351,7 @@ class AuditWorkspaceManager extends EventEmitter {
             error: null
           })
           await this.appendLog(taskType, jobId, '检查已停止', 'warning')
+          this.logSummary(taskType, jobId, 'audit.task.cancelled', '检查已停止', 'warn', { status: 'cancelled' })
         } else {
           const error = payload.error instanceof Error ? payload.error.stack || payload.error.message : String(payload.error || 'Audit worker failed')
           await this.setChannelState(taskType, {
@@ -352,6 +365,7 @@ class AuditWorkspaceManager extends EventEmitter {
             completedAt: new Date().toISOString()
           })
           await this.appendLog(taskType, jobId, error, 'error')
+          this.logSummary(taskType, jobId, 'audit.task.failed', '审计任务失败', 'error', { status: 'failed', errorCode: error })
         }
       } catch (error) {
         console.error(`Finalize ${taskType} audit failed because`, error)
@@ -374,6 +388,10 @@ class AuditWorkspaceManager extends EventEmitter {
     const handleMessage = async message => {
       if (terminalHandling || this.activeTask?.jobId !== jobId) return
       if (message.type === 'progress') {
+        if (message.phase && message.phase !== lastPhase) {
+          lastPhase = message.phase
+          this.logSummary(taskType, jobId, 'audit.phase.change', `审计阶段：${message.phase}`, 'info', { phase: message.phase })
+        }
         await this.queueProgress(taskType, {
           phase: message.phase,
           completed: message.completed ?? message.overallCompleted ?? 0,
@@ -447,7 +465,9 @@ class AuditWorkspaceManager extends EventEmitter {
         startedAt: new Date().toISOString(),
         completedAt: null
       })
-      await this.appendLog(taskType, jobId, sourceTaskType === 'anomaly' ? '开始执行异常修复' : '开始执行重复隔离')
+      const startMessage = sourceTaskType === 'anomaly' ? '开始执行异常修复' : '开始执行重复隔离'
+      await this.appendLog(taskType, jobId, startMessage)
+      this.logSummary(taskType, jobId, 'audit.task.start', startMessage, 'info', { phase: 'execution' })
     } catch (error) {
       this.executionController = null
       this.activeTask = null
@@ -465,15 +485,23 @@ class AuditWorkspaceManager extends EventEmitter {
         console.error('Persist execution startup failure failed because', stateError)
         this.emit('state', this.getState())
       }
+      this.logSummary(taskType, jobId, 'audit.task.failed', '审计执行启动失败', 'error', { status: 'failed', errorCode: error.code || 'AUDIT_EXECUTION_START_FAILED' })
       throw error
     }
+    let lastExecutionPhase = 'validating-approvals'
     const operation = (async () => {
       try {
         const result = await task({
           executionId: jobId,
           executionDir: jobDir,
           isCancelled: () => this.executionController?.signal.aborted === true,
-          setProgress: patch => this.setChannelState(taskType, patch),
+          setProgress: patch => {
+            if (patch.phase && patch.phase !== lastExecutionPhase) {
+              lastExecutionPhase = patch.phase
+              this.logSummary(taskType, jobId, 'audit.phase.change', `审计阶段：${patch.phase}`, 'info', { phase: patch.phase })
+            }
+            return this.setChannelState(taskType, patch)
+          },
           appendLog: (message, level) => this.appendLog(taskType, jobId, message, level)
         })
         await this.setChannelState(taskType, {
@@ -491,6 +519,9 @@ class AuditWorkspaceManager extends EventEmitter {
           ? `执行完成：修复 ${Number(result.repairedCount || 0)} 项，跳过 ${Number(result.skippedCount || 0)} 项审批失效或验证失败的异常`
           : '执行完成'
         await this.appendLog(taskType, jobId, completionMessage, Number(result.skippedCount || 0) > 0 ? 'warning' : 'info')
+        this.logSummary(taskType, jobId, 'audit.task.finish', completionMessage, Number(result.skippedCount || 0) > 0 ? 'warn' : 'info', {
+          status: 'completed', repairedCount: result.repairedCount, skippedCount: result.skippedCount
+        })
         return result
       } catch (error) {
         const cancelled = error?.message === 'AUDIT_CANCELLED'
@@ -506,8 +537,10 @@ class AuditWorkspaceManager extends EventEmitter {
         })
         if (cancelled) {
           await this.appendLog(taskType, jobId, '执行已停止', 'warning')
+          this.logSummary(taskType, jobId, 'audit.task.cancelled', '执行已停止', 'warn', { status: 'cancelled' })
         } else if (!error?.auditLogWritten) {
           await this.appendLog(taskType, jobId, error?.auditLogMessage || error.stack || error.message, 'error')
+          this.logSummary(taskType, jobId, 'audit.task.failed', '审计执行失败', 'error', { status: 'failed', errorCode: error?.code || 'AUDIT_EXECUTION_FAILED' })
         }
         throw error
       } finally {
@@ -550,6 +583,7 @@ class AuditWorkspaceManager extends EventEmitter {
         phase: 'interrupted',
         completedAt: new Date().toISOString()
       })
+      this.logSummary(task.type, task.jobId, 'audit.task.cancelled', '应用退出，中断审计任务', 'warn', { status: 'interrupted' })
       this.finishActive(task.jobId)
     }
   }

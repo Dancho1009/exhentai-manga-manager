@@ -983,21 +983,24 @@ const fetchPageRecoveryBatchItem = async group => {
   ]
   const requiredPages = [...new Set([...pageNumbers, ...boundaryPages])]
   if (cached?.status === 'awaiting-confirmation' && requiredPages.length > 0 && requiredPages.every(page => cachedPages.has(page))) {
-    return { status: 'awaiting-confirmation', session: cached }
+    return { status: 'completed', session: cached }
   }
   const sources = pageRecoverySourceOrder(anomaly)
   if (!sources.length) throw new Error('PAGE_RECOVERY_SOURCE_MISSING')
   let lastError = null
   for (const source of sources) {
     try {
-      const session = await runtimeApi.pageRecovery.fetch({
+      const result = await runtimeApi.pageRecovery.fetch({
         reportId: props.report?.reportId,
         anomalyId: anomaly.id,
         source,
         pageNumbers,
         includeBoundaryPages: true
       })
-      return { status: session.status, session }
+      if (result.status === 'completed' || result.status === 'cancelled') return result
+      const error = Object.assign(new Error(result.error?.message || 'PAGE_RECOVERY_SOURCE_UNAVAILABLE'), { code: result.error?.code })
+      if (result.stopRequested) return result
+      lastError = error
     } catch (error) {
       lastError = error
     }
@@ -1013,15 +1016,29 @@ const batchFetchPageRecovery = async () => {
   const results = { ...pageRecoveryBatchResults.value }
   let readyCount = 0
   let failedCount = 0
+  let stopped = false
   for (const group of groups) {
     try {
       const result = await fetchPageRecoveryBatchItem(group)
       results[group.id] = {
-        status: result.status,
-        error: result.session?.error || null,
+        status: result.session?.status || result.status,
+        error: result.session?.error || result.error?.message || null,
         batchWriteBackSupported: result.session?.batchWriteBackSupported
       }
-      readyCount += 1
+      if (result.session?.status === 'awaiting-confirmation' || result.status === 'awaiting-confirmation') readyCount += 1
+      if (result.status === 'cancelled' || result.stopRequested) {
+        stopped = true
+        pageRecoveryBatchCompleted.value += 1
+        pageRecoveryBatchResults.value = { ...results }
+        break
+      }
+      if (result.status === 'failed') {
+        failedCount += 1
+        stopped = Boolean(result.stopRequested)
+        pageRecoveryBatchCompleted.value += 1
+        pageRecoveryBatchResults.value = { ...results }
+        if (stopped) break
+      }
     } catch (error) {
       results[group.id] = { status: 'failed', error: pageRecoveryErrorMessage(error) }
       failedCount += 1
@@ -1030,7 +1047,8 @@ const batchFetchPageRecovery = async () => {
     pageRecoveryBatchResults.value = { ...results }
   }
   pageRecoveryBatchLoading.value = false
-  if (failedCount) ElMessage.warning(t('audit.pageRecoveryBatchFinishedWithErrors', { ready: readyCount, failed: failedCount }))
+  if (stopped) ElMessage.info(t('runtime.phase_cancelled'))
+  else if (failedCount) ElMessage.warning(t('audit.pageRecoveryBatchFinishedWithErrors', { ready: readyCount, failed: failedCount }))
   else ElMessage.success(t('audit.pageRecoveryBatchFinished', { count: readyCount }))
 }
 const batchApplyPageRecovery = async () => {
@@ -1339,7 +1357,7 @@ const fetchPageRecovery = async () => {
   }
   pageRecoveryLoading.value = true
   try {
-    const session = await runtimeApi.pageRecovery.fetch({
+    const result = await runtimeApi.pageRecovery.fetch({
       reportId: props.report?.reportId,
       anomalyId: pageRecoveryAnomaly.value.id,
       source: pageRecoverySource.value,
@@ -1349,7 +1367,15 @@ const fetchPageRecovery = async () => {
       sourceOffset: pageRecoverySourceOffset.value ?? 0,
       pageNumbers: [...pageRecoverySelectedPages.value]
     })
-    pageRecoverySession.value = session
+    pageRecoverySession.value = result.session
+    if (result.status === 'cancelled') {
+      ElMessage.info(t('runtime.phase_cancelled'))
+      return
+    }
+    if (result.status === 'failed') {
+      ElMessage.error(pageRecoveryErrorMessage(result.error?.message || result.session?.error))
+      return
+    }
     pageRecoverySelectedCandidates.value = []
     ElMessage.success(t('audit.pageRecoveryAwaitingConfirmation'))
   } catch (error) {

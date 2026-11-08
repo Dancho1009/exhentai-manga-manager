@@ -37,6 +37,7 @@ const libraryIpcChannels = {
   'force-gene-book-list': 'force-gene-book-list',
   'patch-local-metadata': 'patch-local-metadata',
   'patch-local-metadata-by-book': 'patch-local-metadata-by-book',
+  'metadata-refresh-batch': 'metadata-refresh-batch',
   'get-ehviewer-data': 'get-ehviewer-data',
   'nhentai-search': 'nhentai-search',
   'nhentai-metadata': 'nhentai-metadata',
@@ -83,12 +84,12 @@ const createDesktopLibrary = (source, ipc) => {
     onSettingChanged: createIpcListener(ipc, 'book-detail:setting-changed'),
     onTranslationChanged: createIpcListener(ipc, 'book-detail:translation-changed'),
     onMessage: createIpcListener(ipc, 'send-message', value => typeof value === 'string' ? value : value?.message),
-    onProgress: createIpcListener(ipc, 'send-action', value => value)
+    onAction: createIpcListener(ipc, 'send-action')
   }
 }
 
 const auditMethods = [
-  'loadSetting', 'getLocale', 'getWorkspaceState', 'getReport', 'getReview', 'getLogs',
+  'loadSetting', 'getLocale', 'getWorkspaceState', 'getReport', 'getReview',
   'getBookPreview', 'buildManualSourceAction', 'openBookDetail', 'startAnomaly', 'startDedupe',
   'getDedupeComparison', 'getDedupePreview', 'cleanupDedupePreview', 'getDedupeHistory',
   'cancelActive', 'clearInspectionRecords', 'saveReview', 'prepareSafeActions',
@@ -100,7 +101,6 @@ const auditIpcChannels = {
   getWorkspaceState: 'audit:get-workspace-state',
   getReport: 'audit:get-report',
   getReview: 'audit:get-review',
-  getLogs: 'audit:get-logs',
   getBookPreview: 'audit:get-book-preview',
   buildManualSourceAction: 'audit:build-manual-source-action',
   openBookDetail: 'book-detail:open-window',
@@ -147,6 +147,11 @@ export const createDesktopRuntime = (source = globalThis.window?.appApi || globa
     capabilities: { nativeFilePicker: true, showFile: true },
     pathSeparator: api.pathSeparator || (typeof ipc?.sendSync === 'function' ? ipc.sendSync('get-path-sep') : '\\'),
     ...audit,
+    getRuntimeState: typeof api.getRuntimeState === 'function' ? api.getRuntimeState.bind(api) : createIpcMethod(ipc, 'getRuntimeState', 'runtime:get-state'),
+    getRuntimeLogs: typeof api.getRuntimeLogs === 'function' ? api.getRuntimeLogs.bind(api) : createIpcMethod(ipc, 'getRuntimeLogs', 'runtime:get-logs'),
+    cancelRuntimeTask: api.cancelRuntimeTask.bind(api),
+    onRuntimeState: typeof api.onRuntimeState === 'function' ? api.onRuntimeState : createIpcListener(ipc, 'runtime:state'),
+    onRuntimeLog: typeof api.onRuntimeLog === 'function' ? api.onRuntimeLog : createIpcListener(ipc, 'runtime:log'),
     library: createDesktopLibrary(api, ipc),
     openLocalBook: createSourceMethod(api, ipc, 'openLocalBook', 'open-local-book'),
     copyTextToClipboard: createSourceMethod(api, ipc, 'copyTextToClipboard', 'copy-text-to-clipboard'),
@@ -175,7 +180,6 @@ export const createDesktopRuntime = (source = globalThis.window?.appApi || globa
       const offBookDetail = createIpcListener(ipc, 'book-detail:library-changed')(listener)
       return () => { offAudit(); offBookDetail() }
     },
-    onLog: listener => typeof api.onLog === 'function' ? api.onLog(listener) : () => {},
     selectFolder: createSourceMethod(api, ipc, 'selectFolder', 'select-folder'),
     selectFile: createSourceMethod(api, ipc, 'selectFile', 'select-file'),
     getDefaultMangaReader: createSourceMethod(api, ipc, 'getDefaultMangaReader', 'get-default-manga-reader'),

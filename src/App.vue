@@ -46,6 +46,9 @@
       <el-col :span="1">
         <el-button :icon="SettingIcon" plain @click="$refs.SettingRef.dialogVisibleSetting = true" :title="$t('m.setting')" :disabled="auditLocked"></el-button>
       </el-col>
+      <el-col :span="2">
+        <el-button class="runtime-status-entry" plain @click="runtimeLogPanelVisible = true">活动任务 {{ activeRuntimeTaskCount }}</el-button>
+      </el-col>
       <el-col :span="3" class="book-view-controls">
         <el-select :placeholder="$t('m.sort_filter')" @change="handleSortChange" clearable v-model="sortValue">
           <el-option-group :label="$t('m.filter')">
@@ -189,6 +192,14 @@
         background
       />
     </el-row>
+    <el-drawer v-model="runtimeLogPanelVisible" direction="btt" size="60%" title="运行日志与任务" class="runtime-log-drawer">
+      <RuntimeLogPanel
+        :logs="runtimeLogs"
+        :tasks="runtimeTasks"
+        :cancel-pending="[...runtimeCancelPending]"
+        @cancel-task="cancelRuntimeTask"
+      />
+    </el-drawer>
     <el-drawer v-model="drawerVisibleCollection"
       direction="btt"
       size="calc(100vh - 60px)"
@@ -310,6 +321,7 @@ import BookListRow from './components/BookListRow.vue'
 import BookCoverPreview from './components/BookCoverPreview.vue'
 import EditView from './components/EditView.vue'
 import RandomTags from './components/RandomTags.vue'
+import RuntimeLogPanel from './components/RuntimeLogPanel.vue'
 
 import { mapWritableState, mapActions } from 'pinia'
 import { useAppStore } from './pinia.js'
@@ -328,6 +340,7 @@ export default defineComponent({
     BookCoverPreview,
     EditView,
     RandomTags,
+    RuntimeLogPanel,
   },
   setup () {
     return {
@@ -342,7 +355,6 @@ export default defineComponent({
       // home
       searchString: '',
       currentPage_: 1,
-      progress: 0,
       randomTags: [],
       visibilityMap: {},
       bookListViewMode: runtimeStorage.get('bookListViewMode') === 'list' ? 'list' : 'card',
@@ -360,9 +372,20 @@ export default defineComponent({
       moveFileTargetBooks: [],
       moveFileTargetFolder: null,
       runtimeUnsubscribers: [],
+      runtimeLogs: [],
+      runtimeTasks: [],
+      runtimeCancelPending: new Set(),
+      runtimeLogPanelVisible: false,
     }
   },
   computed: {
+    progress () {
+      const task = this.runtimeTasks.find(task => ['running', 'cancelling'].includes(task.status) && ['library', 'metadata'].includes(task.module))
+      return task?.total > 0 ? Math.min(100, Math.max(0, task.completed / task.total * 100)) : 0
+    },
+    activeRuntimeTaskCount () {
+      return this.runtimeTasks.filter(task => ['running', 'cancelling'].includes(task.status)).length
+    },
     ...mapWritableState(useAppStore, [
       'cat2letter',
       'keyMap',
@@ -411,6 +434,26 @@ export default defineComponent({
     },
   },
   mounted () {
+    let logSnapshotReceived = false
+    this.runtimeUnsubscribers.push(runtimeApi.onRuntimeLog(update => {
+      if (update.type === 'snapshot') {
+        logSnapshotReceived = true
+        this.runtimeLogs = update.entries.slice(-400)
+      } else {
+        this.runtimeLogs = [...this.runtimeLogs, update].slice(-400)
+      }
+    }))
+    let runtimeStateReceived = false
+    this.runtimeUnsubscribers.push(runtimeApi.onRuntimeState(state => {
+      runtimeStateReceived = true
+      this.runtimeTasks = Array.isArray(state?.tasks) ? state.tasks : []
+    }))
+    runtimeApi.getRuntimeLogs(400).then(logs => {
+      if (!logSnapshotReceived) this.runtimeLogs = Array.isArray(logs) ? logs.slice(-400) : []
+    }).catch(console.error)
+    runtimeApi.getRuntimeState().then(state => {
+      if (!runtimeStateReceived) this.runtimeTasks = Array.isArray(state?.tasks) ? state.tasks : []
+    }).catch(console.error)
     this.runtimeUnsubscribers.push(runtimeApi.library.onMessage(arg => {
       const message = typeof arg === 'string' ? arg : arg?.message || ''
       this.printMessage('info', message)
@@ -439,8 +482,7 @@ export default defineComponent({
     window.addEventListener('mousedown', this.resolveMouseDown)
     window.addEventListener('scroll', this.closePreviewOnScroll, true)
     window.addEventListener('resize', this.closePreviewOnScroll)
-    this.runtimeUnsubscribers.push(runtimeApi.library.onProgress(async value => {
-      const arg = value?.action ? value : { action: 'send-progress', progress: value?.total > 0 ? value.completed / value.total : 1 }
+    this.runtimeUnsubscribers.push(runtimeApi.library.onAction(async arg => {
       this.closeBookCoverPreview()
       switch (arg.action) {
         case 'setting':
@@ -454,9 +496,6 @@ export default defineComponent({
         case 'accelerator':
           this.$refs.SettingRef.dialogVisibleSetting = true
           this.$refs.SettingRef.activeSettingPanel = 'accelerator'
-          break
-        case 'send-progress':
-          this.progress = +arg.progress > 1 ? 100 : +arg.progress < 0 ? 0 : +arg.progress * 100
           break
         case 'tag-fail-non-tag-book':
           if (this.currentUI() === 'home') {
@@ -528,6 +567,24 @@ export default defineComponent({
       'filterFolderMethod',
       'runWithTaskMessage',
     ]),
+
+    async cancelRuntimeTask (operationId) {
+      this.runtimeCancelPending = new Set([...this.runtimeCancelPending, operationId])
+      try {
+        const result = await runtimeApi.cancelRuntimeTask(operationId)
+        if (result?.status === 'not-found') {
+          this.runtimeTasks = (await runtimeApi.getRuntimeState())?.tasks || []
+        } else if (result?.status === 'not-cancellable') {
+          this.printMessage('info', '当前操作需完成后结束')
+        }
+      } catch (error) {
+        this.printMessage('error', error?.message || String(error))
+      } finally {
+        const pending = new Set(this.runtimeCancelPending)
+        pending.delete(operationId)
+        this.runtimeCancelPending = pending
+      }
+    },
 
     // base function
     async openAuditWorkbench () {
@@ -814,9 +871,7 @@ export default defineComponent({
         console.error(error)
       } finally {
         this.buttonLoadBookListLoading = false
-        if (scan) this.progress = 0
       }
-      if (scan) this.printMessage('success', this.$t('c.scanComplete'))
     },
     prepareBookList (bookList) {
       bookList.forEach(book => {
@@ -851,7 +906,6 @@ export default defineComponent({
         console.error(error)
       } finally {
         this.buttonGetMetadatasLoading = false
-        this.progress = 0
       }
     },
     normalizeMatchConcurrency (value) {

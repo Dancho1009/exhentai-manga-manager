@@ -40,7 +40,9 @@ contextBridge.exposeInMainWorld('auditApi', {
   getWorkspaceState: () => ipcRenderer.invoke('audit:get-workspace-state'),
   getReport: taskType => ipcRenderer.invoke('audit:get-report', taskType),
   getReview: taskType => ipcRenderer.invoke('audit:get-review', taskType),
-  getLogs: limit => ipcRenderer.invoke('audit:get-logs', limit),
+  getRuntimeState: () => ipcRenderer.invoke('runtime:get-state'),
+  getRuntimeLogs: (limit, filter) => ipcRenderer.invoke('runtime:get-logs', limit, filter),
+  cancelRuntimeTask: operationId => ipcRenderer.invoke('runtime:cancel-task', operationId),
   getBookPreview: bookId => ipcRenderer.invoke('audit:get-book-preview', bookId),
   buildManualSourceAction: request => ipcRenderer.invoke('audit:build-manual-source-action', request),
   openBookDetail: request => ipcRenderer.invoke('audit:open-book-detail', request),
@@ -74,5 +76,6 @@ contextBridge.exposeInMainWorld('auditApi', {
   },
   selectQuarantine: defaultPath => ipcRenderer.invoke('audit:select-quarantine', defaultPath),
   onState: listener => listen('audit:state', listener),
-  onLog: listener => listen('audit:log', listener)
+  onRuntimeState: listener => listen('runtime:state', listener),
+  onRuntimeLog: listener => listen('runtime:log', listener)
 })

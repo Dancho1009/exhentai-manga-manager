@@ -17,7 +17,7 @@ const phaseLabels = { preparing:'准备资料',normalizing:'单本语义解析',
 const statusLabels = { queued:'等待',requesting:'请求中',receiving:'接收中',retrying:'等待重试',parsing:'JSON 解析',validating:'业务校验',saving:'写入缓存',completed:'完成',recovered:'已恢复',partial:'部分完成',failed:'失败',cancelled:'已取消',cached:'缓存命中',limited:'历史任务因旧请求上限停止',not_requested:'尚未请求',interrupted:'已中断',running:'运行中',cancelling:'正在取消' }
 
 class AiTraceStore extends EventEmitter {
-  constructor({ storePath, write = line => console.log(line), now = Date.now } = {}) {
+  constructor({ storePath, write = null, now = Date.now } = {}) {
     super()
     this.root = path.join(storePath, 'audit', 'ai', 'trace')
     this.write = write
@@ -144,11 +144,11 @@ class AiTraceStore extends EventEmitter {
         const failures = batch.unresolvedCount !== undefined ? '' : ` 失败${batch.failedCount || 0} 遗漏${batch.missingCount || 0}`
         const controls = (batch.thinkingMode ? ` 请求思考${batch.reasoningProtocol}/${batch.thinkingMode}${batch.reasoningEffort ? '/' + batch.reasoningEffort : ''} 输出上限${batch.maxOutputTokens ?? '跟随上游'}` : '') +
           (attempt?.thinkingControlMismatch ? ' 请求关闭思考但上游仍返回思考' : '')
-        try { this.write(`${label} ${statusLabels[batch.status] || batch.status} 提交${batch.phase === 'normalizing' ? batch.bookCount : batch.pairCount}${unit} 返回${batch.returnedCount ?? '待解析'} 校验${batch.validatedCount ?? '待校验'} 保存${batch.savedCount || 0}${recovery}${failures} ${detailText}${controls}${batch.errorCode ? ` ${batch.status === 'recovered' ? '首次错误 ' : ''}${batch.errorCode}` : ''}${limit}`) } catch (error) { this.failStorage(error) }
+        if (this.write) try { this.write(`${label} ${statusLabels[batch.status] || batch.status} 提交${batch.phase === 'normalizing' ? batch.bookCount : batch.pairCount}${unit} 返回${batch.returnedCount ?? '待解析'} 校验${batch.validatedCount ?? '待校验'} 保存${batch.savedCount || 0}${recovery}${failures} ${detailText}${controls}${batch.errorCode ? ` ${batch.status === 'recovered' ? '首次错误 ' : ''}${batch.errorCode}` : ''}${limit}`) } catch (error) { this.failStorage(error) }
       }
     } else if (event === 'run') {
       const run = detail.run
-      try { this.write(`[${entry.at.replace('T', ' ').slice(0, 19)}][AI][任务] ${statusLabels[run.partial && run.status === 'completed' ? 'partial' : run.status] || run.status} ${phaseLabels[run.phase] || run.phase || ''} 总本数${run.totalBooks ?? '-'} 缓存${run.cachedBooks || 0} 保存${run.savedBooks || 0} 首次保存${run.normalizationFirstPassSaved || 0} 补试保存${run.normalizationRetrySaved || 0} 待补试${run.normalizationRetryPending || 0} 失败本数${run.failedBooks || 0} 遗漏${run.missingBooks || 0} 尚未请求${Math.max(0,(run.totalBooks || 0)-(run.cachedBooks || 0)-(run.normalizationSubmitted || 0))} | 已判定${run.classificationSucceeded || 0}/${run.candidateCount || 0}对 失败配对${run.classificationFailed || 0}${run.queueGroups !== undefined ? ` 审核组${run.queueGroups}` : ''}`) } catch (error) { this.failStorage(error) }
+      if (this.write) try { this.write(`[${entry.at.replace('T', ' ').slice(0, 19)}][AI][任务] ${statusLabels[run.partial && run.status === 'completed' ? 'partial' : run.status] || run.status} ${phaseLabels[run.phase] || run.phase || ''} 总本数${run.totalBooks ?? '-'} 缓存${run.cachedBooks || 0} 保存${run.savedBooks || 0} 首次保存${run.normalizationFirstPassSaved || 0} 补试保存${run.normalizationRetrySaved || 0} 待补试${run.normalizationRetryPending || 0} 失败本数${run.failedBooks || 0} 遗漏${run.missingBooks || 0} 尚未请求${Math.max(0,(run.totalBooks || 0)-(run.cachedBooks || 0)-(run.normalizationSubmitted || 0))} | 已判定${run.classificationSucceeded || 0}/${run.candidateCount || 0}对 失败配对${run.classificationFailed || 0}${run.queueGroups !== undefined ? ` 审核组${run.queueGroups}` : ''}`) } catch (error) { this.failStorage(error) }
     }
     return entry
   }

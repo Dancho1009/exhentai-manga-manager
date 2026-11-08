@@ -7,8 +7,6 @@ const pageRecoveryMethods = [
   'fetch', 'searchNhentai', 'getNhentaiPageCount', 'searchJmComic', 'getJmComicPageCount',
   'getState', 'getLatest', 'listLatest', 'apply', 'applyBatch', 'cancel', 'cleanup'
 ]
-const libraryTaskNames = new Set(['load', 'force-gene-book-list', 'patch-local-metadata', 'delete-local-book', 'move-local-book'])
-
 // Both transports return the same DTOs. The HTTP boundary turns server errors
 // into the code/message shape consumed by the shared Vue components.
 export const createWebRuntime = ({
@@ -86,7 +84,7 @@ export const createWebRuntime = ({
     const openEvents = () => {
       if (events || ![...listeners.values()].some(items => items.size)) return
       events = new EventSourceImpl(`${baseUrl}/events`, { withCredentials: true })
-      for (const name of ['audit:state', 'audit:log', 'ai:state', 'ai:auth-state', 'ai-trace:events', 'ai:trace', 'library:changed', 'book:changed', 'setting:changed', 'translation:changed', 'library:message', 'library:progress', 'library:task']) {
+      for (const name of ['runtime:log', 'runtime:state', 'audit:state', 'ai:state', 'ai:auth-state', 'ai-trace:events', 'ai:trace', 'library:changed', 'book:changed', 'setting:changed', 'translation:changed']) {
         events.addEventListener(name, event => emit(name, JSON.parse(event.data)))
       }
       // The server sends current state on each connection, including reconnects.
@@ -129,28 +127,14 @@ export const createWebRuntime = ({
     return Promise.resolve()
   }
   const desktopOnly = name => Promise.reject(Object.assign(new Error(`此操作仅在桌面版可用：${name}`), { code: 'DESKTOP_ONLY' }))
-  const waitLibraryTask = async jobId => {
-    while (true) {
-      const state = await request(`/library/tasks/${encodeURIComponent(jobId)}`)
-      if (state.status === 'completed') return state.result
-      if (state.status === 'failed') throw Object.assign(new Error(state.error?.message || '书库任务失败'), {
-        code: state.error?.code || 'LIBRARY_TASK_FAILED', details: state.error
-      })
-      await new Promise(resolve => setTimeout(resolve, 100))
-    }
-  }
-  const runLibraryTask = async (name, args = []) => {
-    const state = await post(`/library/tasks/${encodeURIComponent(name)}`, { args })
-    if (!state?.jobId) throw Object.assign(new Error('书库任务未返回 jobId'), { code: 'LIBRARY_TASK_INVALID_RESPONSE' })
-    return waitLibraryTask(state.jobId)
-  }
   const api = {
     runtime: 'web',
     capabilities: { nativeFilePicker: false, showFile: false },
     pathSeparator: '/',
     getRuntime: () => request('/runtime'),
     storage: {
-      listDirectories: value => getQuery('/storage/directories', { path: value })
+      listDirectories: value => getQuery('/storage/directories', { path: value }),
+      listMetadataFiles: () => request('/storage/metadata-files')
     },
     loadSetting: async () => {
       const setting = await request('/settings')
@@ -161,7 +145,9 @@ export const createWebRuntime = ({
     getWorkspaceState: () => request('/audit/state'),
     getReport: taskType => request(`/audit/reports/${encodeURIComponent(taskType)}`),
     getReview: taskType => request(`/audit/reviews/${encodeURIComponent(taskType)}`),
-    getLogs: (limit = 400) => request(`/audit/logs?limit=${encodeURIComponent(limit)}`),
+    getRuntimeState: () => request('/runtime/state'),
+    getRuntimeLogs: (limit = 400, filter = {}) => getQuery('/runtime/logs', { limit, module: filter.module, level: filter.level }),
+    cancelRuntimeTask: operationId => request(`/runtime/tasks/${encodeURIComponent(operationId)}/cancel`, 'POST'),
     getBookPreview: bookId => request(`/audit/books/${encodeURIComponent(bookId)}/preview`),
     buildManualSourceAction: value => post('/audit/manual-source-action', value),
     openBookDetail: value => openPage('/book-detail.html', value),
@@ -183,9 +169,9 @@ export const createWebRuntime = ({
     selectFile: title => Promise.resolve(browser.prompt(`${title || '选择文件'}（服务器路径）`, '')),
     getDefaultMangaReader: () => Promise.resolve(''),
     enableLanBrowsing: () => desktopOnly('enable-LAN-browsing'),
-    exportDatabase: () => desktopOnly('export-database'),
-    importDatabase: () => desktopOnly('import-database'),
-    importSqlite: () => desktopOnly('import-sqlite'),
+    exportDatabase: () => post('/storage/export-metadata'),
+    importDatabase: sqlitePath => post('/storage/import-metadata', { sqlitePath }),
+    importSqlite: (bookList, sqlitePath) => post('/storage/import-sqlite', { bookList, sqlitePath }),
     openUrl: url => { browser.open(url, '_blank', 'noopener,noreferrer'); return Promise.resolve() },
     copyTextToClipboard: value => {
       if (browser.navigator.clipboard) return browser.navigator.clipboard.writeText(value)
@@ -218,21 +204,19 @@ export const createWebRuntime = ({
       ? browser.document.exitFullscreen() : browser.document.documentElement.requestFullscreen(),
     selectQuarantine: defaultPath => Promise.resolve(browser.prompt('隔离目录（服务器路径）', defaultPath || '')),
     onState: listener => subscribe('audit:state', listener),
-    onLog: listener => subscribe('audit:log', listener),
+    onRuntimeState: listener => subscribe('runtime:state', listener),
+    // A { type: 'snapshot', entries } payload replaces history; a log record appends.
+    onRuntimeLog: listener => subscribe('runtime:log', listener),
     onLibraryChanged: listener => subscribe('library:changed', listener),
     onConnectionState: listener => subscribe('connection', listener),
-    setProgressBar: value => {
-      emit('library:progress', { completed: value, total: 1 })
-    },
+    setProgressBar: value => value,
     library: {
       getBootstrap: () => request('/library/bootstrap'),
       load: request => {
         const loadRequest = typeof request === 'boolean'
           ? { scan: request, mode: request ? 'deep' : 'quick' }
           : request || { scan: false }
-        return loadRequest.scan === true
-          ? runLibraryTask('load', [loadRequest])
-          : post('/library/load', { ...loadRequest, scan: false })
+        return post('/library/load', loadRequest)
       },
       saveSetting: setting => request('/settings', 'PUT', setting),
       getCollections: () => request('/collections'),
@@ -255,17 +239,15 @@ export const createWebRuntime = ({
         }
       },
       closeReader: () => post('/library/reader/close'),
-      operation: (name, args) => libraryTaskNames.has(name)
-        ? runLibraryTask(name, args)
-        : post(`/library/operation/${encodeURIComponent(name)}`, { args }),
+      operation: (name, args) => post(`/library/operation/${encodeURIComponent(name)}`, { args }),
       onBookChanged: listener => subscribe('book:changed', listener),
       onSettingChanged: listener => subscribe('setting:changed', listener),
       onTranslationChanged: listener => subscribe('translation:changed', listener),
       onReaderImage: listener => subscribe('manga-image', listener),
       onReaderThumbnail: listener => subscribe('manga-thumbnail-image', listener),
       onReaderError: listener => subscribe('manga-load-error', listener),
-      onMessage: listener => subscribe('library:message', listener),
-      onProgress: listener => subscribe('library:progress', listener),
+      onMessage: () => () => {},
+      onAction: () => () => {},
       openAudit: () => openPage('/audit.html')
     },
     ai: {

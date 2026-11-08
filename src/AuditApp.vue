@@ -109,14 +109,13 @@
         @confirm="confirmExecution"
       />
 
-      <audit-log-panel
+      <runtime-log-panel
         :logs="logs"
-        :ai-logs="aiLogs"
-        :ai-state="aiState"
-        :active-task="activeTask"
-        :active-state="activeState"
-        :timing="activeTiming"
-        :stage-summary="activeStageSummary"
+        :tasks="runtimeTasks"
+        :cancel-pending="[...runtimeCancelPending]"
+        collapsible
+        show-ai-trace
+        @cancel-task="cancelRuntimeTask"
       />
     </main>
   </el-config-provider>
@@ -134,7 +133,7 @@ import AnomalyPanel from './audit/AnomalyPanel.vue'
 import DedupePanel from './audit/DedupePanel.vue'
 import AiAnalysisPanel from './audit/AiAnalysisPanel.vue'
 import AuditExecutionConfirmDialog from './audit/AuditExecutionConfirmDialog.vue'
-import AuditLogPanel from './audit/AuditLogPanel.vue'
+import RuntimeLogPanel from './components/RuntimeLogPanel.vue'
 import AuditTaskStages from './audit/AuditTaskStages.vue'
 import { calculateTaskTiming, formatTaskDuration } from './audit/taskTiming.mjs'
 import { calculateTaskStages } from './audit/taskStages.mjs'
@@ -178,7 +177,8 @@ const dedupeReport = ref(null)
 const anomalyReview = ref({ reportId: null, actionIds: [] })
 const dedupeReview = ref({ reportId: null, selections: {}, decisions: {} })
 const logs = ref([])
-const aiLogs = ref([])
+const runtimeTasks = ref([])
+const runtimeCancelPending = ref(new Set())
 const activeTab = ref('anomaly')
 const actionPending = ref(false)
 const dataLoadCount = ref(0)
@@ -197,6 +197,7 @@ const reviewSaveQueues = { anomaly: Promise.resolve(), dedupe: Promise.resolve()
 const reviewSaveTimers = { anomaly: null, dedupe: null }
 let removeStateListener
 let removeLogListener
+let removeRuntimeStateListener
 let removeAiStateListener
 const aiAvailable = Boolean(runtimeApi.ai)
 const aiState = ref({ status: 'idle' })
@@ -312,8 +313,32 @@ const showError = error => {
   ElMessage.error(code && te(`ai.error_${code}`) ? t(`ai.error_${code}`) : message || t('m.error'))
 }
 
-const appendLog = entry => {
-  logs.value = [...logs.value, entry].sort(compareLogTimes).slice(-400)
+let logSnapshotReceived = false
+let logRevision = 0
+const applyRuntimeLog = update => {
+  logRevision++
+  if (update.type === 'snapshot') {
+    logSnapshotReceived = true
+    logs.value = [...update.entries].sort(compareLogTimes).slice(-400)
+  } else {
+    logs.value = [...logs.value, update].sort(compareLogTimes).slice(-400)
+  }
+}
+const applyRuntimeState = state => { runtimeTasks.value = Array.isArray(state?.tasks) ? state.tasks : [] }
+
+const cancelRuntimeTask = async operationId => {
+  runtimeCancelPending.value = new Set([...runtimeCancelPending.value, operationId])
+  try {
+    const result = await runtimeApi.cancelRuntimeTask(operationId)
+    if (result?.status === 'not-found') applyRuntimeState(await runtimeApi.getRuntimeState())
+    else if (result?.status === 'not-cancellable') ElMessage.info('当前操作需完成后结束')
+  } catch (error) {
+    showError(error)
+  } finally {
+    const pending = new Set(runtimeCancelPending.value)
+    pending.delete(operationId)
+    runtimeCancelPending.value = pending
+  }
 }
 
 const runAction = async action => {
@@ -403,7 +428,6 @@ const confirmClearInspectionRecords = async () => {
     anomalyReview.value = defaultReview('anomaly', null)
     dedupeReview.value = defaultReview('dedupe', null)
     logs.value = []
-    aiLogs.value = []
     reviewDirty.anomaly = false
     reviewDirty.dedupe = false
     executionDialogVisible.value = false
@@ -556,7 +580,9 @@ const reloadAllData = async () => {
   const state = await runtimeApi.getWorkspaceState()
   workspace.value = normalizeWorkspace(state)
   await Promise.all([loadTaskData('anomaly'), loadTaskData('dedupe')])
-  if (runtimeApi.getLogs) logs.value = await runtimeApi.getLogs(400)
+  const initialLogRevision = logRevision
+  const recentLogs = await runtimeApi.getRuntimeLogs(400)
+  if (!logSnapshotReceived || initialLogRevision === logRevision) logs.value = recentLogs.sort(compareLogTimes).slice(-400)
   return workspace.value
 }
 
@@ -565,7 +591,16 @@ const reloadAll = () => runAction(reloadAllData)
 onMounted(async () => {
   clockTimer = window.setInterval(() => { now.value = Date.now() }, 1000)
   removeStateListener = runtimeApi.onState(applyWorkspaceState)
-  removeLogListener = runtimeApi.onLog(appendLog)
+  removeLogListener = runtimeApi.onRuntimeLog(applyRuntimeLog)
+  let runtimeStateReceived = false
+  removeRuntimeStateListener = runtimeApi.onRuntimeState(state => {
+    runtimeStateReceived = true
+    applyRuntimeState(state)
+  })
+  try {
+    const state = await runtimeApi.getRuntimeState()
+    if (!runtimeStateReceived) applyRuntimeState(state)
+  } catch (error) { showError(error) }
   if (aiAvailable) {
     removeAiStateListener = runtimeApi.ai.onState(value => { aiState.value = value })
     try { aiState.value = await runtimeApi.ai.getState() } catch (error) { showError(error) }
@@ -582,6 +617,7 @@ onBeforeUnmount(() => {
   window.clearInterval(clockTimer)
   removeStateListener?.()
   removeLogListener?.()
+  removeRuntimeStateListener?.()
   removeAiStateListener?.()
 })
 </script>

@@ -8,8 +8,8 @@ const { resolveStoragePath } = require('../modules/runtime/app_runtime.js')
 const { success, failure } = require('../modules/api_contract.js')
 const { createLanraragiRouter } = require('./lanraragi.js')
 
-const eventNames = ['audit:state', 'audit:log', 'ai:state', 'ai:auth-state', 'ai-trace:events', 'ai:trace', 'library:changed', 'book:changed',
-  'setting:changed', 'translation:changed', 'library:message', 'library:progress', 'library:task']
+const eventNames = ['runtime:log', 'runtime:state', 'audit:state', 'ai:state', 'ai:auth-state', 'ai-trace:events', 'ai:trace', 'library:changed', 'book:changed',
+  'setting:changed', 'translation:changed']
 const fail = (code, status = 400) => { throw Object.assign(new Error(code), { code, status }) }
 const asyncRoute = handler => (request, response, next) => Promise.resolve(handler(request, response)).catch(next)
 const taskType = value => ['anomaly', 'dedupe'].includes(value) ? value : fail('INVALID_AUDIT_TASK_TYPE')
@@ -19,10 +19,77 @@ const createServer = (options = {}) => {
   const app = express()
   const clients = new Set()
   const assets = new Map()
-  const libraryJobs = new Map()
   const authToken = options.authToken ?? process.env.WEB_AUTH_TOKEN
   app.disable('x-powered-by')
   app.use(express.json({ limit: '16mb', strict: false }))
+  const httpRouteTemplates = [
+    [/^\/api\/v1\/library\/books\/[^/]+$/, '/api/v1/library/books/:bookId'],
+    [/^\/api\/v1\/books\/[^/]+\/cover$/, '/api/v1/books/:bookId/cover'],
+    [/^\/api\/v1\/books\/[^/]+$/, '/api/v1/books/:bookId'],
+    [/^\/api\/v1\/library\/operation\/[^/]+$/, '/api/v1/library/operation/:name'],
+    [/^\/api\/v1\/runtime\/tasks\/[^/]+\/cancel$/, '/api/v1/runtime/tasks/:operationId/cancel'],
+    [/^\/api\/v1\/storage\/metadata-files$/, '/api/v1/storage/metadata-files'],
+    [/^\/api\/v1\/storage\/export-metadata$/, '/api/v1/storage/export-metadata'],
+    [/^\/api\/v1\/storage\/import-metadata$/, '/api/v1/storage/import-metadata'],
+    [/^\/api\/v1\/storage\/import-sqlite$/, '/api/v1/storage/import-sqlite'],
+    [/^\/api\/v1\/audit\/reports\/[^/]+$/, '/api/v1/audit/reports/:taskType'],
+    [/^\/api\/v1\/audit\/reviews\/[^/]+$/, '/api/v1/audit/reviews/:taskType'],
+    [/^\/api\/v1\/audit\/tasks\/[^/]+$/, '/api/v1/audit/tasks/:taskType'],
+    [/^\/api\/v1\/audit\/books\/[^/]+\/preview$/, '/api/v1/audit/books/:bookId/preview'],
+    [/^\/api\/v1\/audit\/page-recovery\/[^/]+$/, '/api/v1/audit/page-recovery/:method'],
+    [/^\/api\/v1\/ai\/traces\/[^/]+$/, '/api/v1/ai/traces/:runId'],
+    [/^\/api\/v1\/ai\/config$/, '/api/v1/ai/config'],
+    [/^\/api\/v1\/ai\/state$/, '/api/v1/ai/state'],
+    [/^\/api\/v1\/ai\/discover$/, '/api/v1/ai/discover'],
+    [/^\/api\/v1\/ai\/[^/]+$/, '/api/v1/ai/:method'],
+    [/^\/api\/v1\/assets\/[^/]+$/, '/api/v1/assets/:id']
+  ]
+  const normalizeHttpRoute = value => {
+    const route = String(value)
+    return httpRouteTemplates.find(([pattern]) => pattern.test(route))?.[1] || route
+  }
+  app.use('/api/v1', (request, response, next) => {
+    const skipped = request.path === '/events' || request.path.startsWith('/assets/') || /^\/books\/[^/]+\/cover$/.test(request.path)
+    if (skipped) return next()
+    const startedAt = Date.now()
+    const write = !['GET', 'HEAD', 'OPTIONS'].includes(request.method)
+    let startedLogged = false
+    let finished = false
+    let finishedLogged = false
+    const route = () => {
+      const value = request.route?.path || request.path
+      const current = Array.isArray(value) ? String(value[0] || '') : String(value)
+      const scoped = `${request.baseUrl || ''}${current}`
+      if (scoped.startsWith('/api/v1')) return normalizeHttpRoute(scoped)
+      if (scoped.startsWith('/v1')) return normalizeHttpRoute(`/api${scoped}`)
+      return normalizeHttpRoute(`/api/v1${scoped}`)
+    }
+    const flush = () => {
+      const logger = runtime.appLogger
+      if (!logger) return
+      const currentRoute = route()
+      if (!startedLogged) {
+        logger[write ? 'info' : 'debug']('http', 'request.start', `${request.method} ${currentRoute}`, { details: { method: request.method, route: currentRoute, write } })
+        startedLogged = true
+      }
+      if (!finished || finishedLogged) return
+      finishedLogged = true
+      const status = response.statusCode
+      const details = { method: request.method, route: currentRoute, status, durationMs: Date.now() - startedAt, write }
+      const errorCode = response.locals.runtimeErrorCode || (status >= 500 ? 'HTTP_5XX' : status >= 400 ? 'HTTP_4XX' : undefined)
+      if (status >= 400) {
+        logger[status >= 500 ? 'error' : 'warn']('http', 'request.failed', `${request.method} ${currentRoute} 请求失败`, { details: { ...details, ...(errorCode ? { errorCode } : {}) } })
+      } else {
+        logger[write ? 'info' : 'debug']('http', 'request.finish', `${request.method} ${currentRoute} 请求完成`, { details })
+      }
+    }
+    runtime.ready.then(flush, flush)
+    response.once('finish', () => {
+      finished = true
+      flush()
+    })
+    next()
+  })
   app.get(['/api/v1/health', '/api/v1/healthz'], (_request, response) => {
     const status = runtime.initialized ? 'ok' : 'starting'
     response.status(runtime.initialized ? 200 : 503).json(success({ status }))
@@ -48,6 +115,7 @@ const createServer = (options = {}) => {
     const supplied = String(request.body?.token || '')
     const suppliedHash = crypto.createHash('sha256').update(supplied).digest('hex')
     if (suppliedHash.length !== expectedAuthHash.length || !crypto.timingSafeEqual(Buffer.from(expectedAuthHash), Buffer.from(suppliedHash))) {
+      response.locals.runtimeErrorCode = 'AUTH_REQUIRED'
       return response.status(401).set('WWW-Authenticate', 'Basic realm="Manga Manager", charset="UTF-8"')
         .json(failure(Object.assign(new Error('访问密码不正确。'), { code: 'AUTH_REQUIRED' })))
     }
@@ -56,6 +124,7 @@ const createServer = (options = {}) => {
   if (authToken) {
     app.use('/api', (request, response, next) => {
       if (!isAuthorized(request)) {
+        response.locals.runtimeErrorCode = 'AUTH_REQUIRED'
         return response.status(401).set('WWW-Authenticate', 'Basic realm="Manga Manager", charset="UTF-8"')
           .json(failure(Object.assign(new Error('请使用配置的访问密码登录。'), { code: 'AUTH_REQUIRED' })))
       }
@@ -108,7 +177,14 @@ const createServer = (options = {}) => {
       paths: { ...runtime.platform.paths, libraryPath: currentPaths.library, metadataDirectory: currentPaths.metadataPath,
         metadataPath: currentPaths.metadataFile, quarantinePath: currentPaths.defaultQuarantineRoot } }
   })
+  get('/runtime/state', () => runtime.taskRegistry.snapshot())
+  get('/runtime/logs', request => runtime.appLogger.getRecent(Math.min(400, Math.max(1, Number(request.query.limit) || 400)), { module: request.query.module, level: request.query.level }))
+  post('/runtime/tasks/:operationId/cancel', request => runtime.taskRegistry.requestCancel(request.params.operationId))
   get('/storage/directories', request => runtime.listStorageDirectories(request.query.path))
+  get('/storage/metadata-files', () => runtime.listMetadataFiles())
+  post('/storage/export-metadata', () => runtime.exportMetadata())
+  post('/storage/import-metadata', request => runtime.importMetadata(request.body?.sqlitePath))
+  post('/storage/import-sqlite', request => runtime.importSqlite(request.body || {}))
   get('/settings', () => ({ ...runtime.setting, pathSeparator: path.sep }))
   api.put('/settings', asyncRoute(async (request, response) => {
     const incoming = request.body && typeof request.body === 'object' ? request.body : {}
@@ -169,42 +245,11 @@ const createServer = (options = {}) => {
 
   const libraryOperationNames = new Set([
     'force-gene-book-list', 'patch-local-metadata', 'patch-local-metadata-by-book', 'get-ehviewer-data',
+    'metadata-refresh-batch',
     'nhentai-search', 'nhentai-metadata', 'nhentai-comments', 'ehentai:get-availability', 'ehentai:get-metadata',
     'ehentai:get-page', 'get-ex-webpage', 'post-data-ex', 'get-folder-tree', 'delete-local-book', 'move-local-book',
     'use-new-cover', 'delete-image', 'update-tag-translation', 'load-tag-translation'
   ])
-  const libraryTaskNames = new Set(['load', 'force-gene-book-list', 'patch-local-metadata', 'delete-local-book', 'move-local-book'])
-  const publishLibraryJob = state => runtime.events.emit('library:task', { ...state })
-  const startLibraryJob = (name, args) => {
-    if (!libraryTaskNames.has(name)) fail('UNKNOWN_LIBRARY_TASK', 404)
-    if (runtime.platform.capabilities?.canMutateLibrary === false) fail('LIBRARY_READ_ONLY', 403)
-    const jobId = `library-${crypto.randomUUID()}`
-    const state = { jobId, task: name, status: 'queued', startedAt: new Date().toISOString(), completedAt: null, result: null, error: null }
-    libraryJobs.set(jobId, state)
-    publishLibraryJob(state)
-    void Promise.resolve().then(async () => {
-      state.status = 'running'
-      publishLibraryJob(state)
-      state.result = name === 'load'
-        ? await runtime.library.load({ ...(args[0] && typeof args[0] === 'object' ? args[0] : {}), scan: true })
-        : await runtime.library.operation(name, args)
-      state.status = 'completed'
-      state.completedAt = new Date().toISOString()
-      publishLibraryJob(state)
-    }).catch(error => {
-      state.status = 'failed'
-      state.completedAt = new Date().toISOString()
-      state.error = { code: error.code || 'LIBRARY_TASK_FAILED', message: error.message || String(error) }
-      publishLibraryJob(state)
-    })
-    return { ...state }
-  }
-  post('/library/tasks/:name', request => startLibraryJob(request.params.name, request.body?.args || []), 202)
-  get('/library/tasks/:jobId', request => {
-    const state = libraryJobs.get(request.params.jobId)
-    if (!state) fail('LIBRARY_TASK_NOT_FOUND', 404)
-    return state
-  })
   post('/library/operation/:name', async request => {
     const name = request.params.name
     if (!libraryOperationNames.has(name)) fail('UNKNOWN_LIBRARY_OPERATION', 404)
@@ -220,7 +265,6 @@ const createServer = (options = {}) => {
   api.put('/audit/reviews/:taskType', asyncRoute(async (request, response) => {
     response.json(success(present(await runtime.service.saveReview(taskType(request.params.taskType), request.body))))
   }))
-  get('/audit/logs', request => runtime.service.getLogs(Math.min(1000, Math.max(1, Number(request.query.limit) || 400))))
   post('/audit/tasks/cancel', () => runtime.service.cancelActive())
   post('/audit/tasks/:taskType', async request => {
     const type = taskType(request.params.taskType)
@@ -317,20 +361,39 @@ const createServer = (options = {}) => {
     response.status(200).set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' })
     response.flushHeaders()
     clients.add(response)
-    const send = (name, data) => response.write(`event: ${name}\ndata: ${JSON.stringify(present(data))}\n\n`)
+    const send = (name, data) => {
+      if (response.writableEnded || response.destroyed) return
+      response.write(`event: ${name}\ndata: ${JSON.stringify(present(data))}\n\n`)
+    }
+    let logSnapshotPending = true
+    let logsChanged = false
     const handlers = eventNames.map(name => {
-      const handler = data => send(name, data)
+      const handler = data => {
+        if (name === 'runtime:log' && logSnapshotPending) { logsChanged = true; return }
+        send(name, data)
+      }
       runtime.events.on(name, handler)
       return [name, handler]
     })
     send('audit:state', runtime.service.getWorkspaceState())
     send('ai:state', runtime.ai.getState())
+    send('runtime:state', runtime.taskRegistry.snapshot())
     const heartbeat = setInterval(() => response.write(': heartbeat\n\n'), 20000)
     response.once('close', () => {
       clearInterval(heartbeat)
       for (const [name, handler] of handlers) runtime.events.off(name, handler)
       clients.delete(response)
     })
+    // getRecent reads asynchronously. If logs arrive during that read, read
+    // again before switching to appends; no overlapping live entries are replayed.
+    let entries
+    do {
+      logsChanged = false
+      entries = await runtime.appLogger.getRecent(400)
+      if (response.writableEnded || response.destroyed) return
+    } while (logsChanged)
+    send('runtime:log', { type: 'snapshot', entries })
+    logSnapshotPending = false
   }))
   app.use('/api/v1', api)
   if (options.enableLanraragiCompat ?? process.env.ENABLE_LANRARAGI_COMPAT === 'true') app.use('/api', createLanraragiRouter(runtime))
@@ -340,6 +403,7 @@ const createServer = (options = {}) => {
   app.use((error, _request, response, _next) => {
     const code = error.code || error.message?.split(':')[0] || 'REQUEST_FAILED'
     const status = error.status || (/BUSY|ALREADY_RUNNING|MISMATCH/.test(code) ? 409 : /INVALID|MISSING/.test(code) ? 400 : 500)
+    response.locals.runtimeErrorCode = code
     response.status(status).json(failure(error))
   })
   const close = async () => {
