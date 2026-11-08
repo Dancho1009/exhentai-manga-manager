@@ -297,7 +297,7 @@ test('page recovery fetches only selected pages and writes a confirmed folder pa
       /PAGE_RECOVERY_REPORT_INVALID/
     )
     const continuableReport = { ...report, stale: true, staleReason: 'page-recovery' }
-    const session = await manager.fetchSelectedPages({ report: continuableReport, anomalyId: 'anomaly-1', pageNumbers: [2] })
+    const session = (await manager.fetchSelectedPages({ report: continuableReport, anomalyId: 'anomaly-1', pageNumbers: [2] })).session
     assert.equal(await fs.promises.stat(path.join(root, 'audit', 'page-recovery', 'jobs', session.recoveryId, 'summary.json')).then(() => true), true)
     assert.equal(detailRequests, 1)
     assert.equal(imageRequests, 1)
@@ -387,13 +387,13 @@ test('page recovery can use an nHentai API manifest and CDN image source', async
   })
 
   try {
-    const session = await manager.fetchSelectedPages({
+    const session = (await manager.fetchSelectedPages({
       report,
       anomalyId: 'anomaly-nhentai',
       source: 'current',
       sourceUrl,
       pageNumbers: [2]
-    })
+    })).session
     assert.equal(manifestRequests, 1)
     assert.equal(imageRequests, 1)
     assert.equal(session.source.type, 'nhentai')
@@ -467,13 +467,13 @@ test('page recovery can use a JMComic manifest and decoded image source', async 
   })
 
   try {
-    const session = await manager.fetchSelectedPages({
+    const session = (await manager.fetchSelectedPages({
       report,
       anomalyId: 'anomaly-jmcomic',
       source: 'current',
       sourceUrl,
       pageNumbers: [2]
-    })
+    })).session
     assert.equal(manifestRequests, 1)
     assert.equal(imageRequests, 1)
     assert.equal(session.source.type, 'jmcomic')
@@ -521,10 +521,10 @@ test('page recovery persists failed fetch status for restart', async () => {
   })
 
   try {
-    await assert.rejects(
-      manager.fetchSelectedPages({ report, anomalyId: 'anomaly-failed', pageNumbers: [2] }),
-      /ECONNRESET/
-    )
+    const result = await manager.fetchSelectedPages({ report, anomalyId: 'anomaly-failed', pageNumbers: [2] })
+    assert.equal(result.status, 'failed')
+    assert.equal(result.error.code, 'PAGE_RECOVERY_FAILED')
+    assert.equal(result.error.message, 'ECONNRESET')
     const jobs = await fs.promises.readdir(path.join(root, 'audit', 'page-recovery', 'jobs'))
     assert.equal(jobs.length, 1)
     assert.equal(await fs.promises.stat(path.join(root, 'audit', 'page-recovery', 'jobs', jobs[0], 'summary.json')).then(() => true), true)
@@ -574,7 +574,7 @@ test('page recovery keeps trailing pages pending after writing internal gaps', a
   })
 
   try {
-    const session = await manager.fetchSelectedPages({ report, anomalyId: 'anomaly-trailing-pending', pageNumbers: [2] })
+    const session = (await manager.fetchSelectedPages({ report, anomalyId: 'anomaly-trailing-pending', pageNumbers: [2] })).session
     const result = await manager.apply({ report, recoveryId: session.recoveryId, candidateIds: [session.candidates[0].id] })
     assert.equal(result.session.status, 'awaiting-confirmation')
     assert.deepEqual(result.session.remainingMissingPages, [5])
@@ -637,12 +637,12 @@ test('batch page recovery downloads inferred trailing pages into the review cach
   })
 
   try {
-    const session = await manager.fetchSelectedPages({
+    const session = (await manager.fetchSelectedPages({
       report,
       anomalyId: 'anomaly-batch-trailing',
       pageNumbers: [2],
       includeBoundaryPages: true
-    })
+    })).session
     assert.equal(imageRequests, 2)
     assert.deepEqual(session.selectedPages, [2, 5])
     assert.deepEqual(session.trailingPages, [5])
@@ -694,7 +694,7 @@ test('page recovery links fetched consecutive pages as comparison neighbors', as
   })
 
   try {
-    const session = await manager.fetchSelectedPages({ report, anomalyId: 'anomaly-consecutive', pageNumbers: [1, 19, 20] })
+    const session = (await manager.fetchSelectedPages({ report, anomalyId: 'anomaly-consecutive', pageNumbers: [1, 19, 20] })).session
     assert.equal(session.candidates.length, 3)
     assert.equal(session.writeBackSupported, true)
     assert.equal(session.mappingConfidence, 'anchored')
@@ -746,7 +746,7 @@ test('page recovery keeps confirmed internal gaps when a leading gap is not anch
   })
 
   try {
-    const session = await manager.fetchSelectedPages({ report, anomalyId: 'anomaly-leading-unconfirmed', pageNumbers: [1, 3] })
+    const session = (await manager.fetchSelectedPages({ report, anomalyId: 'anomaly-leading-unconfirmed', pageNumbers: [1, 3] })).session
     assert.deepEqual(session.unconfirmedLeadingPages, [1])
     assert.deepEqual(session.selectedPages, [1, 3])
     assert.deepEqual(session.leadingPages, [1])
@@ -804,7 +804,7 @@ test('page recovery writes a selected page into a CBZ and keeps an original back
   })
 
   try {
-    const session = await manager.fetchSelectedPages({ report, anomalyId: 'anomaly-cbz', pageNumbers: [2] })
+    const session = (await manager.fetchSelectedPages({ report, anomalyId: 'anomaly-cbz', pageNumbers: [2] })).session
     assert.equal(session.candidates[0].localContext.previous.pageNumber, 1)
     assert.equal(session.candidates[0].localContext.next.pageNumber, 3)
     assert.match(session.candidates[0].localContext.previous.previewDataUrl, /^data:image\/jpeg;base64,/)
@@ -888,7 +888,7 @@ for (const source of ['ehentai', 'exhentai', 'nhentai', 'jmcomic']) {
     test(`${source} recovery offset ${offset} downloads the source page and writes the local page`, async t => {
       const fixture = await createOffsetRecoveryFixture(t, { source, sourceEnd: 22 + offset, archive: source === 'nhentai' && offset === 2 })
       const { manager, report, filepath } = fixture
-      const session = await manager.fetchSelectedPages({ report, anomalyId: 'offset-gap', sourceOffset: offset, pageNumbers: [19] })
+      const session = (await manager.fetchSelectedPages({ report, anomalyId: 'offset-gap', sourceOffset: offset, pageNumbers: [19] })).session
       assert.deepEqual(fixture.imageRequests, [19 + offset])
       assert.equal(session.sourceOffset, offset)
       assert.equal(session.online.pageCount, 22 + offset)
@@ -932,13 +932,61 @@ for (const source of ['ehentai', 'exhentai', 'nhentai', 'jmcomic']) {
   }
 }
 
+test('page recovery keeps completed candidates and stops before the next page', async t => {
+  const fixture = await createOffsetRecoveryFixture(t, { missing: [19, 20] })
+  let stopRequested = false
+  const progress = []
+  const result = await fixture.manager.fetchSelectedPages({
+    report: fixture.report,
+    anomalyId: 'offset-gap',
+    pageNumbers: [19, 20]
+  }, {
+    shouldStop: () => stopRequested,
+    onProgress: update => {
+      progress.push(update)
+      if (update.completed === 1 && update.cancellable) stopRequested = true
+    }
+  })
+
+  assert.equal(result.status, 'cancelled')
+  assert.equal(result.session.status, 'awaiting-confirmation')
+  assert.deepEqual(result.session.candidates.map(item => item.pageNumber), [19])
+  assert.deepEqual(fixture.imageRequests, [19])
+  assert.equal(progress.at(-1).cancellable, false)
+})
+
+test('page recovery stops during gallery pagination before starting another page request', async t => {
+  const fixture = await createOffsetRecoveryFixture(t, { source: 'ehentai', localEnd: 43, sourceEnd: 45, missing: [39] })
+  let stopRequested = false
+  const galleryPage = fixture.manager.getGalleryPage
+  fixture.manager.getGalleryPage = async request => {
+    const result = await galleryPage(request)
+    if (new URL(request.url).searchParams.get('p') === '1') stopRequested = true
+    return result
+  }
+
+  const result = await fixture.manager.fetchSelectedPages({
+    report: fixture.report,
+    anomalyId: 'offset-gap',
+    pageNumbers: [39]
+  }, { shouldStop: () => stopRequested })
+
+  assert.equal(result.status, 'cancelled')
+  assert.equal(result.session.status, 'cancelled')
+  assert.equal(fixture.galleryRequests.some(url => new URL(url).searchParams.get('p') === '1'), true)
+  assert.equal(fixture.galleryRequests.some(url => new URL(url).searchParams.get('p') === '2'), false)
+  assert.deepEqual(fixture.imageRequests, [])
+})
+
 test('offset recovery rejects invalid and unavailable source pages before any image download', async t => {
   const fixture = await createOffsetRecoveryFixture(t, { sourceEnd: 20, missing: [1, 19] })
   for (const sourceOffset of [1.5, NaN, Infinity, 1001, -1001]) {
     await assert.rejects(fixture.manager.fetchSelectedPages({ report: fixture.report, anomalyId: 'offset-gap', sourceOffset, pageNumbers: [19] }), /PAGE_RECOVERY_SOURCE_OFFSET_INVALID/)
   }
   await assert.rejects(fixture.manager.fetchSelectedPages({ report: fixture.report, anomalyId: 'offset-gap', sourceOffset: -2, pageNumbers: [1] }), /PAGE_RECOVERY_SOURCE_PAGE_INVALID:1:-1/)
-  await assert.rejects(fixture.manager.fetchSelectedPages({ report: fixture.report, anomalyId: 'offset-gap', sourceOffset: 2, pageNumbers: [19] }), /PAGE_RECOVERY_SOURCE_PAGE_UNAVAILABLE:19:21/)
+  const unavailable = await fixture.manager.fetchSelectedPages({ report: fixture.report, anomalyId: 'offset-gap', sourceOffset: 2, pageNumbers: [19] })
+  assert.equal(unavailable.status, 'failed')
+  assert.equal(unavailable.error.message, 'PAGE_RECOVERY_SOURCE_PAGE_UNAVAILABLE:19:21')
   assert.deepEqual(fixture.imageRequests, [])
   const summaries = await fixture.manager.listLatestSessionSummaries({ anomalyIds: ['offset-gap'] })
   assert.equal(summaries[0].status, 'failed')
@@ -947,14 +995,16 @@ test('offset recovery rejects invalid and unavailable source pages before any im
   assert.equal((await inspectBookHealth(fixture.book)).pageCount, 20)
 
   const incomplete = await createOffsetRecoveryFixture(t, { missing: [18, 19], omittedSourcePages: [21] })
-  await assert.rejects(incomplete.manager.fetchSelectedPages({ report: incomplete.report, anomalyId: 'offset-gap', sourceOffset: 2, pageNumbers: [18, 19] }), /PAGE_RECOVERY_SOURCE_PAGE_UNAVAILABLE:19:21/)
+  const incompleteResult = await incomplete.manager.fetchSelectedPages({ report: incomplete.report, anomalyId: 'offset-gap', sourceOffset: 2, pageNumbers: [18, 19] })
+  assert.equal(incompleteResult.status, 'failed')
+  assert.equal(incompleteResult.error.message, 'PAGE_RECOVERY_SOURCE_PAGE_UNAVAILABLE:19:21')
   assert.deepEqual(incomplete.imageRequests, [])
 })
 
 test('offset recovery maps leading and trailing pages without changing local gap evidence', async t => {
   const fixture = await createOffsetRecoveryFixture(t, { missing: [1, 19, 22] })
   const before = await inspectBookHealth(fixture.book)
-  const session = await fixture.manager.fetchSelectedPages({ report: fixture.report, anomalyId: 'offset-gap', sourceOffset: 2, pageNumbers: [19], includeBoundaryPages: true })
+  const session = (await fixture.manager.fetchSelectedPages({ report: fixture.report, anomalyId: 'offset-gap', sourceOffset: 2, pageNumbers: [19], includeBoundaryPages: true })).session
   assert.deepEqual(session.selectedPages, [1, 19, 22])
   assert.deepEqual(session.leadingPages, [1])
   assert.deepEqual(session.trailingPages, [22])
@@ -970,7 +1020,7 @@ test('offset recovery maps leading and trailing pages without changing local gap
   assert.equal(restored.local.pageCount, 20)
   assert.deepEqual(restored.availablePages, [1, 22])
   assert.deepEqual(restored.trailingPages, [22])
-  const remaining = await restarted.fetchSelectedPages({ report: fixture.report, anomalyId: 'offset-gap', sourceOffset: restored.sourceOffset, pageNumbers: [1, 22] })
+  const remaining = (await restarted.fetchSelectedPages({ report: fixture.report, anomalyId: 'offset-gap', sourceOffset: restored.sourceOffset, pageNumbers: [1, 22] })).session
   const completed = await restarted.apply({ report: fixture.report, recoveryId: remaining.recoveryId, candidateIds: remaining.candidates.map(item => item.id), confirmPageMapping: true })
   assert.equal(completed.session.status, 'completed')
   assert.deepEqual(completed.session.remainingMissingPages, [])
@@ -978,7 +1028,7 @@ test('offset recovery maps leading and trailing pages without changing local gap
 
 test('offset recovery keeps consecutive preview neighbors in local page order', async t => {
   const fixture = await createOffsetRecoveryFixture(t, { missing: [19, 20] })
-  const session = await fixture.manager.fetchSelectedPages({ report: fixture.report, anomalyId: 'offset-gap', sourceOffset: 2, pageNumbers: [19, 20] })
+  const session = (await fixture.manager.fetchSelectedPages({ report: fixture.report, anomalyId: 'offset-gap', sourceOffset: 2, pageNumbers: [19, 20] })).session
   const [first, second] = session.candidates
   assert.deepEqual(session.candidates.map(item => item.sourcePageNumber), [21, 22])
   assert.equal(first.localContext.previous.pageNumber, 18)
@@ -993,7 +1043,7 @@ test('offset recovery keeps consecutive preview neighbors in local page order', 
 
 test('negative offsets keep the mapped local tail pending until it is written back', async t => {
   const fixture = await createOffsetRecoveryFixture(t, { sourceEnd: 20, missing: [19, 22] })
-  const session = await fixture.manager.fetchSelectedPages({ report: fixture.report, anomalyId: 'offset-gap', sourceOffset: -2, pageNumbers: [19], includeBoundaryPages: true })
+  const session = (await fixture.manager.fetchSelectedPages({ report: fixture.report, anomalyId: 'offset-gap', sourceOffset: -2, pageNumbers: [19], includeBoundaryPages: true })).session
   assert.deepEqual(session.selectedPages, [19, 22])
   assert.deepEqual(session.trailingPages, [22])
   assert.deepEqual(session.candidates.map(item => item.sourcePageNumber), [17, 20])
@@ -1006,7 +1056,7 @@ test('negative offsets keep the mapped local tail pending until it is written ba
   assert.equal(restored.online.localPageCount, 22)
   assert.deepEqual(restored.availablePages, [22])
   assert.deepEqual(restored.trailingPages, [22])
-  const tail = await restarted.fetchSelectedPages({ report: fixture.report, anomalyId: 'offset-gap', sourceOffset: -2, pageNumbers: [22] })
+  const tail = (await restarted.fetchSelectedPages({ report: fixture.report, anomalyId: 'offset-gap', sourceOffset: -2, pageNumbers: [22] })).session
   const completed = await restarted.apply({ report: fixture.report, recoveryId: tail.recoveryId, candidateIds: [tail.candidates[0].id], confirmPageMapping: true })
   assert.equal(completed.session.status, 'completed')
   assert.deepEqual(completed.session.remainingMissingPages, [])
@@ -1015,7 +1065,7 @@ test('negative offsets keep the mapped local tail pending until it is written ba
 
 test('legacy recovery sessions without source offsets restore as zero', async t => {
   const fixture = await createOffsetRecoveryFixture(t, { sourceEnd: 22 })
-  const session = await fixture.manager.fetchSelectedPages({ report: fixture.report, anomalyId: 'offset-gap', pageNumbers: [19] })
+  const session = (await fixture.manager.fetchSelectedPages({ report: fixture.report, anomalyId: 'offset-gap', pageNumbers: [19] })).session
   delete session.sourceOffset
   delete session.online.sourceOffset
   delete session.online.localPageCount

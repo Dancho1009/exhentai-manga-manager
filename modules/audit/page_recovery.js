@@ -736,37 +736,50 @@ class PageRecoveryManager {
     return { anomaly, book, source: sourceInfo, sourceUrl: sourceInfo.url, identity, health }
   }
 
-  async loadGalleryManifest({ sourceUrl, setting, requestedPages = [] }) {
+  async loadGalleryManifest({ sourceUrl, setting, requestedPages = [], shouldStop }) {
+    if (shouldStop?.()) return { cancelled: true }
     const galleryPage = await this.getGalleryPage({ url: sourceUrl, setting })
+    if (shouldStop?.()) return { cancelled: true }
     if (galleryPage.status !== 'available') throw new Error(`PAGE_RECOVERY_SOURCE_${String(galleryPage.status || 'UNAVAILABLE').toUpperCase()}`)
     const pagination = parseGalleryPagination({ html: galleryPage.html, galleryUrl: sourceUrl })
     const pagesByNumber = new Map(parseGalleryPageManifest({ html: galleryPage.html, galleryUrl: sourceUrl }).map(page => [page.pageNumber, page]))
     const loadedUrls = new Set([pagination.pageUrls[0]])
     const loadPage = async url => {
       if (loadedUrls.has(url)) return
+      if (shouldStop?.()) return
       const page = await this.getGalleryPage({ url, setting })
+      if (shouldStop?.()) return
       if (page.status !== 'available') throw new Error(`PAGE_RECOVERY_SOURCE_${String(page.status || 'UNAVAILABLE').toUpperCase()}`)
       parseGalleryPageManifest({ html: page.html, galleryUrl: url }).forEach(page => pagesByNumber.set(page.pageNumber, page))
       loadedUrls.add(url)
     }
     // A partial first thumbnail page cannot establish the gallery's last page.
-    if (!pagination.total && pagination.pageUrls.length > 1) await loadPage(pagination.pageUrls[pagination.pageUrls.length - 1])
+    if (!pagination.total && pagination.pageUrls.length > 1) {
+      if (shouldStop?.()) return { cancelled: true }
+      await loadPage(pagination.pageUrls[pagination.pageUrls.length - 1])
+      if (shouldStop?.()) return { cancelled: true }
+    }
     for (const url of pagination.pageUrls.slice(1)) {
+      if (shouldStop?.()) return { cancelled: true }
       if (requestedPages.every(page => pagesByNumber.has(page))) break
       await loadPage(url)
+      if (shouldStop?.()) return { cancelled: true }
     }
     if (!pagesByNumber.size) throw new Error('PAGE_RECOVERY_PAGE_MANIFEST_INCOMPLETE')
     const onlinePageCount = pagination.total || Math.max(...pagesByNumber.keys())
     return { onlinePageCount, pagesByNumber, loadPage, pagination }
   }
 
-  async fetchSelectedPages({ report, anomalyId, source = 'current', sourceUrl = null, nhentaiId = null, jmcomicId = null, sourceOffset = 0, pageNumbers, includeBoundaryPages = false }) {
+  async fetchSelectedPages({ report, anomalyId, source = 'current', sourceUrl = null, nhentaiId = null, jmcomicId = null, sourceOffset = 0, pageNumbers, includeBoundaryPages = false }, { shouldStop, onProgress } = {}) {
     sourceOffset = normalizeSourceOffset(sourceOffset)
     const requestedPages = normalizePageNumbers(pageNumbers)
     if (requestedPages.length === 0) throw new Error('PAGE_RECOVERY_PAGE_SELECTION_EMPTY')
+    if (shouldStop?.()) return { status: 'cancelled', session: null }
     const requestedSourcePages = requestedPages.map(page => resolveSourcePageNumber(page, sourceOffset))
     const { anomaly, book, source: sourceInfo, sourceUrl: resolvedSourceUrl, identity, health } = await this.getRecoveryBook({ report, anomalyId, source, sourceUrl, nhentaiId, jmcomicId })
+    if (shouldStop?.()) return { status: 'cancelled', session: null }
     const snapshot = await getBookFileSnapshot(book)
+    if (shouldStop?.()) return { status: 'cancelled', session: null }
     const recoveryId = createRecoveryId()
     const jobDir = this.getJobDir(recoveryId)
     await fs.promises.mkdir(path.join(jobDir, 'downloads'), { recursive: true })
@@ -805,8 +818,14 @@ class PageRecoveryManager {
       error: null
     }
     await this.saveSession(session)
+    const finishCancelled = async () => {
+      session.status = session.candidates.length ? 'awaiting-confirmation' : 'cancelled'
+      onProgress?.({ phase: 'cancelled', completed: session.candidates.length, total: session.selectedPages.length, cancellable: false })
+      return { status: 'cancelled', session: await this.saveSession(session) }
+    }
 
     try {
+      if (shouldStop?.()) return await finishCancelled()
       const setting = this.getSetting() || {}
       let onlinePageCount
       let pagesByNumber
@@ -820,6 +839,7 @@ class PageRecoveryManager {
           title: book.title || book.title_jpn,
           setting
         })
+        if (shouldStop?.()) return await finishCancelled()
         onlinePageCount = manifest.onlinePageCount
         pagesByNumber = new Map((manifest.pages || []).map(page => [page.pageNumber, page]))
         pagination = { pageUrls: [] }
@@ -836,6 +856,7 @@ class PageRecoveryManager {
           title: book.title || book.title_jpn,
           setting
         })
+        if (shouldStop?.()) return await finishCancelled()
         onlinePageCount = manifest.onlinePageCount
         pagesByNumber = new Map((manifest.pages || []).map(page => [page.pageNumber, page]))
         pagination = { pageUrls: [] }
@@ -844,7 +865,8 @@ class PageRecoveryManager {
           galleryId: String(manifest.galleryId || sourceInfo.id)
         })
       } else {
-        const manifest = await this.loadGalleryManifest({ sourceUrl: resolvedSourceUrl, setting, requestedPages: requestedSourcePages })
+        const manifest = await this.loadGalleryManifest({ sourceUrl: resolvedSourceUrl, setting, requestedPages: requestedSourcePages, shouldStop })
+        if (manifest.cancelled) return await finishCancelled()
         onlinePageCount = manifest.onlinePageCount
         pagesByNumber = manifest.pagesByNumber
         pagination = manifest.pagination
@@ -868,8 +890,10 @@ class PageRecoveryManager {
         }
       }
       for (const url of pagination.pageUrls.slice(1)) {
+        if (shouldStop?.()) return await finishCancelled()
         if (selectedSourcePages.every(page => pagesByNumber.has(page))) break
         await loadPage(url)
+        if (shouldStop?.()) return await finishCancelled()
       }
       const unavailablePages = selectedPages.filter(page => !pagesByNumber.has(page + sourceOffset))
       if (unavailablePages.length) {
@@ -892,12 +916,15 @@ class PageRecoveryManager {
         selectedPages
       })
       await this.saveSession(session)
+      onProgress?.({ phase: 'download', completed: 0, total: selectedPages.length, cancellable: true })
 
       const localContexts = new Map(selectedPages.map(pageNumber => [pageNumber, resolveLocalPageContext({
         health: recoveryHealth, pageNumber, targetPath: resolveTargetPath({ health: recoveryHealth, pageNumber })
       })]))
+      if (shouldStop?.()) return await finishCancelled()
       const localPreviews = await readLocalPagePreviews(book, [...new Set([...localContexts.values()]
         .flatMap(context => [context.previous.path, context.next.path]).filter(Boolean))])
+      if (shouldStop?.()) return await finishCancelled()
       for (const context of localContexts.values()) {
         for (const neighbor of [context.previous, context.next]) {
           neighbor.previewDataUrl = localPreviews.get(neighbor.path) || null
@@ -906,6 +933,7 @@ class PageRecoveryManager {
       }
 
       for (const pageNumber of selectedPages) {
+        if (shouldStop?.()) return await finishCancelled()
         const sourcePageNumber = resolveSourcePageNumber(pageNumber, sourceOffset)
         const page = pagesByNumber.get(sourcePageNumber)
         let imageUrl
@@ -976,16 +1004,24 @@ class PageRecoveryManager {
           selected: false
         })
         await this.saveSession(session)
+        onProgress?.({ phase: 'download', completed: session.candidates.length, total: selectedPages.length, current: String(pageNumber), cancellable: true })
+        if (shouldStop?.()) return await finishCancelled()
       }
       linkFetchedNeighborPages(session.candidates)
       session.status = 'awaiting-confirmation'
-      return await this.saveSession(session)
+      onProgress?.({ phase: 'completed', completed: session.candidates.length, total: selectedPages.length, cancellable: false })
+      return { status: 'completed', session: await this.saveSession(session) }
     } catch (error) {
       session.status = 'failed'
       session.error = String(error?.message || error)
       session.failedAt = Date.now()
-      await this.saveSession(session).catch(() => {})
-      throw error
+      await this.saveSession(session)
+      return {
+        status: 'failed',
+        session,
+        error: { code: error.code || 'PAGE_RECOVERY_FAILED', message: session.error },
+        stopRequested: Boolean(shouldStop?.())
+      }
     }
   }
 

@@ -29,7 +29,7 @@ module.exports = async ({ chromium, executablePath, baseUrl, imageDataUrl, scree
       getWorkspaceState: async () => ({ activeTask: null, channels: { anomaly: { status: 'completed', latestReportId: report.reportId } }, lock: { locked: false } }),
       getReport: async type => type === 'anomaly' ? report : null,
       getReview: async () => ({ reportId: report.reportId, actionIds: [], manualActions: {}, selections: {} }),
-      getLogs: async () => [], onState: () => () => {}, onLog: () => () => {},
+      getRuntimeLogs: async () => [], onState: () => () => {}, onRuntimeLog: () => () => {}, getRuntimeState: async () => ({ tasks: [] }), onRuntimeState: () => () => {}, cancelRuntimeTask: async () => ({ status: 'not-found' }),
       getBookPreview: async id => ({ id, title: 'Write selection fixture', type: 'zip', coverPath: image, url, filecount: 39 }),
       pageRecovery: {
         listLatest: async () => [],
@@ -50,7 +50,7 @@ module.exports = async ({ chromium, executablePath, baseUrl, imageDataUrl, scree
               localContext: { previous: { pageNumber: number - 1, status: 'available', previewDataUrl: image }, next: { pageNumber: number + 1, status: 'available', previewDataUrl: image } }
             }))
           }
-          return session
+          return { status: 'completed', session }
         },
         apply: async request => {
           window.fixtureCalls.push({ type: 'apply', request })

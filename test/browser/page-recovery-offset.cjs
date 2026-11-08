@@ -29,7 +29,7 @@ module.exports = async ({ chromium, channel, executablePath, baseUrl, imageDataU
       getWorkspaceState: async () => ({ activeTask: null, channels: { anomaly: { status: 'completed', latestReportId: report.reportId } }, lock: { locked: false } }),
       getReport: async type => type === 'anomaly' ? report : null,
       getReview: async () => ({ reportId: report.reportId, actionIds: [], manualActions: {}, selections: {} }),
-      getLogs: async () => [], onState: () => () => {}, onLog: () => () => {},
+      getRuntimeLogs: async () => [], onState: () => () => {}, onRuntimeLog: () => () => {}, getRuntimeState: async () => ({ tasks: [] }), onRuntimeState: () => () => {}, cancelRuntimeTask: async () => ({ status: 'not-found' }),
       getBookPreview: async id => ({ id, title: `Offset fixture ${id}`, searchTitle: 'Fixture', type: 'zip', coverPath: image, url: sourceUrl, filecount: 22 }),
       pageRecovery: {
         listLatest: async () => cached ? [{ ...cached, candidateCount: cached.candidates.length, candidatePages: cached.candidates.map(item => item.pageNumber) }] : [],
@@ -49,7 +49,7 @@ module.exports = async ({ chromium, channel, executablePath, baseUrl, imageDataU
               localContext: { previous: { pageNumber: localPage - 1, path: 'previous.png', status: 'available', previewDataUrl: image }, next: { pageNumber: localPage + 1, path: 'next.png', status: 'available', previewDataUrl: image } } }]
           }
           localStorage.setItem(cacheKey, JSON.stringify(cached))
-          return JSON.parse(JSON.stringify(cached))
+          return { status: 'completed', session: JSON.parse(JSON.stringify(cached)) }
         },
         apply: async request => {
           window.fixtureCalls.push({ type: 'apply', request })
