@@ -102,9 +102,24 @@ const getEhviewerDataFromZip = async (filepath) => {
   }
 }
 
+const getNhentaiIdFromZip = async (filepath) => {
+  try {
+    const zip = new AdmZip(filepath)
+    const entry = zip.getEntry('meta.json')
+    if (!entry || entry.isDirectory) return null
+
+    const metadata = JSON.parse(entry.getData().toString('utf8'))
+    const id = String(metadata?.id ?? '')
+    return /^[1-9]\d*$/.test(id) ? id : null
+  } catch {
+    return null
+  }
+}
+
 module.exports = {
   getZipFilelist,
   solveBookTypeZip,
   getImageListFromZip,
-  getEhviewerDataFromZip
+  getEhviewerDataFromZip,
+  getNhentaiIdFromZip
 }

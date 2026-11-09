@@ -4,6 +4,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { ValidationError, UniqueConstraintError } = require('sequelize')
+const AdmZip = require('adm-zip')
 const { createLibraryApplication } = require('../modules/library_application.js')
 const { prepareMangaModel, prepareMetadataModel } = require('../modules/database.js')
 const { createTaskRegistry } = require('../modules/task_registry.js')
@@ -14,6 +15,15 @@ const addScanBook = async (fixture, name) => {
   const filepath = path.join(fixture.paths.libraryPath, name)
   await fs.promises.mkdir(filepath, { recursive: true })
   await fs.promises.writeFile(path.join(filepath, '01.png'), fixture.image)
+  return filepath
+}
+
+const addScanZipBook = async (fixture, name, entries = {}, extension = 'zip') => {
+  const archive = new AdmZip()
+  archive.addFile('01.png', fixture.image)
+  for (const [entryName, content] of Object.entries(entries)) archive.addFile(entryName, Buffer.from(content))
+  const filepath = path.join(fixture.paths.libraryPath, `${name}.${extension}`)
+  await fs.promises.writeFile(filepath, archive.toBuffer())
   return filepath
 }
 
@@ -256,7 +266,7 @@ test('library scan skips per-file stat in quick mode and keeps it in deep mode',
     paths: { libraryPath: root, storePath: root, tempPath: path.join(root, 'tmp'), coverPath: path.join(root, 'cover'), viewerPath: path.join(root, 'viewer'), sevenZipPath: path.join(root, 'missing-7z') },
     capabilities: { canMutateLibrary: true }
   }
-  const app = createLibraryApplication({ runtime, Manga, getMetadata: () => ({}), getSetting: () => ({ library: root, scanConcurrency: 1 }),
+  const app = createLibraryApplication({ runtime, Manga, getMetadata: () => ({ findAll: async () => [] }), getSetting: () => ({ library: root, scanConcurrency: 1 }),
     coordinator: { runMutation: (_name, task) => task() }, books: { invalidateTagCatalog: () => {}, getEffectiveBooks: async () => rows } })
   const originalStat = fs.promises.stat.bind(fs.promises)
   let fileStatCalls = 0
@@ -876,4 +886,193 @@ test('scan batches preserve existing associations, edits, reading state, and cov
   assert.deepEqual(fixture.taskRegistry.snapshot().tasks, [])
   t.diagnostic(JSON.stringify({ failure: 'read and update constraint', persistedNew: 1, updated: 1, moved: 1,
     failed: 2, preservedExisting: 4, preservedMetadata: metadataBefore.length, commits: 1, temporaryDirectories: 0 }))
+})
+
+test('scan prefetches ehviewer and nhentai source identities and matches existing Metadata', async t => {
+  const fixture = await createScanFixture(t, 0, 4)
+  const ehviewerHit = await addScanBook(fixture, 'ehviewer-hit')
+  const ehviewerMiss = await addScanBook(fixture, 'ehviewer-miss')
+  const namespaceCandidate = await addScanBook(fixture, 'ehviewer-namespace')
+  await addScanBook(fixture, 'nhentai-987654')
+  await fs.promises.writeFile(path.join(ehviewerHit, '.ehviewer'), 'VERSION2\nFixture hit\n12345\nAbCdEf\n')
+  await fs.promises.writeFile(path.join(ehviewerMiss, '.ehviewer'), 'VERSION2\nFixture miss\n54321\nGhIjKl\n')
+  await fs.promises.writeFile(path.join(namespaceCandidate, '.ehviewer'), 'VERSION2\nFixture namespace\n777\nToken\n')
+  await fixture.Metadata.bulkCreate([
+    { sourceKey: 'exhentai:12345:abcdef', title: 'Existing ExHentai', tags: { artist: ['fixture'] } },
+    { sourceKey: 'ehentai:12345:abcdef', title: 'Existing E-Hentai', tags: { artist: ['fixture'] } },
+    { sourceKey: 'nhentai:987654', title: 'Existing nHentai', tags: { parody: ['fixture'] } },
+    { sourceKey: 'ehentai:777:token', title: 'Different namespace', tags: { character: ['fixture'] } }
+  ])
+  const metadataBefore = await fixture.Metadata.findAll({ raw: true, order: [['sourceKey', 'ASC']] })
+  const findAll = fixture.Metadata.findAll.bind(fixture.Metadata)
+  const metadataFindAllCalls = []
+  t.mock.method(fixture.Metadata, 'findAll', async (...args) => {
+    metadataFindAllCalls.push(args[0])
+    return findAll(...args)
+  })
+  fixture.sql.length = 0
+
+  await fixture.app.load({ scan: true, mode: 'deep' })
+
+  assert.deepEqual(metadataFindAllCalls.filter(options => options?.attributes?.length === 1 && options.attributes[0] === 'sourceKey'), [
+    { attributes: ['sourceKey'], raw: true }
+  ])
+  assert.deepEqual(assertScanSql(fixture, 4, 1), [4])
+  const books = await fixture.Manga.findAll({ raw: true })
+  const byRelativePath = new Map(books.map(book => [book.relativePath, book]))
+  assert.deepEqual({ url: byRelativePath.get('ehviewer-hit').url,
+    metadataKey: byRelativePath.get('ehviewer-hit').metadataKey, status: byRelativePath.get('ehviewer-hit').status },
+  { url: 'https://exhentai.org/g/12345/AbCdEf/', metadataKey: 'exhentai:12345:abcdef', status: 'tagged' })
+  assert.deepEqual({ url: byRelativePath.get('ehviewer-miss').url,
+    metadataKey: byRelativePath.get('ehviewer-miss').metadataKey, status: byRelativePath.get('ehviewer-miss').status },
+  { url: 'https://exhentai.org/g/54321/GhIjKl/', metadataKey: null, status: 'non-tag' })
+  assert.deepEqual({ url: byRelativePath.get('nhentai-987654').url,
+    metadataKey: byRelativePath.get('nhentai-987654').metadataKey, status: byRelativePath.get('nhentai-987654').status },
+  { url: 'https://nhentai.net/g/987654/', metadataKey: 'nhentai:987654', status: 'tagged' })
+  assert.deepEqual({ url: byRelativePath.get('ehviewer-namespace').url,
+    metadataKey: byRelativePath.get('ehviewer-namespace').metadataKey, status: byRelativePath.get('ehviewer-namespace').status },
+  { url: 'https://e-hentai.org/g/777/Token/', metadataKey: 'ehentai:777:token', status: 'tagged' })
+  assert.deepEqual(await findAll({ raw: true, order: [['sourceKey', 'ASC']] }), metadataBefore)
+})
+
+test('deep scan refreshes an existing URL-only non-tag source association', async t => {
+  const fixture = await createScanFixture(t, 0, 1)
+  const bookPath = await addScanBook(fixture, 'ehviewer-existing-url')
+  await fs.promises.writeFile(path.join(bookPath, '.ehviewer'), 'VERSION2\nFixture\n777\nToken\n')
+
+  await fixture.app.load({ scan: true, mode: 'deep' })
+  const before = (await fixture.Manga.findAll({ raw: true }))[0]
+  assert.deepEqual({ url: before.url, metadataKey: before.metadataKey, status: before.status },
+    { url: 'https://exhentai.org/g/777/Token/', metadataKey: null, status: 'non-tag' })
+
+  fixture.sql.length = 0
+  await fixture.app.load({ scan: true, mode: 'deep' })
+  assert.deepEqual(assertScanSql(fixture, 0, 0), [])
+
+  await fixture.Metadata.create({ sourceKey: 'ehentai:777:token', title: 'Existing E-Hentai metadata' })
+  fixture.sql.length = 0
+
+  await fixture.app.load({ scan: true, mode: 'deep' })
+
+  assert.deepEqual(assertScanSql(fixture, 1, 1), [1])
+  const after = (await fixture.Manga.findAll({ raw: true }))[0]
+  assert.deepEqual({ url: after.url, metadataKey: after.metadataKey, status: after.status },
+    { url: 'https://e-hentai.org/g/777/Token/', metadataKey: 'ehentai:777:token', status: 'tagged' })
+})
+
+test('scan uses root nhentai meta.json as source identity', async t => {
+  const fixture = await createScanFixture(t, 0, 3)
+  const hitPath = await addScanZipBook(fixture, 'nhentai-meta-hit', { 'meta.json': JSON.stringify({ id: 547214 }) }, 'cbz')
+  const missPath = await addScanZipBook(fixture, 'nhentai-meta-miss', { 'meta.json': JSON.stringify({ id: 999999 }) })
+  const exPath = await addScanZipBook(fixture, 'nhentai-meta-with-ehviewer', {
+    'meta.json': JSON.stringify({ id: 111111 }),
+    '.ehviewer': 'VERSION2\nFixture\n12345\nAbCdEf\n'
+  })
+  await fixture.Metadata.create({ sourceKey: 'nhentai:547214', title: 'Existing nHentai metadata' })
+  const metadataBefore = await fixture.Metadata.findAll({ raw: true, order: [['sourceKey', 'ASC']] })
+  fixture.sql.length = 0
+
+  await fixture.app.load({ scan: true, mode: 'deep' })
+
+  assert.deepEqual(assertScanSql(fixture, 3, 1), [3])
+  const books = await fixture.Manga.findAll({ raw: true })
+  const byFilename = new Map(books.map(book => [path.basename(book.filepath), book]))
+  assert.deepEqual({ url: byFilename.get(path.basename(hitPath)).url,
+    metadataKey: byFilename.get(path.basename(hitPath)).metadataKey, status: byFilename.get(path.basename(hitPath)).status },
+  { url: 'https://nhentai.net/g/547214/', metadataKey: 'nhentai:547214', status: 'tagged' })
+  assert.deepEqual({ url: byFilename.get(path.basename(missPath)).url,
+    metadataKey: byFilename.get(path.basename(missPath)).metadataKey, status: byFilename.get(path.basename(missPath)).status },
+  { url: 'https://nhentai.net/g/999999/', metadataKey: null, status: 'non-tag' })
+  assert.deepEqual({ url: byFilename.get(path.basename(exPath)).url,
+    metadataKey: byFilename.get(path.basename(exPath)).metadataKey, status: byFilename.get(path.basename(exPath)).status },
+  { url: 'https://exhentai.org/g/12345/AbCdEf/', metadataKey: null, status: 'non-tag' })
+  assert.deepEqual(await fixture.Metadata.findAll({ raw: true, order: [['sourceKey', 'ASC']] }), metadataBefore)
+})
+
+test('scan falls back after ehviewer read errors and leaves invalid or absent sources untagged', async t => {
+  const fixture = await createScanFixture(t, 0, 3)
+  const fallback = await addScanBook(fixture, 'nhentai-24680')
+  const invalid = await addScanBook(fixture, 'invalid-source')
+  await addScanBook(fixture, 'plain-book')
+  const fallbackEhviewer = path.join(fallback, '.ehviewer')
+  await fs.promises.writeFile(fallbackEhviewer, 'VERSION2\nFixture fallback\n24680\nAbCdEf\n')
+  await fs.promises.writeFile(path.join(invalid, '.ehviewer'), 'VERSION2\nFixture invalid\nnot-a-gid\nnot-a-token\n')
+  await fixture.Metadata.create({ sourceKey: 'nhentai:24680', title: 'Fallback metadata' })
+  const readFile = fs.promises.readFile.bind(fs.promises)
+  t.mock.method(fs.promises, 'readFile', async filepath => {
+    if (path.resolve(String(filepath)) === path.resolve(fallbackEhviewer)) {
+      throw Object.assign(new Error('EHVIEWER_READ_FAILED'), { code: 'EIO' })
+    }
+    return readFile(filepath)
+  })
+  fixture.sql.length = 0
+
+  await fixture.app.load({ scan: true, mode: 'deep' })
+
+  assert.deepEqual(assertScanSql(fixture, 3, 1), [3])
+  const books = await fixture.Manga.findAll({ raw: true })
+  const byRelativePath = new Map(books.map(book => [book.relativePath, book]))
+  assert.deepEqual({ url: byRelativePath.get('nhentai-24680').url,
+    metadataKey: byRelativePath.get('nhentai-24680').metadataKey, status: byRelativePath.get('nhentai-24680').status },
+  { url: 'https://nhentai.net/g/24680/', metadataKey: 'nhentai:24680', status: 'tagged' })
+  for (const relativePath of ['invalid-source', 'plain-book']) {
+    assert.deepEqual({ url: byRelativePath.get(relativePath).url,
+      metadataKey: byRelativePath.get(relativePath).metadataKey, status: byRelativePath.get(relativePath).status },
+    { url: null, metadataKey: null, status: 'non-tag' })
+  }
+})
+
+test('scan does not probe ehviewer metadata again for an unchanged old record', async t => {
+  const fixture = await createScanFixture(t, 1, 1)
+  await fixture.app.load({ scan: true, mode: 'deep' })
+  const book = (await fixture.Manga.findAll({ raw: true }))[0]
+  const ehviewerPath = path.join(book.filepath, '.ehviewer')
+  await fs.promises.writeFile(ehviewerPath, 'VERSION2\nFixture\n12345\nAbCdEf\n')
+  const changedTime = new Date(new Date(book.mtime).getTime() + 60000)
+  await fs.promises.utimes(book.filepath, changedTime, changedTime)
+  const readFile = fs.promises.readFile.bind(fs.promises)
+  let ehviewerReads = 0
+  t.mock.method(fs.promises, 'readFile', async filepath => {
+    if (path.resolve(String(filepath)) === path.resolve(ehviewerPath)) ehviewerReads += 1
+    return readFile(filepath)
+  })
+  await fixture.app.load({ scan: true, mode: 'quick' })
+  assert.equal(ehviewerReads, 0)
+  await fixture.Metadata.create({ sourceKey: 'exhentai:12345:abcdef' })
+
+  await fixture.app.load({ scan: true, mode: 'deep' })
+  assert.equal(ehviewerReads, 1)
+  await fixture.app.load({ scan: true, mode: 'deep' })
+  assert.equal(ehviewerReads, 1)
+})
+
+test('scan preserves partial existing source associations while prefetching new source identities', async t => {
+  const fixture = await createScanFixture(t, 3, 3)
+  const initialPath = path.join(fixture.paths.libraryPath, 'book-000', '.ehviewer')
+  await fs.promises.writeFile(initialPath, 'VERSION2\nFixture\n12345\nAbCdEf\n')
+  await fixture.Metadata.create({ sourceKey: 'exhentai:12345:abcdef' })
+  await fixture.app.load({ scan: true, mode: 'deep' })
+  const initial = await fixture.Manga.findAll({ raw: true })
+  const partialUrl = initial.find(book => book.relativePath === 'book-001')
+  const partialKey = initial.find(book => book.relativePath === 'book-002')
+  await fixture.Manga.update({ url: 'https://exhentai.org/g/7/oldtoken/', metadataKey: null, status: 'tagged' }, { where: { id: partialUrl.id } })
+  await fixture.Manga.update({ url: null, metadataKey: 'exhentai:8:oldtoken', status: 'tagged' }, { where: { id: partialKey.id } })
+  await fs.promises.writeFile(path.join(partialUrl.filepath, '.ehviewer'), 'VERSION2\nFixture\n54321\nGhIjKl\n')
+  await fs.promises.writeFile(path.join(partialKey.filepath, '.ehviewer'), 'VERSION2\nFixture\n65432\nMnOpQr\n')
+  const changedTime = new Date(new Date(partialUrl.mtime).getTime() + 60000)
+  await Promise.all([partialUrl, partialKey].map(book => fs.promises.utimes(book.filepath, changedTime, changedTime)))
+
+  await fixture.app.load({ scan: true, mode: 'deep' })
+
+  const after = await fixture.Manga.findAll({ raw: true })
+  const afterByPath = new Map(after.map(book => [book.relativePath, book]))
+  assert.deepEqual({ url: afterByPath.get('book-000').url,
+    metadataKey: afterByPath.get('book-000').metadataKey, status: afterByPath.get('book-000').status },
+  { url: 'https://exhentai.org/g/12345/AbCdEf/', metadataKey: 'exhentai:12345:abcdef', status: 'tagged' })
+  assert.deepEqual({ url: afterByPath.get('book-001').url,
+    metadataKey: afterByPath.get('book-001').metadataKey, status: afterByPath.get('book-001').status },
+  { url: 'https://exhentai.org/g/7/oldtoken/', metadataKey: null, status: 'tagged' })
+  assert.deepEqual({ url: afterByPath.get('book-002').url,
+    metadataKey: afterByPath.get('book-002').metadataKey, status: afterByPath.get('book-002').status },
+  { url: null, metadataKey: 'exhentai:8:oldtoken', status: 'tagged' })
 })

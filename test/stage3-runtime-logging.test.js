@@ -40,7 +40,7 @@ test('library scan records lifecycle and finishes its runtime task with scan cou
       capabilities: { canMutateLibrary: true }
     },
     Manga: { findAll: async () => [row], destroy: async () => {} },
-    getMetadata: () => ({}),
+    getMetadata: () => ({ findAll: async () => [] }),
     getSetting: () => ({ library: root, scanConcurrency: 1 }),
     books: { getEffectiveBooks: async () => [row], invalidateTagCatalog: () => {} },
     coordinator: { runMutation: (_name, task) => task() },
@@ -86,7 +86,7 @@ test('library scan records a moved registered book without counting it as a fail
       update: async (values, options) => updates.push({ values, options }),
       destroy: async () => {}
     },
-    getMetadata: () => ({}),
+    getMetadata: () => ({ findAll: async () => [] }),
     getSetting: () => ({ library: root, scanConcurrency: 1 }),
     books: { getEffectiveBooks: async () => [row], invalidateTagCatalog: () => {} },
     coordinator: { runMutation: (_name, task) => task() },
@@ -138,7 +138,7 @@ test('library scan counts only persisted additions, updates, and moves', async t
             create: write,
             destroy: async () => assert.fail('a discovered book must keep its registration')
           },
-          getMetadata: () => ({}),
+          getMetadata: () => ({ findAll: async () => [] }),
           getSetting: () => ({ library: libraryPath, scanConcurrency: 1 }),
           books: { getEffectiveBooks: async () => rows, invalidateTagCatalog: () => {} },
           coordinator: { runMutation: (_name, task) => task() },

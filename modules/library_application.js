@@ -6,10 +6,11 @@ const sharp = require('sharp')
 const { ValidationError } = require('sequelize')
 const { getBookFilelist, geneCover, getImageListByBook, deleteImageFromBook } = require('../fileLoader/index.js')
 const { getEhviewerDataFromArchive } = require('../fileLoader/archive.js')
-const { getEhviewerDataFromZip } = require('../fileLoader/zip.js')
+const { getEhviewerDataFromZip, getNhentaiIdFromZip } = require('../fileLoader/zip.js')
 const { readEhviewerFile } = require('../fileLoader/ehviewer.js')
 const { findSameFile } = require('../fileLoader/folder.js')
 const { createBookDetailService } = require('./book_detail.js')
+const { extractNhentaiId } = require('./nhentai.js')
 const { atomicWriteJson, extractMetadataSourceKey } = require('./audit/utils.js')
 const { pathIdentityKey, relativeLibraryPath } = require('./runtime/app_runtime.js')
 
@@ -146,6 +147,8 @@ const createLibraryApplication = ({ runtime, Manga, getMetadata, getSetting, get
       }
     }
     const existing = (await Manga.findAll({ attributes: MANGA_SCAN_ATTRIBUTES, raw: true })).map(item => ({ ...item, exist: false }))
+    const metadataSourceKeys = new Set((await getMetadata().findAll({ attributes: ['sourceKey'], raw: true }))
+      .map(item => item.sourceKey).filter(Boolean))
     const byPath = new Map(existing.map(item => [pathIdentityKey(item.filepath || ''), item]))
     const exclude = getSetting().excludeFile ? new RegExp(getSetting().excludeFile) : null
     const files = (await getBookFilelist(library)).filter(file => !exclude || !exclude.test(file.filepath))
@@ -176,6 +179,34 @@ const createLibraryApplication = ({ runtime, Manga, getMetadata, getSetting, get
         details: { errorCode: error.code || 'LIBRARY_SCAN_ITEM_FAILED' }
       })
     }
+    const getSourceFields = async (file, previous) => {
+      const refreshSource = previous?.status === 'non-tag' && previous?.url && !previous?.metadataKey
+      if ((previous?.url || previous?.metadataKey) && !refreshSource) return {}
+      let url = null
+      try {
+        const ehviewer = await readEhviewerData(file.filepath)
+        if (ehviewer?.gid && ehviewer?.token) {
+          const candidates = [
+            `https://exhentai.org/g/${ehviewer.gid}/${ehviewer.token}/`,
+            `https://e-hentai.org/g/${ehviewer.gid}/${ehviewer.token}/`
+          ].map(candidate => ({ url: candidate, sourceKey: extractMetadataSourceKey(candidate) }))
+          const matched = candidates.find(candidate => metadataSourceKeys.has(candidate.sourceKey))
+          url = (matched || candidates[0]).url
+        }
+      } catch {}
+      if (!url && file.type === 'zip') {
+        const nhentaiId = await getNhentaiIdFromZip(file.filepath)
+        if (nhentaiId) url = `https://nhentai.net/g/${nhentaiId}/`
+      }
+      if (!url) {
+        const nhentaiId = extractNhentaiId(file.filepath)
+        if (nhentaiId) url = `https://nhentai.net/g/${nhentaiId}/`
+      }
+      const sourceKey = extractMetadataSourceKey(url)
+      if (!sourceKey) return {}
+      return { url, metadataKey: metadataSourceKeys.has(sourceKey) ? sourceKey : null,
+        status: metadataSourceKeys.has(sourceKey) ? 'tagged' : 'non-tag' }
+    }
     const prepareScanItem = async file => {
       const old = byPath.get(pathIdentityKey(file.filepath))
       // Finding the file is enough to keep its registration if inspection fails.
@@ -185,21 +216,31 @@ const createLibraryApplication = ({ runtime, Manga, getMetadata, getSetting, get
         const stat = await fs.promises.stat(file.filepath)
         const unchanged = old && String(old.mtime) === stat.mtime.toISOString() &&
           (file.type === 'folder' || Number(old.bundleSize) === Number(stat.size))
+        const refreshSource = old?.status === 'non-tag' && old?.url && !old?.metadataKey
         if (unchanged) {
-          old.exist = true
-          return { kind: 'unchanged', file }
+          if (!refreshSource) {
+            old.exist = true
+            return { kind: 'unchanged', file }
+          }
+          const sourceFields = await getSourceFields(file, old)
+          if (!Object.keys(sourceFields).length || Object.entries(sourceFields).every(([key, value]) => value === old[key])) {
+            return { kind: 'unchanged', file }
+          }
+          return { kind: 'write', file, operation: 'updated', bookId: old.id, values: sourceFields }
         }
         if (!old) {
           const matched = await findSameFile(file.filepath, file.type, Manga)
           const previous = matched && existing.find(item => item.id === matched.id)
           if (previous && !previous.exist && !files.some(item => path.resolve(item.filepath) === path.resolve(previous.filepath))) {
             previous.exist = true
-            return { kind: 'write', file, operation: 'moved', bookId: previous.id, values: pathFields(file.filepath) }
+            return { kind: 'write', file, operation: 'moved', bookId: previous.id,
+              values: { ...pathFields(file.filepath), ...await getSourceFields(file, previous) } }
           }
         }
         const cover = await readCover(file)
+        const sourceFields = await getSourceFields(file, old)
         // Physical refresh must not replace edited titles/tags with filenames.
-        const updates = { ...cover, ...pathFields(file.filepath), type: file.type, exist: true }
+        const updates = { ...cover, ...pathFields(file.filepath), type: file.type, exist: true, ...sourceFields }
         if (old) {
           return { kind: 'write', file, operation: 'updated', bookId: old.id, values: updates }
         }
