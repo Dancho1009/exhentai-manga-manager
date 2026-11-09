@@ -109,6 +109,9 @@
               <el-descriptions-item :label="$t('m.englishTitle')+':'">{{bookDetail.title}}</el-descriptions-item>
               <el-descriptions-item :label="$t('m.filename')+':'">{{returnFileNameWithExt(bookDetail.filepath)}}</el-descriptions-item>
               <el-descriptions-item :label="$t('m.fileLocation')+':'">{{returnDirname(bookDetail.filepath)}}</el-descriptions-item>
+              <el-descriptions-item v-if="isNhentaiUrl(bookDetail.url)" :label="$t('audit.currentUrl')+':'">
+                <span class="url-link" @click="openUrl(bookDetail.url)">{{bookDetail.url}}</span>
+              </el-descriptions-item>
               <el-descriptions-item v-if="showEhAvailability()" :label="$t('audit.sourceAvailability')+':'">
                 <div class="source-availability">
                   <div class="source-availability-toolbar">
