@@ -106,19 +106,28 @@ const getBookFileSnapshot = async ({ filepath, type, bookType }) => {
   return { bundleSize: stat.size, mtime: stat.mtime.toISOString(), mtimeMs: stat.mtimeMs }
 }
 
-const prepareZipRepair = async ({ filepath, entryPath, content, identity, backupPath }) => {
+const prepareZipRepair = async ({ filepath, entryPath, content, identity, backupPath, repairKind }) => {
   const sourceZip = new AdmZip(filepath)
   const before = snapshotZipEntries(sourceZip)
   const normalizedEntryPath = normalizeEntryPath(entryPath)
   const matchingEntries = sourceZip.getEntries().filter(entry => !entry.isDirectory && normalizeEntryPath(entry.entryName) === normalizedEntryPath)
-  if (matchingEntries.length !== 1 || path.posix.basename(normalizedEntryPath) !== '.ehviewer') {
-    throw new Error('EHVIEWER_REPAIR_TARGET_NOT_UNIQUE')
+  const creating = repairKind === 'ehviewer-create-from-current-source'
+  const markerEntries = sourceZip.getEntries().filter(entry => !entry.isDirectory && path.posix.basename(normalizeEntryPath(entry.entryName)) === '.ehviewer')
+  if (path.posix.basename(normalizedEntryPath) !== '.ehviewer' || (creating && normalizedEntryPath !== '.ehviewer')) {
+    throw new Error('EHVIEWER_REPAIR_TARGET_INVALID')
+  }
+  if (creating && markerEntries.length > 0) {
+    throw new Error('EHVIEWER_REPAIR_TARGET_EXISTS')
+  }
+  if (!creating && matchingEntries.length !== 1) {
+    throw new Error(creating ? 'EHVIEWER_REPAIR_TARGET_EXISTS' : 'EHVIEWER_REPAIR_TARGET_NOT_UNIQUE')
   }
 
   const originalHash = await copyAndVerifyBackup(filepath, backupPath)
   const preparedPath = path.join(path.dirname(filepath), `.${path.basename(filepath)}.audit-${nanoid(10)}.tmp${path.extname(filepath)}`)
   try {
-    sourceZip.updateFile(matchingEntries[0].entryName, content)
+    if (creating) sourceZip.addFile(normalizedEntryPath, content)
+    else sourceZip.updateFile(matchingEntries[0].entryName, content)
     sourceZip.writeZip(preparedPath)
     const verifiedZip = new AdmZip(preparedPath)
     const after = snapshotZipEntries(verifiedZip)
@@ -130,12 +139,19 @@ const prepareZipRepair = async ({ filepath, entryPath, content, identity, backup
     throw error
   }
 
-  return { preparedPath, targetPath: filepath, originalHash }
+  return { preparedPath, targetPath: filepath, originalHash, targetExists: true }
 }
 
-const prepareFolderRepair = async ({ filepath, entryPath, content, identity, backupPath }) => {
+const prepareFolderRepair = async ({ filepath, entryPath, content, identity, backupPath, repairKind }) => {
   const targetPath = resolveFolderEntryPath(filepath, entryPath)
-  const originalHash = await copyAndVerifyBackup(targetPath, backupPath)
+  const creating = repairKind === 'ehviewer-create-from-current-source'
+  if (creating && normalizeEntryPath(entryPath || '.ehviewer') !== '.ehviewer') {
+    throw new Error('EHVIEWER_REPAIR_TARGET_INVALID')
+  }
+  const targetExists = fs.existsSync(targetPath)
+  if (creating && targetExists) throw new Error('EHVIEWER_REPAIR_TARGET_EXISTS')
+  if (!creating && !targetExists) throw new Error('EHVIEWER_REPAIR_TARGET_NOT_FOUND')
+  const originalHash = targetExists ? await copyAndVerifyBackup(targetPath, backupPath) : null
   const preparedPath = path.join(path.dirname(targetPath), `.${path.basename(targetPath)}.audit-${nanoid(10)}.tmp`)
   try {
     await fs.promises.writeFile(preparedPath, content)
@@ -144,7 +160,7 @@ const prepareFolderRepair = async ({ filepath, entryPath, content, identity, bac
     await fs.promises.rm(preparedPath, { force: true }).catch(() => {})
     throw error
   }
-  return { preparedPath, targetPath, originalHash }
+  return { preparedPath, targetPath, originalHash, targetExists }
 }
 
 const prepareEhviewerRepair = async ({ action, backupDir }) => {
@@ -153,13 +169,14 @@ const prepareEhviewerRepair = async ({ action, backupDir }) => {
   const identity = normalizeEhviewerIdentity(action.identity)
   if (!identity) throw new Error('EHVIEWER_RECOVERY_METADATA_INVALID')
   const content = buildEhviewerVersion2Buffer({ ...identity, pages: action.pages })
+  const creating = action.repairKind === 'ehviewer-create-from-current-source'
   const backupRoot = path.join(backupDir, 'ehviewer-sources', String(action.bookId || nanoid(8)))
   const sourceName = action.bookType === 'folder' ? '.ehviewer.original' : path.basename(action.filepath)
-  const backupPath = path.join(backupRoot, sourceName)
+  const backupPath = creating && action.bookType === 'folder' ? null : path.join(backupRoot, sourceName)
   const prepared = action.bookType === 'folder'
-    ? await prepareFolderRepair({ filepath: action.filepath, entryPath: action.entryPath, content, identity, backupPath })
-    : await prepareZipRepair({ filepath: action.filepath, entryPath: action.entryPath, content, identity, backupPath })
-  const rollbackPath = `${prepared.targetPath}.audit-rollback-${nanoid(10)}`
+    ? await prepareFolderRepair({ filepath: action.filepath, entryPath: action.entryPath, content, identity, backupPath, repairKind: action.repairKind })
+    : await prepareZipRepair({ filepath: action.filepath, entryPath: action.entryPath, content, identity, backupPath, repairKind: action.repairKind })
+  const rollbackPath = prepared.targetExists ? `${prepared.targetPath}.audit-rollback-${nanoid(10)}` : null
   let applied = false
 
   return {
@@ -168,8 +185,8 @@ const prepareEhviewerRepair = async ({ action, backupDir }) => {
     identity,
     async apply() {
       if (applied) return
-      if (await hashFile(prepared.targetPath) !== prepared.originalHash) throw new Error('APPROVAL_STALE_FILE_HASH')
-      await fs.promises.rename(prepared.targetPath, rollbackPath)
+      if (prepared.targetExists && await hashFile(prepared.targetPath) !== prepared.originalHash) throw new Error('APPROVAL_STALE_FILE_HASH')
+      if (prepared.targetExists) await fs.promises.rename(prepared.targetPath, rollbackPath)
       try {
         await fs.promises.rename(prepared.preparedPath, prepared.targetPath)
         if (action.bookType === 'folder') {
@@ -182,25 +199,25 @@ const prepareEhviewerRepair = async ({ action, backupDir }) => {
         applied = true
       } catch (error) {
         await fs.promises.rm(prepared.targetPath, { force: true }).catch(() => {})
-        await fs.promises.rename(rollbackPath, prepared.targetPath).catch(() => {})
+        if (prepared.targetExists) await fs.promises.rename(rollbackPath, prepared.targetPath).catch(() => {})
         throw error
       }
     },
     async rollback() {
       if (applied) {
         await fs.promises.rm(prepared.targetPath, { force: true }).catch(() => {})
-        await fs.promises.rename(rollbackPath, prepared.targetPath)
+        if (prepared.targetExists) await fs.promises.rename(rollbackPath, prepared.targetPath)
         applied = false
       } else {
         await fs.promises.rm(prepared.preparedPath, { force: true }).catch(() => {})
       }
     },
     async finalize() {
-      if (applied) await fs.promises.rm(rollbackPath, { force: true })
+      if (applied && prepared.targetExists) await fs.promises.rm(rollbackPath, { force: true })
     },
     async snapshot() {
       return action.bookType === 'folder'
-        ? await getFolderSnapshot(action.filepath, new Set([path.resolve(rollbackPath)]))
+        ? await getFolderSnapshot(action.filepath, new Set(rollbackPath ? [path.resolve(rollbackPath)] : []))
         : await getBookFileSnapshot(action)
     }
   }

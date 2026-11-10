@@ -227,7 +227,7 @@
           </el-checkbox>
           <el-alert v-if="selectedAnomaly.action?.repairKind === 'manual-source-selection'" class="manual-source-alert" type="success" :closable="false" :title="$t('audit.manualSourceSelected')" show-icon />
         </section>
-        <section v-if="selectedAnomaly.type === 'ehviewer-invalid'" class="ehviewer-recovery-preview" aria-labelledby="ehviewer-recovery-title">
+        <section v-if="['ehviewer-invalid', 'ehviewer-absent'].includes(selectedAnomaly.type)" class="ehviewer-recovery-preview" aria-labelledby="ehviewer-recovery-title">
           <div class="ehviewer-recovery-heading">
             <div>
               <strong id="ehviewer-recovery-title">{{ $t('audit.ehviewerRecoveryPreviewTitle') }}</strong>
@@ -870,8 +870,14 @@ const selectedAnomalyPosition = computed(() => anomalyNavigation.value.position)
 const previousAnomaly = computed(() => anomalyNavigation.value.previous)
 const nextAnomaly = computed(() => anomalyNavigation.value.next)
 const bookTitle = computed(() => bookPreview.value?.title_jpn || bookPreview.value?.title || '')
+const ehviewerRecoverySourceUrl = computed(() => {
+  const identity = selectedAnomaly.value?.action?.identity
+  return bookPreview.value?.url || currentEvidenceUrl.value || (identity?.gid && identity?.token
+    ? `https://exhentai.org/g/${identity.gid}/${identity.token}/`
+    : '')
+})
 const ehviewerRecoveryPreview = computed(() => buildEhviewerRecoveryPreview({
-  url: bookPreview.value?.url || currentEvidenceUrl.value,
+  url: ehviewerRecoverySourceUrl.value,
   pages: selectedAnomaly.value?.action?.pages ?? selectedAnomaly.value?.evidence?.localPages
 }))
 const availabilityLabel = value => {

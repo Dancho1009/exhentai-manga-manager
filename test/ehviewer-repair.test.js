@@ -113,6 +113,144 @@ test('folder repair can be rolled back without changing the original marker', as
   assert.equal(await fs.promises.readFile(path.join(folderpath, '.ehviewer'), 'utf8'), 'invalid marker')
 })
 
+test('missing folder marker is created with the official header and rolls back by removing only the new file', async t => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'ehviewer-folder-create-'))
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true }))
+  const folderpath = path.join(root, 'book')
+  await fs.promises.mkdir(folderpath)
+  await fs.promises.writeFile(path.join(folderpath, '001.jpg'), 'image')
+  const repair = await prepareEhviewerRepair({
+    action: {
+      type: 'repair-ehviewer',
+      repairKind: 'ehviewer-create-from-current-source',
+      bookType: 'folder',
+      bookId: 'folder-create-book',
+      filepath: folderpath,
+      entryPath: '.ehviewer',
+      pages: 1,
+      identity: { gid: '123456', token: 'abcdef1234' }
+    },
+    backupDir: path.join(root, 'backup')
+  })
+  assert.equal(repair.backupPath, null)
+  await repair.apply()
+  assert.equal(await fs.promises.readFile(path.join(folderpath, '.ehviewer'), 'utf8'), 'VERSION2\n00000000\n123456\nabcdef1234\n1\n-1\n-1\n1\n')
+  await repair.rollback()
+  assert.equal(fs.existsSync(path.join(folderpath, '.ehviewer')), false)
+  assert.equal(await fs.promises.readFile(path.join(folderpath, '001.jpg'), 'utf8'), 'image')
+})
+
+test('existing replacement action rejects a missing folder marker instead of creating one', async t => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'ehviewer-folder-replace-missing-'))
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true }))
+  const folderpath = path.join(root, 'book')
+  await fs.promises.mkdir(folderpath)
+  await assert.rejects(prepareEhviewerRepair({
+    action: {
+      type: 'repair-ehviewer',
+      repairKind: 'ehviewer-rebuild-from-current-metadata',
+      bookType: 'folder',
+      bookId: 'folder-replace-book',
+      filepath: folderpath,
+      entryPath: '.ehviewer',
+      pages: 1,
+      identity: { gid: '123456', token: 'abcdef1234' }
+    },
+    backupDir: path.join(root, 'backup')
+  }), /EHVIEWER_REPAIR_TARGET_NOT_FOUND/)
+})
+
+test('missing ZIP and CBZ markers are added without changing other entries', async t => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'ehviewer-archive-create-'))
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true }))
+  for (const extension of ['zip', 'cbz']) {
+    const filepath = path.join(root, `book.${extension}`)
+    const sourceZip = new AdmZip()
+    sourceZip.addFile('001.jpg', Buffer.from(`image-${extension}`))
+    sourceZip.addFile('note.txt', Buffer.from(`note-${extension}`))
+    await fs.promises.writeFile(filepath, sourceZip.toBuffer())
+    const repair = await prepareEhviewerRepair({
+      action: {
+        type: 'repair-ehviewer',
+        repairKind: 'ehviewer-create-from-current-source',
+        bookType: extension,
+        bookId: `${extension}-create-book`,
+        filepath,
+        entryPath: '.ehviewer',
+        pages: 1,
+        identity: { gid: '123456', token: 'abcdef1234' }
+      },
+      backupDir: path.join(root, 'backup')
+    })
+    await repair.apply()
+    const zip = new AdmZip(filepath)
+    assert.equal(zip.getEntry('.ehviewer').getData().toString('utf8'), 'VERSION2\n00000000\n123456\nabcdef1234\n1\n-1\n-1\n1\n')
+    assert.equal(zip.getEntry('001.jpg').getData().toString('utf8'), `image-${extension}`)
+    assert.equal(zip.getEntry('note.txt').getData().toString('utf8'), `note-${extension}`)
+    assert.equal(new AdmZip(repair.backupPath).getEntry('.ehviewer'), null)
+    await repair.finalize()
+  }
+})
+
+test('missing-marker creation rejects existing valid, invalid, and ambiguous targets', async t => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'ehviewer-create-existing-'))
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true }))
+  for (const [name, marker] of [['valid', 'VERSION2\n00000000\n123456\nabcdef1234\n1\n-1\n-1\n1\n'], ['invalid', 'broken marker']]) {
+    const folderpath = path.join(root, name)
+    await fs.promises.mkdir(folderpath)
+    await fs.promises.writeFile(path.join(folderpath, '.ehviewer'), marker)
+    await assert.rejects(prepareEhviewerRepair({
+      action: {
+        type: 'repair-ehviewer',
+        repairKind: 'ehviewer-create-from-current-source',
+        bookType: 'folder',
+        bookId: `${name}-book`,
+        filepath: folderpath,
+        entryPath: '.ehviewer',
+        pages: 1,
+        identity: { gid: '123456', token: 'abcdef1234' }
+      },
+      backupDir: path.join(root, 'backup')
+    }), /EHVIEWER_REPAIR_TARGET_EXISTS/)
+  }
+  const filepath = path.join(root, 'ambiguous.zip')
+  const zip = new AdmZip()
+  zip.addFile('.ehviewer', Buffer.from('one'))
+  zip.addFile('nested/.ehviewer', Buffer.from('two'))
+  await fs.promises.writeFile(filepath, zip.toBuffer())
+  await assert.rejects(prepareEhviewerRepair({
+    action: {
+      type: 'repair-ehviewer',
+      repairKind: 'ehviewer-create-from-current-source',
+      bookType: 'zip',
+      bookId: 'ambiguous-book',
+      filepath,
+      entryPath: '.ehviewer',
+      pages: 1,
+      identity: { gid: '123456', token: 'abcdef1234' }
+    },
+    backupDir: path.join(root, 'backup')
+  }), /EHVIEWER_REPAIR_TARGET_EXISTS/)
+
+  const nestedOnlyPath = path.join(root, 'nested-only.zip')
+  const nestedOnlyZip = new AdmZip()
+  nestedOnlyZip.addFile('nested/.ehviewer', Buffer.from('nested marker'))
+  await fs.promises.writeFile(nestedOnlyPath, nestedOnlyZip.toBuffer())
+  await assert.rejects(prepareEhviewerRepair({
+    action: {
+      type: 'repair-ehviewer',
+      repairKind: 'ehviewer-create-from-current-source',
+      bookType: 'zip',
+      bookId: 'nested-only-book',
+      filepath: nestedOnlyPath,
+      entryPath: '.ehviewer',
+      pages: 1,
+      identity: { gid: '123456', token: 'abcdef1234' }
+    },
+    backupDir: path.join(root, 'backup')
+  }), /EHVIEWER_REPAIR_TARGET_EXISTS/)
+})
+
 test('RAR and 7z-family repairs remain report-only', () => {
   for (const extension of ['.rar', '.cbr', '.7z', '.cb7']) {
     assert.deepEqual(getEhviewerRepairSupport({ filepath: `book${extension}`, type: 'archive' }), {
@@ -208,4 +346,66 @@ test('approved ehviewer repair rolls back on transaction failure and only update
   assert.equal(sharedMetadata.title, 'Current metadata title')
   assert.deepEqual(sharedMetadata.tags, { artist: ['artist'] })
   assert.equal(repairedBook.bundleSize, (await fs.promises.stat(filepath)).size)
+})
+
+test('missing-marker approval does not invoke online repair validation', async t => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'ehviewer-create-execution-'))
+  const library = path.join(root, 'Library')
+  const auditStorePath = path.join(root, 'audit')
+  const executionDir = path.join(auditStorePath, 'executions', 'create-ehviewer')
+  await Promise.all([fs.promises.mkdir(library, { recursive: true }), fs.promises.mkdir(executionDir, { recursive: true })])
+  const filepath = path.join(library, 'book.zip')
+  const zip = new AdmZip()
+  zip.addFile('001.jpg', Buffer.from('image-content'))
+  await fs.promises.writeFile(filepath, zip.toBuffer())
+  const stat = await fs.promises.stat(filepath)
+  const databasePath = path.join(root, 'database.sqlite')
+  const metadataPath = path.join(root, 'metadata.sqlite')
+  const Manga = prepareMangaModel(databasePath)
+  const Metadata = prepareMetadataModel(metadataPath)
+  t.after(async () => {
+    await Promise.all([Manga.sequelize.close(), Metadata.sequelize.close()])
+    await fs.promises.rm(root, { recursive: true, force: true })
+  })
+  await Promise.all([Manga.sync(), Metadata.sync()])
+  const url = 'https://exhentai.org/g/3865827/75be22627a/'
+  const sourceKey = extractMetadataSourceKey(url)
+  await Manga.create({ id: 'create-book', title: 'Local title', hash: 'create-hash', metadataKey: sourceKey, filepath, type: 'zip', pageCount: 1, bundleSize: stat.size, mtime: stat.mtime.toISOString(), coverHash: 'cover', status: 'tagged', url, readCount: 7 })
+  await Metadata.create({ sourceKey, hash: 'create-hash', title: 'Current metadata title', status: 'tagged', url })
+  const anomaly = {
+    id: 'absent-ehviewer',
+    type: 'ehviewer-absent',
+    action: {
+      type: 'repair-ehviewer',
+      repairKind: 'ehviewer-create-from-current-source',
+      bookType: 'zip',
+      bookId: 'create-book',
+      filepath,
+      entryPath: '.ehviewer',
+      expectedSize: stat.size,
+      expectedMtimeMs: stat.mtimeMs,
+      currentUrl: url,
+      pages: 1,
+      identity: { gid: '3865827', token: '75be22627a' }
+    }
+  }
+  const reportId = 'anomaly:ehviewer-create'
+  const result = await executeApprovedActions({
+    taskType: 'anomaly',
+    anomalyReport: { reportId, executable: true, anomalies: [anomaly] },
+    anomalyReview: { reportId, actionIds: [anomaly.id] },
+    executionId: 'create-ehviewer',
+    executionDir,
+    auditStorePath,
+    Manga,
+    Metadata,
+    databasePath,
+    metadataPath,
+    collectionList: [],
+    rendererState: {},
+    verifyRepairAction: async () => { throw new Error('ONLINE_REPAIR_VALIDATION_MUST_NOT_RUN') }
+  })
+  assert.equal(result.repairedCount, 1)
+  assert.equal(new AdmZip(filepath).getEntry('.ehviewer').getData().toString('utf8'), 'VERSION2\n00000000\n3865827\n75be22627a\n1\n-1\n-1\n1\n')
+  assert.equal((await Metadata.findByPk(sourceKey)).title, 'Current metadata title')
 })

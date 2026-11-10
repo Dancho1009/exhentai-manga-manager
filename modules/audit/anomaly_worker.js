@@ -273,6 +273,51 @@ runtime.run(async ({ isCancelled, assertNotCancelled, progress, log }) => {
             : null
         }))
       }
+      if (ehviewer?.status === 'absent') {
+        const currentUrl = String(wrapped.effective.url || '').trim()
+        const metadataKey = String(wrapped.raw.metadataKey || '').trim()
+        const urlIdentity = normalizeEhviewerIdentity(extractEhentaiIdentity(currentUrl))
+        const metadataKeyMatch = metadataKey.match(/^(?:exhentai|ehentai):([1-9]\d*):([0-9a-f]{10})$/i)
+        const metadataKeyIdentity = normalizeEhviewerIdentity(metadataKeyMatch
+          ? { gid: metadataKeyMatch[1], token: metadataKeyMatch[2] }
+          : null)
+        const identityConflict = (currentUrl && getMetadataSourceProvider(currentUrl) !== 'ehentai') ||
+          (metadataKey && !metadataKeyMatch) ||
+          (urlIdentity && metadataKeyIdentity && (
+          urlIdentity.gid !== metadataKeyIdentity.gid || urlIdentity.token !== metadataKeyIdentity.token
+          ))
+        const recoveryIdentity = identityConflict ? null : urlIdentity || metadataKeyIdentity
+        const recoverySupport = getEhviewerRepairSupport({ filepath: wrapped.raw.filepath, type: wrapped.raw.type })
+        const localPages = Number(health.pageCount)
+        if (recoveryIdentity && recoverySupport.supported && Number.isSafeInteger(localPages) && localPages > 0) {
+          anomalies.push(makeAnomaly('ehviewer-absent', 'high', {
+            bookId: wrapped.raw.id,
+            filepath: wrapped.raw.filepath,
+            reason: '已有 ExHentai/E-Hentai 来源，但本地缺少 .ehviewer',
+            evidence: {
+              ehviewer,
+              currentUrl: currentUrl || null,
+              metadataKey: metadataKey || null,
+              localPages,
+              recoverySupport
+            },
+            recommendedAction: 'create-ehviewer-after-approval',
+            action: {
+              type: 'repair-ehviewer',
+              repairKind: 'ehviewer-create-from-current-source',
+              bookId: wrapped.raw.id,
+              filepath: wrapped.raw.filepath,
+              bookType: wrapped.raw.type,
+              expectedSize: wrapped.actual.size,
+              expectedMtimeMs: wrapped.actual.mtimeMs,
+              currentUrl: currentUrl || null,
+              entryPath: '.ehviewer',
+              identity: recoveryIdentity,
+              pages: localPages
+            }
+          }))
+        }
+      }
       if (!ehviewer?.gid || !ehviewer?.token) continue
       const currentIdentity = extractEhentaiIdentity(wrapped.effective.url)
       const identityMatches = currentIdentity?.gid === String(ehviewer.gid) && currentIdentity?.token === String(ehviewer.token).toLowerCase()
@@ -403,9 +448,13 @@ runtime.run(async ({ isCancelled, assertNotCancelled, progress, log }) => {
           'unverified-page-mismatch'
         ].includes(item.type))
         .map(item => String(item.bookId)))
+      const absentEhviewerIds = new Set(anomalies
+        .filter(item => item.type === 'ehviewer-absent' && item.bookId)
+        .map(item => String(item.bookId)))
       const sources = []
       for (const wrapped of wrappedBooks) {
         if (!wrapped.actual || (requestedIds.size && !requestedIds.has(String(wrapped.raw.id)))) continue
+        if (absentEhviewerIds.has(String(wrapped.raw.id))) continue
         // A non-EH metadata source is not a missing or unavailable EH identity.
         if (String(wrapped.effective.url || '').trim() && getMetadataSourceProvider(wrapped.effective.url) !== 'ehentai') continue
         const currentIdentity = extractEhentaiIdentity(wrapped.effective.url)

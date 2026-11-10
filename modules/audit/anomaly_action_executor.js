@@ -219,11 +219,13 @@ const executeApprovedAnomalies = async ({
             if (approvedUrl !== effectiveUrl) throw createStaleUrlError({ action, book, metadata, effectiveUrl })
           }
           if (isAutomaticSourceReplacementBlocked(action)) throw new Error('AUTOMATIC_CROSS_SOURCE_REPAIR')
-          if (action.type === 'repair-ehviewer') {
+          if (action.type === 'repair-ehviewer' && action.repairKind !== 'ehviewer-create-from-current-source') {
             const effectiveTitle = sanitizeEhviewerTitle(effectiveBook.title_jpn || effectiveBook.title)
             if (effectiveTitle !== action.expectedTitle) throw new Error(`APPROVAL_STALE_TITLE: ${action.bookId}`)
           }
-          const prepared = await verifyRepairAction?.(action)
+          const prepared = action.type === 'repair-ehviewer' && action.repairKind === 'ehviewer-create-from-current-source'
+            ? { valid: true, identity: action.identity }
+            : await verifyRepairAction?.(action)
           if (!prepared?.valid) {
             throw createRepairValidationError({ anomaly, action, prepared, index: completed + 1, total: approvedAnomalies.length })
           }

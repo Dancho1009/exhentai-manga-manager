@@ -155,6 +155,13 @@ const makeArchiveBuffer = ({ image = 'image-one', gid = '123456', token = 'abcde
   return zip.toBuffer()
 }
 
+const makeArchiveWithoutEhviewerBuffer = ({ image = 'image-one', ancillary = null } = {}) => {
+  const zip = new AdmZip()
+  zip.addFile('001.jpg', Buffer.from(image))
+  if (ancillary) zip.addFile('note.txt', Buffer.from(ancillary))
+  return zip.toBuffer()
+}
+
 const makeSequenceArchiveBuffer = ({ names, gid = '123456', token = 'abcdef1234' } = {}) => {
   const zip = new AdmZip()
   for (const name of names) zip.addFile(name, Buffer.from(name))
@@ -168,6 +175,138 @@ const writeWorkerReport = async ({ workerFilename, root, jobId, options, onMessa
   const completed = await runAuditWorker(workerFilename, { jobId, jobDir, options, onMessage })
   return JSON.parse(await fs.promises.readFile(completed.reportPath, 'utf8'))
 }
+
+test('anomaly worker proposes a local ehviewer marker for an existing ExHentai source without online verification', async t => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'manga-audit-ehviewer-absent-'))
+  let Manga
+  let Metadata
+  t.after(async () => {
+    await Promise.allSettled([Manga?.sequelize.close(), Metadata?.sequelize.close()].filter(Boolean))
+    await fs.promises.rm(root, { recursive: true, force: true })
+  })
+  const library = path.join(root, 'Library')
+  const auditStorePath = path.join(root, 'audit')
+  await fs.promises.mkdir(library, { recursive: true })
+  const exhentaiFilepath = path.join(library, 'ex-book.zip')
+  const metadataKeyFilepath = path.join(library, 'metadata-key-book.zip')
+  const nhentaiFilepath = path.join(library, 'nh-book.zip')
+  const noSourceFilepath = path.join(library, 'no-source-book.zip')
+  const emptyFilepath = path.join(library, 'empty-book.zip')
+  await Promise.all([
+    fs.promises.writeFile(exhentaiFilepath, makeArchiveWithoutEhviewerBuffer({ ancillary: 'keep-ex' })),
+    fs.promises.writeFile(metadataKeyFilepath, makeArchiveWithoutEhviewerBuffer({ ancillary: 'keep-key' })),
+    fs.promises.writeFile(nhentaiFilepath, makeArchiveWithoutEhviewerBuffer({ ancillary: 'keep-nh' })),
+    fs.promises.writeFile(noSourceFilepath, makeArchiveWithoutEhviewerBuffer({ ancillary: 'keep-no-source' })),
+    fs.promises.writeFile(emptyFilepath, new AdmZip().toBuffer())
+  ])
+  const [exhentaiStat, metadataKeyStat, nhentaiStat, noSourceStat, emptyStat] = await Promise.all([
+    fs.promises.stat(exhentaiFilepath), fs.promises.stat(metadataKeyFilepath), fs.promises.stat(nhentaiFilepath),
+    fs.promises.stat(noSourceFilepath), fs.promises.stat(emptyFilepath)
+  ])
+  const databases = await createDatabases(root, [
+    {
+      id: 'ex-book', title: 'Ex book', hash: 'ex-hash', filepath: exhentaiFilepath, type: 'zip',
+      pageCount: 1, bundleSize: exhentaiStat.size, mtime: exhentaiStat.mtime.toISOString(), filecount: 1,
+      status: 'tagged', url: 'https://exhentai.org/g/123456/abcdef1234/'
+    },
+    {
+      id: 'metadata-key-book', title: 'Metadata key book', hash: 'metadata-key-hash', filepath: metadataKeyFilepath, type: 'zip',
+      pageCount: 1, bundleSize: metadataKeyStat.size, mtime: metadataKeyStat.mtime.toISOString(), filecount: 1,
+      status: 'tagged', url: 'https://e-hentai.org/g/123457/abcdef1234/'
+    },
+    {
+      id: 'nh-book', title: 'nH book', hash: 'nh-hash', filepath: nhentaiFilepath, type: 'zip',
+      pageCount: 1, bundleSize: nhentaiStat.size, mtime: nhentaiStat.mtime.toISOString(), filecount: 1,
+      status: 'tagged', url: 'https://nhentai.net/g/777/'
+    },
+    {
+      id: 'no-source-book', title: 'No source book', hash: 'no-source-hash', filepath: noSourceFilepath, type: 'zip',
+      pageCount: 1, bundleSize: noSourceStat.size, mtime: noSourceStat.mtime.toISOString(), filecount: 0,
+      status: 'non-tag', url: ''
+    },
+    {
+      id: 'empty-book', title: 'Empty book', hash: 'empty-hash', filepath: emptyFilepath, type: 'zip',
+      pageCount: 0, bundleSize: emptyStat.size, mtime: emptyStat.mtime.toISOString(), filecount: 0,
+      status: 'non-tag', url: ''
+    }
+  ])
+  Manga = prepareMangaModel(databases.databasePath)
+  Metadata = prepareMetadataModel(databases.metadataPath)
+  await Manga.update({ url: null }, { where: { id: 'metadata-key-book' } })
+  await Metadata.update({ url: null }, { where: { sourceKey: 'ehentai:123457:abcdef1234' } })
+  const report = await writeWorkerReport({
+    workerFilename: 'anomaly_worker.js', root, jobId: 'ehviewer-absent-job',
+    options: { library, auditStorePath, onlinePolicy: 'none', forceLocal: true, ...databases }
+  })
+  const absent = report.anomalies.find(item => item.bookId === 'ex-book' && item.type === 'ehviewer-absent')
+  assert.ok(absent)
+  assert.equal(absent.action?.type, 'repair-ehviewer')
+  assert.equal(absent.action?.repairKind, 'ehviewer-create-from-current-source')
+  assert.equal(absent.action?.currentUrl, 'https://exhentai.org/g/123456/abcdef1234/')
+  assert.deepEqual(absent.action?.identity, { gid: '123456', token: 'abcdef1234' })
+  assert.equal(absent.action?.pages, 1)
+  assert.equal(absent.action?.entryPath, '.ehviewer')
+  assert.equal(absent.evidence?.localPages, 1)
+  assert.equal(classifyAnomalyAction(absent).actionPolicy, 'batch-safe')
+
+  const availabilityCache = await EhentaiAvailabilityCache.open(auditStorePath)
+  for (const site of ['ehentai', 'exhentai']) {
+    await availabilityCache.set({
+      site, gid: '123456', token: 'abcdef1234', status: 'available', httpStatus: 200, checkedAt: Date.now()
+    })
+  }
+  await availabilityCache.close()
+  const onlineReport = await writeWorkerReport({
+    workerFilename: 'anomaly_worker.js', root, jobId: 'ehviewer-absent-online-policy',
+    options: { library, auditStorePath, onlinePolicy: 'urls', forceLocal: true, ...databases }
+  })
+  assert.equal(onlineReport.summary.onlineIdentities, 0)
+
+  const metadataKeyAnomaly = report.anomalies.find(item => item.bookId === 'metadata-key-book' && item.type === 'ehviewer-absent')
+  assert.ok(metadataKeyAnomaly)
+  assert.equal(metadataKeyAnomaly.action?.currentUrl, null)
+  assert.deepEqual(metadataKeyAnomaly.action?.identity, { gid: '123457', token: 'abcdef1234' })
+  assert.equal(report.anomalies.some(item => item.bookId === 'nh-book' && item.type === 'ehviewer-absent'), false)
+  assert.equal(report.anomalies.some(item => item.bookId === 'no-source-book' && item.type === 'ehviewer-absent'), false)
+  assert.equal(report.anomalies.some(item => item.bookId === 'empty-book' && item.type === 'ehviewer-absent'), false)
+})
+
+test('anomaly worker does not create an ehviewer action for cross-source URL and metadata key conflicts', async t => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'manga-audit-ehviewer-source-conflict-'))
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true }))
+  const library = path.join(root, 'Library')
+  const auditStorePath = path.join(root, 'audit')
+  await fs.promises.mkdir(library, { recursive: true })
+  const exFilepath = path.join(library, 'ex-conflict.zip')
+  const nhFilepath = path.join(library, 'nh-conflict.zip')
+  await Promise.all([
+    fs.promises.writeFile(exFilepath, makeArchiveWithoutEhviewerBuffer()),
+    fs.promises.writeFile(nhFilepath, makeArchiveWithoutEhviewerBuffer())
+  ])
+  const [exStat, nhStat] = await Promise.all([fs.promises.stat(exFilepath), fs.promises.stat(nhFilepath)])
+  const databases = await createDatabases(root, [
+    {
+      id: 'ex-conflict', title: 'Ex conflict', hash: 'ex-conflict-hash', filepath: exFilepath, type: 'zip',
+      pageCount: 1, bundleSize: exStat.size, mtime: exStat.mtime.toISOString(), filecount: 1,
+      status: 'tagged', url: 'https://exhentai.org/g/123456/abcdef1234/'
+    },
+    {
+      id: 'nh-conflict', title: 'nH conflict', hash: 'nh-conflict-hash', filepath: nhFilepath, type: 'zip',
+      pageCount: 1, bundleSize: nhStat.size, mtime: nhStat.mtime.toISOString(), filecount: 1,
+      status: 'tagged', url: 'https://nhentai.net/g/777/'
+    }
+  ])
+  const database = await open({ filename: databases.databasePath, driver: sqlite3.Database })
+  await database.run('UPDATE Mangas SET metadataKey = ? WHERE id = ?', ['nhentai:999', 'ex-conflict'])
+  await database.run('UPDATE Mangas SET metadataKey = ? WHERE id = ?', ['exhentai:999999:abcdef1234', 'nh-conflict'])
+  await database.close()
+  const report = await writeWorkerReport({
+    workerFilename: 'anomaly_worker.js', root, jobId: 'ehviewer-source-conflict-job',
+    options: { library, auditStorePath, onlinePolicy: 'none', forceLocal: true, ...databases }
+  })
+  assert.equal(report.anomalies.some(item => item.bookId === 'ex-conflict' && item.type === 'ehviewer-absent'), false)
+  assert.equal(report.anomalies.some(item => item.bookId === 'nh-conflict' && item.type === 'ehviewer-absent'), false)
+})
 
 test('anomaly performance reports cache hits and forced reads without changing results', async t => {
   const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'manga-audit-performance-worker-'))
@@ -511,7 +650,8 @@ test('manual confirmations survive repeated scans but retain local gaps, incompl
   } finally { await cache.close() }
   const online = await writeWorkerReport({ workerFilename: 'anomaly_worker.js', root, jobId: 'online-confirmed', options: { ...options, onlinePolicy: 'urls' } })
   assert.equal(online.summary.onlineIdentities, 1)
-  assert.equal(online.anomalies.filter(item => item.type === 'gallery-copyright').length, 3)
+  assert.equal(online.anomalies.filter(item => item.type === 'gallery-copyright').length, 1)
+  assert.equal(online.anomalies.find(item => item.type === 'gallery-copyright')?.bookId, 'conflicting')
   assert.equal(online.anomalies.some(item => item.type === 'ehviewer-url-conflict-online'), false)
   for (const [filepath, bytes] of bytesByPath) assert.deepEqual(await fs.promises.readFile(filepath), bytes)
   const zip = new AdmZip(bytesByPath.get(books[1].filepath))
