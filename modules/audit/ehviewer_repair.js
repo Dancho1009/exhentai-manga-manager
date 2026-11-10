@@ -19,15 +19,17 @@ const normalizeEhviewerIdentity = (identity = {}) => {
   const { gid, token } = identity || {}
   const normalizedGid = String(gid || '').trim()
   const normalizedToken = String(token || '').trim().toLowerCase()
-  if (!/^\d+$/.test(normalizedGid) || !/^[0-9a-f]{10}$/.test(normalizedToken)) return null
+  if (!/^[1-9]\d*$/.test(normalizedGid) || !/^[0-9a-f]{10}$/.test(normalizedToken)) return null
   return { gid: normalizedGid, token: normalizedToken }
 }
 
-const buildEhviewerVersion2Buffer = ({ title, gid, token } = {}) => {
+const buildEhviewerVersion2Buffer = ({ gid, token, pages } = {}) => {
   const identity = normalizeEhviewerIdentity({ gid, token })
-  const normalizedTitle = sanitizeEhviewerTitle(title)
-  if (!identity || !normalizedTitle) throw new Error('EHVIEWER_RECOVERY_METADATA_INVALID')
-  return Buffer.from(`VERSION2\n${normalizedTitle}\n${identity.gid}\n${identity.token}\n`, 'utf8')
+  const normalizedPages = Number(pages)
+  if (!identity || !Number.isSafeInteger(normalizedPages) || normalizedPages <= 0) {
+    throw new Error('EHVIEWER_RECOVERY_METADATA_INVALID')
+  }
+  return Buffer.from(`VERSION2\n00000000\n${identity.gid}\n${identity.token}\n1\n-1\n-1\n${normalizedPages}\n`, 'utf8')
 }
 
 const getEhviewerRepairSupport = ({ filepath, type, bookType } = {}) => {
@@ -150,7 +152,7 @@ const prepareEhviewerRepair = async ({ action, backupDir }) => {
   if (!support.supported) throw new Error(support.reason)
   const identity = normalizeEhviewerIdentity(action.identity)
   if (!identity) throw new Error('EHVIEWER_RECOVERY_METADATA_INVALID')
-  const content = buildEhviewerVersion2Buffer({ title: action.expectedTitle, ...identity })
+  const content = buildEhviewerVersion2Buffer({ ...identity, pages: action.pages })
   const backupRoot = path.join(backupDir, 'ehviewer-sources', String(action.bookId || nanoid(8)))
   const sourceName = action.bookType === 'folder' ? '.ehviewer.original' : path.basename(action.filepath)
   const backupPath = path.join(backupRoot, sourceName)

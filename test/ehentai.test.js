@@ -264,6 +264,7 @@ test('ehviewer sync action is only generated for archive formats that can be rew
     currentUrl: 'https://exhentai.org/g/2000000/bbbbbbbbbb/',
     currentIdentity: { gid: '2000000', token: 'bbbbbbbbbb' },
     currentTitle: 'Current title',
+    pages: 12,
     entryPath: '.ehviewer',
     recoverySupport: { supported: true, format: 'zip' },
     currentAvailability: availability('available', 'available', '2000000', 'bbbbbbbbbb'),
@@ -274,6 +275,7 @@ test('ehviewer sync action is only generated for archive formats that can be rew
   assert.equal(action.type, 'repair-ehviewer')
   assert.equal(action.repairKind, 'ehviewer-sync-to-current-metadata')
   assert.deepEqual(action.identity, input.currentIdentity)
+  assert.equal(action.pages, 12)
   assert.equal(buildEhviewerSyncAction({ ...input, filepath: 'book.rar', bookType: 'rar', recoverySupport: { supported: false, format: 'rar' } }), null)
   assert.equal(buildEhviewerSyncAction({ ...input, currentGdata: { status: 'network-error' } }), null)
 })

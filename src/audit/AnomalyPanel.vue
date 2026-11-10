@@ -872,7 +872,7 @@ const nextAnomaly = computed(() => anomalyNavigation.value.next)
 const bookTitle = computed(() => bookPreview.value?.title_jpn || bookPreview.value?.title || '')
 const ehviewerRecoveryPreview = computed(() => buildEhviewerRecoveryPreview({
   url: bookPreview.value?.url || currentEvidenceUrl.value,
-  title: bookTitle.value
+  pages: selectedAnomaly.value?.action?.pages ?? selectedAnomaly.value?.evidence?.localPages
 }))
 const availabilityLabel = value => {
   if (!value) return t('audit.availability_unchecked')

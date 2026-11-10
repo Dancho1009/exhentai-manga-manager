@@ -180,13 +180,14 @@ const buildEhviewerSyncAction = ({
   currentUrl,
   currentIdentity,
   currentTitle,
+  pages,
   entryPath,
   recoverySupport,
   currentAvailability,
   candidateAvailability,
   currentGdata
 }) => {
-  if (!recoverySupport?.supported || !currentIdentity || !currentTitle || currentGdata?.status !== 'available') return null
+  if (!recoverySupport?.supported || !currentIdentity || !currentTitle || !Number.isSafeInteger(Number(pages)) || Number(pages) <= 0 || currentGdata?.status !== 'available') return null
   return {
     type: 'repair-ehviewer',
     repairKind: 'ehviewer-sync-to-current-metadata',
@@ -197,6 +198,7 @@ const buildEhviewerSyncAction = ({
     expectedMtimeMs,
     currentUrl,
     expectedTitle: currentTitle,
+    pages: Number(pages),
     entryPath: entryPath || '.ehviewer',
     identity: currentIdentity,
     availabilityProof: {

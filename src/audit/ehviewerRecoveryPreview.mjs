@@ -12,20 +12,15 @@ export const extractEhviewerIdentity = value => {
   }
 }
 
-const normalizeTitleLine = (title, gid) => String(title || '')
-  .replace(/[\u0000-\u001F\u007F]+/g, ' ')
-  .replace(/\s+/g, ' ')
-  .trim() || `Gallery ${gid}`
-
-export const buildEhviewerRecoveryPreview = ({ url, title } = {}) => {
+export const buildEhviewerRecoveryPreview = ({ url, pages } = {}) => {
   const identity = extractEhviewerIdentity(url)
-  if (!identity) return null
-  const normalizedTitle = normalizeTitleLine(title, identity.gid)
+  const normalizedPages = Number(pages)
+  if (!identity || !Number.isSafeInteger(normalizedPages) || normalizedPages <= 0) return null
   return {
     format: 'VERSION2',
     sourceUrl: String(url).trim(),
-    title: normalizedTitle,
     ...identity,
-    content: `VERSION2\n${normalizedTitle}\n${identity.gid}\n${identity.token}\n`
+    pages: normalizedPages,
+    content: `VERSION2\n00000000\n${identity.gid}\n${identity.token}\n1\n-1\n-1\n${normalizedPages}\n`
   }
 }

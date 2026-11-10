@@ -267,7 +267,7 @@ runtime.run(async ({ isCancelled, assertNotCancelled, progress, log }) => {
           bookId: wrapped.raw.id,
           filepath: wrapped.raw.filepath,
           reason: ehviewer.status === 'ambiguous' ? '存在多个 .ehviewer，无法自动确认身份' : '.ehviewer 无法解析',
-          evidence: ehviewer.status === 'invalid' ? { ehviewer, recoverySupport } : ehviewer,
+          evidence: ehviewer.status === 'invalid' ? { ehviewer, recoverySupport, localPages: health.pageCount } : ehviewer,
           recommendedAction: ehviewer.status === 'invalid' && !recoverySupport.supported
             ? 'manual-replace-ehviewer'
             : null
@@ -555,15 +555,19 @@ runtime.run(async ({ isCancelled, assertNotCancelled, progress, log }) => {
           const currentGdata = currentIdentity ? versionMetadata.get(`${currentIdentity.gid}:${currentIdentity.token}`) : null
           const recoveryIdentity = normalizeEhviewerIdentity(currentIdentity)
           const recoveryTitle = sanitizeEhviewerTitle(wrapped.effective.title_jpn || wrapped.effective.title)
+          const recoveryPages = [currentGdata?.metadata?.filecount, health.pageCount]
+            .map(value => Number(value))
+            .find(value => Number.isSafeInteger(value) && value > 0) || null
           if (invalidAnomaly) {
             invalidAnomaly.evidence = {
               ...(invalidAnomaly.evidence || {}),
               currentUrl,
               currentAvailability,
               currentGdataStatus: currentGdata?.status || 'unchecked',
+              localPages: health.pageCount,
               recoverySupport
             }
-            if (recoverySupport.supported && recoveryIdentity && recoveryTitle && currentGdata?.status === 'available') {
+            if (recoverySupport.supported && recoveryIdentity && recoveryTitle && recoveryPages && currentGdata?.status === 'available') {
               invalidAnomaly.recommendedAction = 'rebuild-ehviewer-after-approval'
               invalidAnomaly.action = {
                 type: 'repair-ehviewer',
@@ -577,6 +581,7 @@ runtime.run(async ({ isCancelled, assertNotCancelled, progress, log }) => {
                 expectedTitle: recoveryTitle,
                 entryPath: ehviewer.entryPath || '.ehviewer',
                 identity: recoveryIdentity,
+                pages: recoveryPages,
                 availabilityProof: {
                   checkedAt: Date.now(),
                   current: currentAvailability,
@@ -616,6 +621,9 @@ runtime.run(async ({ isCancelled, assertNotCancelled, progress, log }) => {
         const currentGdata = currentIdentity ? versionMetadata.get(`${currentIdentity.gid}:${currentIdentity.token}`) : null
         const currentTitle = sanitizeEhviewerTitle(wrapped.effective.title_jpn || wrapped.effective.title)
         const currentRecoveryIdentity = normalizeEhviewerIdentity(currentIdentity)
+        const currentRecoveryPages = [currentGdata?.metadata?.filecount, localPages]
+          .map(value => Number(value))
+          .find(value => Number.isSafeInteger(value) && value > 0) || null
         if (currentIdentity && currentAvailable && isConclusiveUnavailable(ehviewerAvailability)) {
           const recoverySupport = getEhviewerRepairSupport({ filepath: wrapped.raw.filepath, type: wrapped.raw.type })
           const syncAction = buildEhviewerSyncAction({
@@ -627,6 +635,7 @@ runtime.run(async ({ isCancelled, assertNotCancelled, progress, log }) => {
             currentUrl,
             currentIdentity: currentRecoveryIdentity,
             currentTitle,
+            pages: currentRecoveryPages,
             entryPath: ehviewer.entryPath,
             recoverySupport,
             currentAvailability,

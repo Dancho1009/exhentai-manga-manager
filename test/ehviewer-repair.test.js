@@ -25,11 +25,12 @@ const makeInvalidArchive = () => {
 
 const readZipEntry = (filepath, entryName) => new AdmZip(filepath).getEntry(entryName).getData()
 
-test('VERSION2 recovery builder rejects invalid identities and produces parser-compatible bytes', async () => {
-  const buffer = buildEhviewerVersion2Buffer({ title: 'Title\nwith line break', gid: '3865827', token: '75BE22627A' })
-  assert.equal(buffer.toString('utf8'), 'VERSION2\nTitle with line break\n3865827\n75be22627a\n')
+test('VERSION2 recovery builder writes the official header and rejects invalid identities or page counts', async () => {
+  const buffer = buildEhviewerVersion2Buffer({ gid: '3865827', token: '75BE22627A', pages: 12 })
+  assert.equal(buffer.toString('utf8'), 'VERSION2\n00000000\n3865827\n75be22627a\n1\n-1\n-1\n12\n')
   assert.deepEqual(require('../fileLoader/ehviewer.js').readEhviewerBuffer(buffer), { gid: '3865827', token: '75be22627a' })
-  assert.throws(() => buildEhviewerVersion2Buffer({ title: 'Title', gid: 'x', token: 'bad' }), /EHVIEWER_RECOVERY_METADATA_INVALID/)
+  assert.throws(() => buildEhviewerVersion2Buffer({ gid: 'x', token: 'bad', pages: 12 }), /EHVIEWER_RECOVERY_METADATA_INVALID/)
+  assert.throws(() => buildEhviewerVersion2Buffer({ gid: '3865827', token: '75BE22627A', pages: 0 }), /EHVIEWER_RECOVERY_METADATA_INVALID/)
 })
 
 test('empty ehviewer identities are ignored during audit normalization', () => {
@@ -39,6 +40,7 @@ test('empty ehviewer identities are ignored during audit normalization', () => {
     gid: '3865827',
     token: '75be22627a'
   })
+  assert.equal(normalizeEhviewerIdentity({ gid: '0', token: '75BE22627A' }), null)
 })
 
 test('ZIP repair preserves every non-ehviewer entry and retains a verified original backup', async t => {
@@ -56,6 +58,7 @@ test('ZIP repair preserves every non-ehviewer entry and retains a verified origi
     filepath,
     entryPath: '.ehviewer',
     expectedTitle: 'Recovered title',
+    pages: 1,
     identity: { gid: '3865827', token: '75be22627a' }
   }
 
@@ -71,6 +74,7 @@ test('ZIP repair preserves every non-ehviewer entry and retains a verified origi
   })
   assert.deepEqual(readZipEntry(filepath, '001.jpg'), beforeImage)
   assert.deepEqual(readZipEntry(filepath, 'note.txt'), beforeNote)
+  assert.equal(readZipEntry(filepath, '.ehviewer').toString('utf8'), 'VERSION2\n00000000\n3865827\n75be22627a\n1\n-1\n-1\n1\n')
   assert.equal(readZipEntry(repair.backupPath, '.ehviewer').toString('utf8'), 'this is not an ehviewer record')
   await repair.finalize()
 })
@@ -90,6 +94,7 @@ test('folder repair can be rolled back without changing the original marker', as
       filepath: folderpath,
       entryPath: '.ehviewer',
       expectedTitle: 'Recovered folder title',
+      pages: 1,
       identity: { gid: '123456', token: 'abcdef1234' }
     },
     backupDir: path.join(root, 'backup')
@@ -103,7 +108,7 @@ test('folder repair can be rolled back without changing the original marker', as
     gid: '123456',
     token: 'abcdef1234'
   })
-  assert.equal((await repair.snapshot()).bundleSize, Buffer.byteLength('image') + Buffer.byteLength('VERSION2\nRecovered folder title\n123456\nabcdef1234\n'))
+  assert.equal((await repair.snapshot()).bundleSize, Buffer.byteLength('image') + Buffer.byteLength('VERSION2\n00000000\n123456\nabcdef1234\n1\n-1\n-1\n1\n'))
   await repair.rollback()
   assert.equal(await fs.promises.readFile(path.join(folderpath, '.ehviewer'), 'utf8'), 'invalid marker')
 })
@@ -155,6 +160,7 @@ test('approved ehviewer repair rolls back on transaction failure and only update
       expectedMtimeMs: stat.mtimeMs,
       currentUrl: url,
       expectedTitle: 'Current metadata title',
+      pages: 1,
       identity: { gid: '3865827', token: '75be22627a' }
     }
   }
