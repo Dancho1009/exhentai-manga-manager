@@ -241,6 +241,15 @@ test('desktop adapter preserves preload events and review signatures', async () 
   assert.equal(removed, true)
 })
 
+test('desktop adapter initializes for the book-detail preload without app api', async () => {
+  const { createDesktopRuntime } = await loadModule('desktop.js')
+  const api = createDesktopRuntime({ ipcRenderer: { sendSync: () => '\\' } })
+
+  assert.equal(api.runtime, 'desktop')
+  assert.equal(api.pathSeparator, '\\')
+  assert.equal(typeof api.cancelRuntimeTask, 'function')
+})
+
 test('desktop main-window adapter maps lock-state IPC when audit preload is absent', async () => {
   const { createDesktopRuntime } = await loadModule('desktop.js')
   const listeners = new Map()
