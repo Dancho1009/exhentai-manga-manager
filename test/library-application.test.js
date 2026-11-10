@@ -164,6 +164,37 @@ test('source refresh writes Metadata first and leaves it on Manga-link failure',
   assert.equal(events[1][0], 'manga')
 })
 
+test('source refresh links an untagged Manga and marks it tagged', async () => {
+  const events = []
+  const row = { id: 'book-1', metadataKey: null, url: null, status: 'non-tag', filepath: '/library/book.cbz', rating: null }
+  const Manga = {
+    findByPk: async () => ({ ...row }),
+    update: async (values, options) => {
+      events.push(['manga', values, options])
+      Object.assign(row, values)
+    }
+  }
+  const Metadata = {
+    upsert: async (values, options) => events.push(['metadata', values, options])
+  }
+  const runtime = { libraryKey: 'fixture', paths: { libraryPath: '/library', storePath: '/data', tempPath: '/tmp', coverPath: '/data/cover', viewerPath: '/data/viewer', sevenZipPath: '/usr/bin/7zz' }, capabilities: { canMutateLibrary: true } }
+  const app = createLibraryApplication({ runtime, Manga, getMetadata: () => Metadata, getSetting: () => ({ library: '/library' }), books: { invalidateTagCatalog: () => {}, getEffectiveBookById: async id => ({ ...row, id }) }, coordinator: { runMutation: (_name, task) => task() } })
+
+  await app.operation('refresh-metadata', [{
+    bookId: 'book-1',
+    url: 'https://exhentai.org/g/3705598/dad8014f71/',
+    metadata: { title: 'Fresh', rating: 4.5, tags: { artist: ['croriin'] } }
+  }])
+
+  assert.equal(events[0][0], 'metadata')
+  assert.deepEqual(events[1][1], {
+    metadataKey: 'exhentai:3705598:dad8014f71',
+    url: 'https://exhentai.org/g/3705598/dad8014f71/',
+    status: 'tagged',
+    rating: 4.5
+  })
+})
+
 test('reset patch clears only current metadata association and URL', async () => {
   const updates = []
   const row = { id: 'book-1', metadataKey: 'exhentai:1:token', url: 'https://exhentai.org/g/1/token/', rating: 0, filepath: '/library/book.cbz', readCount: 8 }

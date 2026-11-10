@@ -365,7 +365,9 @@ const createLibraryApplication = ({ runtime, Manga, getMetadata, getSetting, get
       if (!sourceKey) throw Object.assign(new Error('INVALID_METADATA_SOURCE_URL'), { code: 'INVALID_METADATA_SOURCE_URL' })
       const sourceValues = pickPatch(metadata, new Set(['title', 'title_jpn', 'tags', 'filecount', 'posted', 'filesize', 'category', 'rating']))
       await getMetadata().upsert({ sourceKey, ...sourceValues, url })
-      await Manga.update({ metadataKey: sourceKey, url }, { where: { id: bookId } })
+      const mangaValues = { metadataKey: sourceKey, url, status: 'tagged' }
+      if (Object.hasOwn(metadata, 'rating')) mangaValues.rating = metadata.rating
+      await Manga.update(mangaValues, { where: { id: bookId } })
       books.invalidateTagCatalog()
       const book = await books.getEffectiveBookById(bookId)
       await onBookChanged({ bookId, book })
