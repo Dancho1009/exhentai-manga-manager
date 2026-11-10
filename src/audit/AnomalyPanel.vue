@@ -7,7 +7,7 @@
           type="success"
           plain
           :icon="Select"
-          :disabled="busy || !batchSafeCount || manualActionCount || report?.executable === false"
+          :disabled="busy || !batchSafeCount || selectedActionCount || report?.executable === false"
           @click="$emit('prepare-safe')"
         >
           {{ $t('audit.applySafeActions', { count: batchSafeCount }) }}
@@ -132,7 +132,7 @@
           <span v-if="manualActionCount">{{ $t('audit.manualActionsReady', { count: manualActionCount }) }}</span>
         </div>
         <div class="review-action-buttons">
-          <el-button type="danger" :icon="Select" :disabled="reviewLocked || !manualActionCount || report.executable === false" @click="$emit('execute')">{{ $t('audit.executeManualActions', { count: manualActionCount }) }}</el-button>
+          <el-button type="danger" :icon="Select" :disabled="reviewLocked || !selectedActionCount || report.executable === false" @click="$emit('execute')">{{ $t('audit.executeApprovedActions', { count: selectedActionCount }) }}</el-button>
         </div>
       </div>
     </template>
@@ -227,7 +227,7 @@
           </el-checkbox>
           <el-alert v-if="selectedAnomaly.action?.repairKind === 'manual-source-selection'" class="manual-source-alert" type="success" :closable="false" :title="$t('audit.manualSourceSelected')" show-icon />
         </section>
-        <section v-if="['ehviewer-invalid', 'ehviewer-absent'].includes(selectedAnomaly.type)" class="ehviewer-recovery-preview" aria-labelledby="ehviewer-recovery-title">
+        <section v-if="selectedAnomaly.action?.type === 'repair-ehviewer' || ['ehviewer-invalid', 'ehviewer-absent'].includes(selectedAnomaly.type)" class="ehviewer-recovery-preview" aria-labelledby="ehviewer-recovery-title">
           <div class="ehviewer-recovery-heading">
             <div>
               <strong id="ehviewer-recovery-title">{{ $t('audit.ehviewerRecoveryPreviewTitle') }}</strong>
@@ -261,6 +261,40 @@
           </template>
           <el-alert v-else type="warning" :closable="false" :title="$t('audit.ehviewerRecoveryUnavailable')" show-icon />
         </section>
+        <section v-if="selectedAnomaly.type === 'nhentai-meta-conflict'" class="nhentai-meta-recovery-preview ehviewer-recovery-preview" aria-labelledby="nhentai-meta-recovery-title">
+          <div class="ehviewer-recovery-heading">
+            <div>
+              <strong id="nhentai-meta-recovery-title">{{ $t('audit.nhentaiMetaRecoveryPreviewTitle') }}</strong>
+              <span>{{ $t('audit.nhentaiMetaRecoveryPreviewDescription') }}</span>
+            </div>
+            <el-tag :type="selectedAnomaly.action?.type === 'repair-nhentai-meta' ? 'success' : 'warning'" effect="plain">
+              {{ selectedAnomaly.action?.type === 'repair-nhentai-meta' ? $t('audit.approvableRepair') : $t('audit.previewOnly') }}
+            </el-tag>
+          </div>
+          <dl class="ehviewer-recovery-meta">
+            <div>
+              <dt>{{ $t('audit.nhentaiMetaFileState') }}</dt>
+              <dd>{{ $t(`audit.nhentaiMetaStatus_${selectedAnomaly.evidence?.metaJson?.status}`) }}</dd>
+            </div>
+            <div>
+              <dt>{{ $t('audit.nhentaiMetaActualId') }}</dt>
+              <dd>{{ selectedAnomaly.evidence?.metaJson?.id ?? '-' }}</dd>
+            </div>
+            <div>
+              <dt>{{ $t('audit.nhentaiMetaTargetId') }}</dt>
+              <dd>{{ selectedAnomaly.action?.identity?.id || selectedAnomaly.evidence?.boundSource?.id || '-' }}</dd>
+            </div>
+          </dl>
+          <pre v-if="nhentaiMetaRecoveryPreview" class="nhentai-meta-recovery-content ehviewer-recovery-content">{{ nhentaiMetaRecoveryPreview.content }}</pre>
+          <el-alert v-if="selectedAnomaly.action?.type === 'repair-nhentai-meta'" class="ehviewer-recovery-alert" type="success" :closable="false" :title="$t('audit.nhentaiMetaRecoveryApprovable')" show-icon />
+        </section>
+        <el-checkbox
+          v-if="selectedFileRepair"
+          class="file-repair-approval"
+          :model-value="actionIds.includes(selectedAnomaly.id)"
+          :disabled="reviewLocked || report?.executable === false"
+          @change="approveFileRepair"
+        >{{ $t('audit.approveFileRepair') }}</el-checkbox>
         <section v-if="pageRecoverySupported" class="page-recovery-panel" aria-labelledby="page-recovery-title">
           <div class="page-recovery-heading">
             <div>
@@ -520,7 +554,7 @@ import { computed, defineComponent, h, nextTick, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElIcon, ElMessage, ElMessageBox, ElTag } from 'element-plus'
 import { ArrowLeft, ArrowRight, Download, FolderOpened, Link, Picture, Search, Select, TopRight, Upload, VideoPlay } from '@element-plus/icons-vue'
-import { buildEhviewerRecoveryPreview } from './ehviewerRecoveryPreview.mjs'
+import { buildEhviewerRecoveryPreview, buildNhentaiMetaRecoveryPreview } from './ehviewerRecoveryPreview.mjs'
 import { getAnomalyNavigation } from './anomalyNavigation.mjs'
 import { mergePageRecoveryPageSelection, togglePageRecoverySelection } from './pageRecoverySelection.mjs'
 
@@ -604,6 +638,7 @@ const batchSafeCount = computed(() => props.report?.summary?.batchSafeAnomalies 
 const manualReviewCount = computed(() => props.report?.summary?.manualReviewAnomalies ?? effectiveAnomalies.value.filter(item => item.actionPolicy === 'manual').length)
 const reportOnlyCount = computed(() => props.report?.summary?.reportOnlyAnomalies ?? effectiveAnomalies.value.filter(item => item.actionPolicy === 'report-only').length)
 const manualActionCount = computed(() => effectiveAnomalies.value.filter(item => Object.prototype.hasOwnProperty.call(props.manualActions || {}, item.id) && item.actionPolicy === 'manual').length)
+const selectedActionCount = computed(() => effectiveAnomalies.value.filter(item => item.action && props.actionIds.includes(item.id)).length)
 const anomalyTypes = computed(() => [...new Set(effectiveAnomalies.value.map(item => item.type))].sort())
 const searchIndex = computed(() => new Map(effectiveAnomalies.value.map(item => [item.id, normalizeSearchText(`${item.type} ${auditTypeLabel(item.type)} ${item.reason} ${item.filepath}`)])))
 const filteredAnomalies = computed(() => effectiveAnomalies.value.filter(item =>
@@ -713,7 +748,7 @@ const getMetadataSourceInfo = value => {
   } catch {}
   return { provider: null, label: t('audit.unsupportedMetadataSource'), supported: false }
 }
-const currentEvidenceUrl = computed(() => selectedAnomaly.value?.evidence?.currentUrl || selectedAnomaly.value?.evidence?.url || '')
+const currentEvidenceUrl = computed(() => selectedAnomaly.value?.evidence?.boundSource?.url || selectedAnomaly.value?.evidence?.currentUrl || selectedAnomaly.value?.evidence?.url || '')
 const currentMetadataSource = computed(() => getMetadataSourceInfo(currentEvidenceUrl.value))
 const ehviewerEvidenceUrl = computed(() => {
   if (selectedAnomaly.value?.evidence?.ehviewerUrl) return String(selectedAnomaly.value.evidence.ehviewerUrl)
@@ -862,7 +897,8 @@ const manualCandidateUrls = computed(() => ({
   ehviewer: ehviewerEvidenceUrl.value || null
 }))
 const manualCurrentSource = computed(() => getMetadataSourceInfo(manualCandidateUrls.value.current))
-const manualSourceSelectionSupported = computed(() => ['unverified-page-mismatch', 'ehviewer-url-conflict-online', 'filename-url-id-conflict', 'metadata-incomplete'].includes(selectedAnomaly.value?.type) &&
+const selectedFileRepair = computed(() => ['repair-ehviewer', 'repair-nhentai-meta'].includes(selectedAnomaly.value?.action?.type))
+const manualSourceSelectionSupported = computed(() => !selectedFileRepair.value && ['unverified-page-mismatch', 'ehviewer-url-conflict-online', 'filename-url-id-conflict', 'metadata-incomplete'].includes(selectedAnomaly.value?.type) &&
   Boolean(manualCandidateUrls.value.current || manualCandidateUrls.value.ehviewer))
 const manualSourceForSelected = computed(() => selectedAnomaly.value?.action?.source || '')
 const anomalyNavigation = computed(() => getAnomalyNavigation(filteredAnomalies.value, selectedAnomaly.value?.id))
@@ -872,14 +908,23 @@ const nextAnomaly = computed(() => anomalyNavigation.value.next)
 const bookTitle = computed(() => bookPreview.value?.title_jpn || bookPreview.value?.title || '')
 const ehviewerRecoverySourceUrl = computed(() => {
   const identity = selectedAnomaly.value?.action?.identity
-  return bookPreview.value?.url || currentEvidenceUrl.value || (identity?.gid && identity?.token
+  return selectedAnomaly.value?.evidence?.boundSource?.url || bookPreview.value?.url || currentEvidenceUrl.value || (identity?.gid && identity?.token
     ? `https://exhentai.org/g/${identity.gid}/${identity.token}/`
     : '')
 })
 const ehviewerRecoveryPreview = computed(() => buildEhviewerRecoveryPreview({
+  identity: selectedAnomaly.value?.action?.type === 'repair-ehviewer' ? selectedAnomaly.value.action.identity : undefined,
   url: ehviewerRecoverySourceUrl.value,
   pages: selectedAnomaly.value?.action?.pages ?? selectedAnomaly.value?.evidence?.localPages
 }))
+const nhentaiMetaRecoveryPreview = computed(() => {
+  const identity = selectedAnomaly.value?.action?.identity || selectedAnomaly.value?.evidence?.boundSource
+  return identity?.id ? buildNhentaiMetaRecoveryPreview({ identity }) : null
+})
+const approveFileRepair = approved => {
+  const id = selectedAnomaly.value.id
+  emit('update:actionIds', approved ? [...new Set([...props.actionIds, id])] : props.actionIds.filter(value => value !== id))
+}
 const availabilityLabel = value => {
   if (!value) return t('audit.availability_unchecked')
   const key = `audit.availability_${value.status}`

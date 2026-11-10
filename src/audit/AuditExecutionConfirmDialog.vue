@@ -18,6 +18,7 @@
         <el-descriptions-item :label="$t('audit.versionUpgrades')">{{ preview.versionUpgradeCount || 0 }}</el-descriptions-item>
         <el-descriptions-item :label="$t('audit.sourceRecoveries')">{{ preview.sourceRecoveryCount || 0 }}</el-descriptions-item>
         <el-descriptions-item :label="$t('audit.ehviewerRebuilds')">{{ preview.ehviewerRebuildCount || 0 }}</el-descriptions-item>
+        <el-descriptions-item :label="$t('audit.nhentaiMetaRepairs')">{{ preview.nhentaiMetaRepairCount || 0 }}</el-descriptions-item>
         <el-descriptions-item :label="$t('audit.localScanRepairs')">{{ preview.localScanCount || 0 }}</el-descriptions-item>
         <el-descriptions-item :label="$t('audit.orphanMetadataCount')">{{ preview.orphanMetadataCount || 0 }}</el-descriptions-item>
         <el-descriptions-item :label="$t('audit.identityReplacements')">{{ preview.identityReplacementCount }}</el-descriptions-item>
@@ -75,6 +76,8 @@ const warningText = computed(() => props.preview?.taskType === 'dedupe'
   ? t('audit.confirmDedupeWarning')
   : Number(props.preview?.orphanMetadataCount || 0) > 0
     ? t('audit.confirmAnomalyMetadataWarning', { count: props.preview.orphanMetadataCount })
+  : props.preview?.selectedCount > 0 && props.preview.selectedCount === Number(props.preview.ehviewerRebuildCount || 0) + Number(props.preview.nhentaiMetaRepairCount || 0)
+    ? t('audit.confirmSourceFileWarning')
   : t('audit.confirmAnomalyWarning'))
 const confirmLabel = computed(() => props.preview?.taskType === 'dedupe'
   ? t('audit.executeDedupeQuarantine')

@@ -12,15 +12,19 @@ export const extractEhviewerIdentity = value => {
   }
 }
 
-export const buildEhviewerRecoveryPreview = ({ url, pages } = {}) => {
-  const identity = extractEhviewerIdentity(url)
+export const buildEhviewerRecoveryPreview = ({ identity = null, url, pages } = {}) => {
+  identity = identity || extractEhviewerIdentity(url)
   const normalizedPages = Number(pages)
   if (!identity || !Number.isSafeInteger(normalizedPages) || normalizedPages <= 0) return null
   return {
     format: 'VERSION2',
-    sourceUrl: String(url).trim(),
+    sourceUrl: String(url || '').trim(),
     ...identity,
     pages: normalizedPages,
     content: `VERSION2\n00000000\n${identity.gid}\n${identity.token}\n1\n-1\n-1\n${normalizedPages}\n`
   }
 }
+
+export const buildNhentaiMetaRecoveryPreview = ({ identity }) => ({
+  content: JSON.stringify({ id: Number(identity.id) }, null, 2) + '\n'
+})
