@@ -242,9 +242,15 @@ const fetchAndApplyBookInfoFromEh = async (book, candidateUrl = book.url, option
   return applyBookInfoFromEhResult(book, result, candidateUrl, options)
 }
 
+const persistEhMetadata = book => runtimeApi.library.operation('refresh-metadata', [{
+  bookId: book.id,
+  url: book.url,
+  metadata: _.cloneDeep(_.pick(book, ['title', 'title_jpn', 'tags', 'filecount', 'posted', 'filesize', 'category', 'rating']))
+}])
+
 const getBookInfoFromEh = async (book, candidateUrl = book.url) => {
   const outcome = await fetchAndApplyBookInfoFromEh(book, candidateUrl)
-  if (outcome.changed) await saveBook(book)
+  if (outcome.changed) await persistEhMetadata(book)
   return outcome
 }
 
@@ -416,7 +422,9 @@ const getBooksMetadata = async (bookList, gap, callback, options = {}) => {
               } else if (plan.kind === 'ehentai') {
                 outcome = applyBookInfoFromEhResult(book, plan.value, plan.url || book.url, { silent: true })
               }
-              if (outcome.changed) await saveQueue(() => saveBook(book))
+              if (outcome.changed) {
+                await saveQueue(() => plan.kind === 'ehentai' ? persistEhMetadata(book) : saveBook(book))
+              }
               stats[outcome.status] = (stats[outcome.status] || 0) + 1
             } catch (error) {
               stats.network += 1

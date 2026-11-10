@@ -1475,6 +1475,10 @@ ipcMain.handle('patch-local-metadata-by-book', async (event, book) => {
   return await desktopLibrary.patchBook({ bookId: book?.id })
 })
 
+ipcMain.handle('refresh-metadata', async (_event, request = {}) => {
+  return await desktopLibrary.operation('refresh-metadata', [request])
+})
+
 ipcMain.handle('nhentai-search', async (event, { title, filepath }) => {
   return await desktopMetadata.searchNhentai({ title, filepath })
 })

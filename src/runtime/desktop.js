@@ -37,6 +37,7 @@ const libraryIpcChannels = {
   'force-gene-book-list': 'force-gene-book-list',
   'patch-local-metadata': 'patch-local-metadata',
   'patch-local-metadata-by-book': 'patch-local-metadata-by-book',
+  'refresh-metadata': 'refresh-metadata',
   'metadata-refresh-batch': 'metadata-refresh-batch',
   'get-ehviewer-data': 'get-ehviewer-data',
   'nhentai-search': 'nhentai-search',

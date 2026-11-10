@@ -5,6 +5,7 @@ const path = require('node:path')
 const vm = require('node:vm')
 const { createRequire } = require('node:module')
 const { getRandomValues } = require('node:crypto')
+const { reactive } = require('vue')
 const { createLibraryApplication } = require('../modules/library_application.js')
 const { createTaskRegistry } = require('../modules/task_registry.js')
 
@@ -42,20 +43,33 @@ const metadataApp = ({ fetchImpl = async () => response('page'), ehentai = {}, n
   return module.exports.createMetadataApplication({ getSetting: () => ({}), storePath: '/unused', fetchImpl, ...options })
 }
 
-const libraryApp = metadata => createLibraryApplication({
-  runtime: { paths: { libraryPath: path.resolve(__dirname), storePath: '/unused' } },
-  Manga: {}, getMetadata: () => ({}), getSetting: () => ({}), metadata,
-  books: {}, coordinator: { runMutation: (_name, task) => task() }
-})
+const libraryApp = metadata => {
+  const library = createLibraryApplication({
+    runtime: { paths: { libraryPath: path.resolve(__dirname), storePath: '/unused' } },
+    Manga: {}, getMetadata: () => ({}), getSetting: () => ({}), metadata,
+    books: {}, coordinator: { runMutation: (_name, task) => task() }
+  })
+  const operation = library.operation.bind(library)
+  library.operation = async (name, args = []) => name === 'refresh-metadata' ? args[0] : operation(name, args)
+  return library
+}
 
 const searchDialog = (operation, { books = [], server = 'exhentai', cancelRuntimeTask = async () => ({ status: 'not-found' }) } = {}) => {
   const source = fs.readFileSync(path.resolve(__dirname, '../src/components/SearchDialog.vue'), 'utf8')
     .split('<script setup>')[1].split('</script>')[0].replace(/^import .*$/gm, '')
   const saved = []
+  const refreshed = []
   const messages = []
   const progress = []
   const cancellations = []
   const controls = {}
+  const invokeOperation = async (name, args) => {
+    if (name === 'refresh-metadata') {
+      refreshed.push(structuredClone(args[0]))
+      return args[0]
+    }
+    return operation(name, args)
+  }
   const store = {
     setting: { value: { defaultScraper: server } }, bookList: { value: books }, serviceAvailable: { value: true },
     categoryOption: { value: ['Doujinshi'] }, tag2cat: { value: {} }, cookie: { value: '' },
@@ -65,7 +79,7 @@ const searchDialog = (operation, { books = [], server = 'exhentai', cancelRuntim
     runWithTaskMessage: async ({ task, onClose }) => { controls.close = onClose; return task() }
   }
   vm.runInNewContext(source, {
-    runtimeApi: { library: { operation }, cancelRuntimeTask: async operationId => { cancellations.push(operationId); return cancelRuntimeTask(operationId) }, setProgressBar: value => progress.push(value) },
+    runtimeApi: { library: { operation: invokeOperation }, cancelRuntimeTask: async operationId => { cancellations.push(operationId); return cancelRuntimeTask(operationId) }, setProgressBar: value => progress.push(value) },
     ref: value => ({ value }), useI18n: () => ({ t: key => key }),
     useAppStore: () => store, storeToRefs: value => value,
     _: require('lodash'), he: require('he'), crypto: { getRandomValues }, setTimeout,
@@ -79,7 +93,7 @@ const searchDialog = (operation, { books = [], server = 'exhentai', cancelRuntim
     },
     defineExpose: value => { controls.api = value }
   })
-  return { ...controls, controls, saved, messages, progress, cancellations, store }
+  return { ...controls, controls, saved, refreshed, messages, progress, cancellations, store }
 }
 
 test('gap separates actual fetches, including the boundary between two batches', async t => {
@@ -244,7 +258,29 @@ test('desktop IPC and HTTP allowlist forward the batch options', async () => {
   })
   await httpOperation({ params: { name: 'metadata-refresh-batch' }, body: { args: [[page('two')], options] } })
   assert.equal(calls[1].args[1], options)
+  await httpOperation({ params: { name: 'refresh-metadata' }, body: { args: [{ bookId: 'book-1', url: 'https://exhentai.org/g/1/token/' }] } })
+  assert.equal(calls[2].name, 'refresh-metadata')
   await assert.rejects(httpOperation({ params: { name: 'arbitrary-operation' } }), /UNKNOWN_LIBRARY_OPERATION/)
+})
+
+test('frontend manual E-Hentai metadata persists reactive tags through IPC', async () => {
+  const books = reactive([{
+    id: 1,
+    url: 'https://exhentai.org/g/1/abc/',
+    title: 'Find me',
+    tags: {}
+  }])
+  const dialog = searchDialog(async name => {
+    assert.equal(name, 'ehentai:get-metadata')
+    return metadataResult()
+  }, { books })
+
+  await dialog.controls.api.getBookInfo(books[0])
+
+  assert.equal(dialog.refreshed.length, 1)
+  assert.equal(dialog.refreshed[0].bookId, 1)
+  assert.equal(dialog.refreshed[0].url, 'https://exhentai.org/g/1/abc/')
+  assert.deepEqual(dialog.refreshed[0].metadata.tags, { language: ['english'] })
 })
 
 test('frontend close cancels an in-flight first batch, saves its successful item, and sends no second batch', async () => {
@@ -264,8 +300,8 @@ test('frontend close cancels an in-flight first batch, saves its successful item
   assert.equal(calls, 1)
   assert.equal(operations.filter(name => name === 'metadata-refresh-batch').length, 1)
   assert.equal(dialog.cancellations.length, 1)
-  assert.deepEqual(dialog.saved.map(book => book.id), [1])
-  assert.equal(dialog.saved[0].title, 'Fetched & saved')
+  assert.deepEqual(dialog.refreshed.map(book => book.bookId), [1])
+  assert.equal(dialog.refreshed[0].metadata.title, 'Fetched & saved')
   assert.ok(dialog.messages.some(item => item.text === 'c.metadataBatchStopped'))
   assert.equal(dialog.progress.at(-1), -1)
 })
@@ -279,7 +315,7 @@ for (const status of ['auth-required', 'ip-banned']) {
     const dialog = searchDialog((...args) => library.operation(...args), { books })
     await dialog.controls.api.getBooksMetadata(books, 0)
     assert.equal(calls, 2)
-    assert.deepEqual(dialog.saved.map(book => book.id), [1])
+    assert.deepEqual(dialog.refreshed.map(book => book.bookId), [1])
     assert.equal(dialog.store.serviceAvailable.value, false)
     if (status === 'ip-banned') assert.ok(dialog.messages.some(item => item.text === 'c.ipBanned'))
   })
@@ -350,7 +386,7 @@ test('frontend close during the second batch saves its one completed metadata re
   gate.resolve()
   await pending
   assert.equal(calls, 1)
-  assert.deepEqual(dialog.saved.map(book => book.id), [1])
+  assert.deepEqual(dialog.refreshed.map(book => book.bookId), [1])
 })
 
 test('frontend saves first-batch success before a later batch transport failure', async () => {
@@ -361,7 +397,7 @@ test('frontend saves first-batch success before a later batch transport failure'
     throw new Error('TRANSPORT_FAILED')
   }, { books })
   await assert.rejects(dialog.controls.api.getBooksMetadata(books, 0), /TRANSPORT_FAILED/)
-  assert.deepEqual(dialog.saved.map(book => book.id), [1])
+  assert.deepEqual(dialog.refreshed.map(book => book.bookId), [1])
   assert.equal(dialog.progress.at(-1), -1)
 })
 
@@ -369,7 +405,7 @@ test('frontend empty nhentai metadata and malformed hentag results remain partia
   const books = [{ id: 1, url: 'https://hentag.com/vault/1' }, { id: 2, url: 'https://nhentai.net/g/2/' }, { id: 3, url: 'https://exhentai.org/g/3/abc/' }]
   const dialog = searchDialog(async () => completedBatch([{ index: 0, value: 'invalid-json' }, { index: 1, value: null }, { index: 2, value: metadataResult() }]), { books })
   await dialog.controls.api.getBooksMetadata(books, 0)
-  assert.deepEqual(dialog.saved.map(book => book.id), [3])
+  assert.deepEqual(dialog.refreshed.map(book => book.bookId), [3])
   assert.equal(dialog.store.serviceAvailable.value, true)
 })
 
@@ -380,7 +416,7 @@ test('frontend malformed search results do not discard successful results from o
     ? [{ index: 0, value: 'invalid-json' }, { index: 1, value: JSON.stringify({ works: [{ id: 2, title: 'Found', locations: ['https://exhentai.org/g/2/abc/'] }] }) }]
     : [{ index: 0, value: metadataResult() }]), { books, server: 'hentag' })
   await dialog.controls.api.getBooksMetadata(books, 0)
-  assert.deepEqual(dialog.saved.map(book => book.id), [2])
+  assert.deepEqual(dialog.refreshed.map(book => book.bookId), [2])
   assert.equal(dialog.store.serviceAvailable.value, true)
 })
 
@@ -402,8 +438,10 @@ for (const server of ['.ehviewer', 'hentag', 'nhentai', 'e-hentai', 'exhentai', 
     }, { books, server })
     await dialog.controls.api.getBooksMetadata(books, 0)
     assert.equal(calls.length, 2)
-    assert.deepEqual(dialog.saved.map(book => book.id), [1])
-    assert.match(dialog.saved[0].url, server === 'nhentai' ? /nhentai.net/ : /exhentai.org/)
+    const persisted = server === 'nhentai' ? dialog.saved : dialog.refreshed
+    const persistedIds = server === 'nhentai' ? persisted.map(book => book.id) : persisted.map(book => book.bookId)
+    assert.deepEqual(persistedIds, [1])
+    assert.match(persisted[0].url, server === 'nhentai' ? /nhentai.net/ : /exhentai.org/)
     if (server === 'e-hentai' || server === 'exhentai') assert.match(calls[0].args[0][0].request.url, /f_shash=AABB/)
     if (server === 'e-search' || server === 'exsearch') assert.match(calls[0].args[0][0].request.url, /f_search=Find%20me/)
     assert.equal(calls[0].args[1]?.gap, 0)

@@ -245,7 +245,7 @@ const createServer = (options = {}) => {
 
   const libraryOperationNames = new Set([
     'force-gene-book-list', 'patch-local-metadata', 'patch-local-metadata-by-book', 'get-ehviewer-data',
-    'metadata-refresh-batch',
+    'refresh-metadata', 'metadata-refresh-batch',
     'nhentai-search', 'nhentai-metadata', 'nhentai-comments', 'ehentai:get-availability', 'ehentai:get-metadata',
     'ehentai:get-page', 'get-ex-webpage', 'post-data-ex', 'get-folder-tree', 'delete-local-book', 'move-local-book',
     'use-new-cover', 'delete-image', 'update-tag-translation', 'load-tag-translation'

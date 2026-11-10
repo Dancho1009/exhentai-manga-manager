@@ -269,11 +269,13 @@ test('desktop runtime exposes shared library operations through preload IPC', as
   assert.equal(api.pathSeparator, '\\')
   await api.library.saveBook({ id: 'book-a' })
   await api.library.operation('get-ex-webpage', [{ url: 'https://e-hentai.org/' }])
+  await api.library.operation('refresh-metadata', [{ bookId: 'book-a', url: 'https://exhentai.org/g/1/token/' }])
   await api.openLocalBook('C:\\library\\book.cbz')
   await api.library.openAudit()
   assert.deepEqual(calls, [
     ['save-book', [{ id: 'book-a' }]],
     ['get-ex-webpage', [{ url: 'https://e-hentai.org/' }]],
+    ['refresh-metadata', [{ bookId: 'book-a', url: 'https://exhentai.org/g/1/token/' }]],
     ['open-local-book', ['C:\\library\\book.cbz']],
     ['audit:open-window', []]
   ])

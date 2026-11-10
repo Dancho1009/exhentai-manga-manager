@@ -2,7 +2,7 @@
 // Only platform actions (clipboard, windows and fullscreen) stay in the adapter.
 const libraryOperations = new Set([
   'force-gene-book-list', 'patch-local-metadata', 'patch-local-metadata-by-book',
-  'metadata-refresh-batch',
+  'refresh-metadata', 'metadata-refresh-batch',
   'get-ehviewer-data', 'nhentai-search', 'nhentai-metadata', 'nhentai-comments',
   'ehentai:get-availability', 'ehentai:get-metadata', 'ehentai:get-page',
   'get-ex-webpage', 'post-data-ex', 'get-folder-tree', 'delete-local-book',
