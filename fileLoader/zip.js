@@ -102,15 +102,20 @@ const getEhviewerDataFromZip = async (filepath) => {
   }
 }
 
+const readNhentaiMetaId = buffer => {
+  let metadata
+  try { metadata = JSON.parse(buffer.toString('utf8')) } catch { return null }
+  const id = String(metadata?.id ?? '')
+  return /^[1-9]\d*$/.test(id) ? id : null
+}
+
 const getNhentaiIdFromZip = async (filepath) => {
   try {
     const zip = new AdmZip(filepath)
     const entry = zip.getEntry('meta.json')
     if (!entry || entry.isDirectory) return null
 
-    const metadata = JSON.parse(entry.getData().toString('utf8'))
-    const id = String(metadata?.id ?? '')
-    return /^[1-9]\d*$/.test(id) ? id : null
+    return readNhentaiMetaId(entry.getData())
   } catch {
     return null
   }
@@ -121,5 +126,6 @@ module.exports = {
   solveBookTypeZip,
   getImageListFromZip,
   getEhviewerDataFromZip,
-  getNhentaiIdFromZip
+  getNhentaiIdFromZip,
+  readNhentaiMetaId
 }

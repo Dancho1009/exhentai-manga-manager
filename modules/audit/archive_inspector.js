@@ -1,3 +1,4 @@
+const { readNhentaiMetaId } = require('../../fileLoader/zip.js')
 const fs = require('fs')
 const path = require('path')
 const { spawn } = require('child_process')
@@ -391,6 +392,7 @@ const inspectZipHealth = async (filepath, options) => {
   const zipfile = await openBufferedZip(filepath, options)
   const imagePaths = []
   const ehviewerEntries = []
+  let metaJson = { status: 'absent', entryPath: null, id: null }
   return await new Promise((resolve, reject) => {
     let settled = false
     const fail = error => {
@@ -413,6 +415,13 @@ const inspectZipHealth = async (filepath, options) => {
           const digest = await digestStream(stream, true)
           ehviewerEntries.push({ path: entryPath, ehviewerBuffer: digest.buffer })
         }
+        if (entry.fileName === 'meta.json') {
+          const stream = await openZipEntry(zipfile, entry)
+          const chunks = []
+          for await (const chunk of stream) chunks.push(chunk)
+          const id = readNhentaiMetaId(Buffer.concat(chunks))
+          metaJson = { status: id ? 'parsed' : 'invalid', entryPath: 'meta.json', id }
+        }
         zipfile.readEntry()
       } catch (error) {
         fail(error)
@@ -425,6 +434,7 @@ const inspectZipHealth = async (filepath, options) => {
         pageCount: imagePaths.length,
         imagePaths: imagePaths.sort(naturalCompare),
         imageSequence: analyzeImageSequence(imagePaths),
+        metaJson,
         ehviewer: resolveEhviewer(ehviewerEntries)
       })
     })
@@ -450,6 +460,7 @@ const inspect7zHealth = async (filepath, sevenZipPath) => {
     pageCount: imagePaths.length,
     imagePaths: imagePaths.sort(naturalCompare),
     imageSequence: analyzeImageSequence(imagePaths),
+    metaJson: null,
     ehviewer: resolveEhviewer(ehviewerEntries)
   }
 }
@@ -460,7 +471,10 @@ const inspectFolderHealth = async folderpath => {
     .filter(dirent => dirent.isFile() && IMAGE_EXTENSIONS.has(path.extname(dirent.name).toLowerCase()))
     .map(dirent => dirent.name)
     .sort(naturalCompare)
+  const metaFile = dirents.find(entry => entry.isFile() && entry.name === 'meta.json')
+  const id = metaFile ? readNhentaiMetaId(await fs.promises.readFile(path.join(folderpath, 'meta.json'))) : null
   return {
+    metaJson: { status: metaFile ? id ? 'parsed' : 'invalid' : 'absent', entryPath: metaFile ? 'meta.json' : null, id },
     pageCount: imagePaths.length,
     imagePaths,
     imageSequence: analyzeImageSequence(imagePaths),

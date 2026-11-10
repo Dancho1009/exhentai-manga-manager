@@ -2442,3 +2442,34 @@ test('repair execution skips stale approvals and continues valid repairs atomica
   assert.ok(repairStates.some(state => state.currentItem?.id === 'second-repair-book' && state.currentItem.filepath === secondFilepath))
   assert.equal(repairStates.at(-1).currentItem, null)
 })
+
+test('health reads root nhentai meta.json for folders ZIP and CBZ without changing source files', async t => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'audit-meta-health-'))
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true }))
+  for (const format of ['folder', 'zip', 'cbz']) {
+    for (const [name, content, expected] of [
+      ['absent', null, { status: 'absent', entryPath: null, id: null }],
+      ['valid', '{"id":582321,"title":"keep"}', { status: 'parsed', entryPath: 'meta.json', id: '582321' }],
+      ['string', '{"id":"582321"}', { status: 'parsed', entryPath: 'meta.json', id: '582321' }],
+      ...['not json', '{}', '{"id":0}', '{"id":-1}', '{"id":1.5}'].map((value, index) => ['invalid'+index, value, { status: 'invalid', entryPath: 'meta.json', id: null }])
+    ]) {
+      const filepath = path.join(root, format+'-'+name+(format === 'folder' ? '' : '.'+format))
+      if (format === 'folder') {
+        await fs.promises.mkdir(filepath)
+        await fs.promises.writeFile(path.join(filepath, '001.jpg'), 'image')
+        await fs.promises.mkdir(path.join(filepath, 'nested'))
+        await fs.promises.writeFile(path.join(filepath, 'nested/meta.json'), '{"id":1}')
+        if (content !== null) await fs.promises.writeFile(path.join(filepath, 'meta.json'), content)
+      } else {
+        const zip = new AdmZip()
+        zip.addFile('001.jpg', Buffer.from('image'))
+        zip.addFile('nested/meta.json', Buffer.from('{"id":1}'))
+        if (content !== null) zip.addFile('meta.json', Buffer.from(content))
+        zip.writeZip(filepath)
+      }
+      const health = await inspectBookHealth({ filepath, type: format === 'folder' ? 'folder' : 'zip' })
+      assert.deepEqual(health.metaJson, expected, format+' '+name)
+      assert.equal(health.pageCount, 1)
+    }
+  }
+})
