@@ -1091,6 +1091,97 @@ test('scan uses root nhentai meta.json as source identity', async t => {
   assert.deepEqual(await fixture.Metadata.findAll({ raw: true, order: [['sourceKey', 'ASC']] }), metadataBefore)
 })
 
+test('scan falls back to NH metadata for new ZIP and CBZ books after EX/EH miss', async t => {
+  for (const extension of ['zip', 'cbz']) await t.test(extension, async t => {
+    const fixture = await createScanFixture(t, 0, 1)
+    const filepath = await addScanZipBook(fixture, 'dual-source', {
+      '.ehviewer': 'VERSION2\n00000000\n3298355\n58a7236056\n',
+      'meta.json': JSON.stringify({ id: 603448 })
+    }, extension)
+    const archiveBefore = await fs.promises.readFile(filepath)
+    await fixture.Metadata.create({ sourceKey: 'nhentai:603448', title: 'Saved NH title' })
+    const metadataBefore = await fixture.Metadata.findAll({ raw: true })
+    const findAll = t.mock.method(fixture.Metadata, 'findAll')
+    fixture.sql.length = 0
+
+    const books = await fixture.app.load({ scan: true, mode: 'deep' })
+
+    const saved = (await fixture.Manga.findAll({ raw: true }))[0]
+    assert.deepEqual({ url: saved.url, metadataKey: saved.metadataKey, status: saved.status },
+      { url: 'https://nhentai.net/g/603448/', metadataKey: 'nhentai:603448', status: 'tagged' })
+    assert.equal(books.find(book => book.id === saved.id).title, 'Saved NH title')
+    assert.equal(findAll.mock.calls.filter(call => call.arguments[0]?.attributes?.length === 1 &&
+      call.arguments[0].attributes[0] === 'sourceKey').length, 1)
+    assert.deepEqual(assertScanSql(fixture, 1, 1), [1])
+    assert.deepEqual(await fixture.Metadata.findAll({ raw: true }), metadataBefore)
+    assert.deepEqual(await fs.promises.readFile(filepath), archiveBefore)
+  })
+})
+
+test('scan falls back to NH metadata for unchanged URL-only non-tag records in deep mode', async t => {
+  const fixture = await createScanFixture(t, 0, 1)
+  const filepath = await addScanZipBook(fixture, 'dual-source-existing', {
+    '.ehviewer': 'VERSION2\n00000000\n3298355\n58a7236056\n',
+    'meta.json': JSON.stringify({ id: 603448 })
+  })
+  await fixture.Metadata.create({ sourceKey: 'nhentai:603448', title: 'Persistent NH title' })
+  await fixture.app.load({ scan: true, mode: 'deep' })
+  const before = (await fixture.Manga.findAll({ raw: true }))[0]
+  const archiveBefore = await fs.promises.readFile(filepath)
+  const metadataBefore = await fixture.Metadata.findAll({ raw: true })
+  const oldSource = { url: 'https://exhentai.org/g/3298355/58a7236056/', metadataKey: null, status: 'non-tag' }
+  await fixture.Manga.update(oldSource, { where: { id: before.id } })
+  fixture.sql.length = 0
+
+  await fixture.app.load({ scan: true, mode: 'quick' })
+  assert.deepEqual(assertScanSql(fixture, 0, 0), [])
+  const quick = await fixture.Manga.findByPk(before.id, { raw: true })
+  assert.deepEqual({ url: quick.url, metadataKey: quick.metadataKey, status: quick.status }, oldSource)
+  fixture.sql.length = 0
+
+  await fixture.app.load({ scan: true, mode: 'deep' })
+
+  const after = await fixture.Manga.findByPk(before.id, { raw: true })
+  assert.deepEqual({ url: after.url, metadataKey: after.metadataKey, status: after.status },
+    { url: 'https://nhentai.net/g/603448/', metadataKey: 'nhentai:603448', status: 'tagged' })
+  assert.deepEqual(assertScanSql(fixture, 1, 1), [1])
+  for (const field of ['id', 'mtime', 'bundleSize', 'coverPath', 'pageCount']) assert.equal(after[field], before[field])
+  const reloaded = await fixture.app.load({ scan: false })
+  assert.equal(reloaded.find(book => book.id === before.id).title, 'Persistent NH title')
+  fixture.sql.length = 0
+  await fixture.app.load({ scan: true, mode: 'deep' })
+  assert.deepEqual(assertScanSql(fixture, 0, 0), [])
+  assert.deepEqual(await fixture.Metadata.findAll({ raw: true }), metadataBefore)
+  assert.deepEqual(await fs.promises.readFile(filepath), archiveBefore)
+})
+
+test('scan preserves EX/EH priority and unmatched URLs when NH files coexist', async t => {
+  for (const { name, keys, meta, url, metadataKey } of [
+    { name: 'EX before EH and NH', keys: ['exhentai:12345:abcdef', 'ehentai:12345:abcdef', 'nhentai:603448'],
+      meta: '{"id":603448}', url: 'https://exhentai.org/g/12345/AbCdEf/', metadataKey: 'exhentai:12345:abcdef' },
+    { name: 'EH before NH', keys: ['ehentai:12345:abcdef', 'nhentai:603448'],
+      meta: '{"id":603448}', url: 'https://e-hentai.org/g/12345/AbCdEf/', metadataKey: 'ehentai:12345:abcdef' },
+    { name: 'all candidates miss', keys: [], meta: '{"id":603448}' },
+    { name: 'invalid NH JSON', keys: ['nhentai:603448'], meta: '{broken' },
+    { name: 'invalid NH ID', keys: ['nhentai:603448'], meta: '{"id":-1}' },
+    { name: 'missing NH file', keys: ['nhentai:603448'] }
+  ]) await t.test(name, async t => {
+    const fixture = await createScanFixture(t, 0, 1)
+    const filepath = await addScanZipBook(fixture, 'source-priority', {
+      '.ehviewer': 'VERSION2\n00000000\n12345\nAbCdEf\n',
+      ...(meta === undefined ? {} : { 'meta.json': meta })
+    })
+    await fixture.Metadata.bulkCreate(keys.map(sourceKey => ({ sourceKey, title: sourceKey })))
+    await fixture.app.load({ scan: true, mode: 'deep' })
+    const book = (await fixture.Manga.findAll({ raw: true }))[0]
+    assert.deepEqual({ url: book.url, metadataKey: book.metadataKey, status: book.status },
+      { url: url || 'https://exhentai.org/g/12345/AbCdEf/', metadataKey: metadataKey || null,
+        status: metadataKey ? 'tagged' : 'non-tag' })
+    assert.equal(book.filepath, filepath)
+    assert.equal(fixture.logs.filter(entry => entry.event === 'scan.item_failed').length, 0)
+  })
+})
+
 test('scan falls back after ehviewer read errors and leaves invalid or absent sources untagged', async t => {
   const fixture = await createScanFixture(t, 0, 3)
   const fallback = await addScanBook(fixture, 'nhentai-24680')

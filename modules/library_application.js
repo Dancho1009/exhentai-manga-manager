@@ -194,9 +194,12 @@ const createLibraryApplication = ({ runtime, Manga, getMetadata, getSetting, get
           url = (matched || candidates[0]).url
         }
       } catch {}
-      if (!url && file.type === 'zip') {
+      if (file.type === 'zip' && !metadataSourceKeys.has(extractMetadataSourceKey(url))) {
         const nhentaiId = await getNhentaiIdFromZip(file.filepath)
-        if (nhentaiId) url = `https://nhentai.net/g/${nhentaiId}/`
+        if (nhentaiId) {
+          const candidateUrl = `https://nhentai.net/g/${nhentaiId}/`
+          if (!url || metadataSourceKeys.has(extractMetadataSourceKey(candidateUrl))) url = candidateUrl
+        }
       }
       if (!url) {
         const nhentaiId = extractNhentaiId(file.filepath)
