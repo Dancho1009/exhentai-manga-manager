@@ -4,7 +4,7 @@ const { MANUAL_SOURCE_ANOMALY_TYPES } = require('./manual_source_action.js')
 const { getBatchSafeActionIds } = require('./action_policy.js')
 const { isEligiblePair, findEquivalentKeeperId, planDedupeOperations } = require('./dedupe_execution_plan.js')
 
-const SUPPORTED_ANOMALY_ACTIONS = new Set(['repair-url', 'repair-ehviewer', 'repair-local-scan', 'delete-orphan-metadata'])
+const SUPPORTED_ANOMALY_ACTIONS = new Set(['repair-url', 'repair-ehviewer', 'repair-nhentai-meta', 'repair-local-scan', 'delete-orphan-metadata'])
 
 const normalizeId = value => String(value ?? '').trim()
 
@@ -81,6 +81,21 @@ const normalizeAnomalyReview = (report, review = {}) => {
       !String(action.expectedFingerprint || '').trim()
     )) {
       throw new Error(`INVALID_ORPHAN_METADATA_ACTION: ${actionId}`)
+    }
+  }
+
+  const selectedActions = actionIds.map(id => ({ anomaly: actions.get(id), action: getAnomalyAction(actions.get(id), { manualActions }) }))
+  const fileActions = new Map(selectedActions
+    .filter(({ action }) => ['repair-ehviewer', 'repair-nhentai-meta'].includes(action.type))
+    .map(({ anomaly, action }) => [String(action.bookId || anomaly.bookId), action]))
+  for (const { anomaly, action } of selectedActions) {
+    if (action.type !== 'repair-url') continue
+    const fileAction = fileActions.get(String(action.bookId || anomaly.bookId))
+    if (!fileAction) continue
+    const target = { provider: fileAction.type === 'repair-ehviewer' ? 'ehentai' : 'nhentai',
+      id: String(fileAction.identity.gid || fileAction.identity.id), token: fileAction.identity.token || null }
+    if (!isSameMetadataSource(target, extractMetadataSourceIdentity(action.newUrl))) {
+      throw new Error('SOURCE_FILE_REPAIR_CONFLICT: 同一本书的来源文件修复与换源目标不同，请只选择其中一种操作')
     }
   }
 
@@ -228,9 +243,10 @@ const buildExecutionPreview = ({ taskType, report, review, library, collectionLi
     const sourceRecoveryCount = anomalies.filter(item => getRepairKind(item) === 'source-recovery').length
     const manualSourceCount = anomalies.filter(item => getRepairKind(item) === 'manual-source-selection').length
     const ehviewerRebuildCount = anomalies.filter(item => item.action?.type === 'repair-ehviewer').length
+    const nhentaiMetaRepairCount = anomalies.filter(item => item.action?.type === 'repair-nhentai-meta').length
     const localScanCount = anomalies.filter(item => item.action?.type === 'repair-local-scan').length
     const orphanMetadataCount = anomalies.filter(item => item.action?.type === 'delete-orphan-metadata').length
-    const identityReplacementCount = anomalies.length - sameIdentityCount - versionUpgradeCount - sourceRecoveryCount - manualSourceCount - ehviewerRebuildCount - localScanCount - orphanMetadataCount
+    const identityReplacementCount = anomalies.length - sameIdentityCount - versionUpgradeCount - sourceRecoveryCount - manualSourceCount - ehviewerRebuildCount - nhentaiMetaRepairCount - localScanCount - orphanMetadataCount
     if (anomalies.length === 0) throw new Error('NO_APPROVED_ACTIONS')
     return {
       valid: true,
@@ -242,6 +258,7 @@ const buildExecutionPreview = ({ taskType, report, review, library, collectionLi
       sourceRecoveryCount,
       manualSourceCount,
       ehviewerRebuildCount,
+      nhentaiMetaRepairCount,
       localScanCount,
       orphanMetadataCount,
       identityReplacementCount

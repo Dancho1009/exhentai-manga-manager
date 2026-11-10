@@ -19,14 +19,13 @@ const {
   getSameIdentityFallbackUrl,
   decideIdentityConflict,
   buildSourceRecoveryAction,
-  buildEhviewerSyncAction,
   getGalleryVersionRelation,
   isVersionChainNoise,
   isConclusiveUnavailable
 } = require('./online_decision.js')
 const { inspectBookHealth } = require('./archive_inspector.js')
-const { getEhviewerRepairSupport, normalizeEhviewerIdentity, sanitizeEhviewerTitle } = require('./ehviewer_repair.js')
-const { atomicWriteJson, normalizePath, getMetadataSourceProvider } = require('./utils.js')
+const { getEhviewerRepairSupport, normalizeEhviewerIdentity } = require('./ehviewer_repair.js')
+const { atomicWriteJson, normalizePath, getMetadataSourceProvider, resolveBoundSource } = require('./utils.js')
 const { REPORT_SCHEMA_VERSION, getReportId } = require('./report_repository.js')
 const { createWorkerRuntime, mapWithConcurrency } = require('./worker_runtime.js')
 const { classifyAnomalies, getWorkflowSummary } = require('./action_policy.js')
@@ -186,7 +185,7 @@ runtime.run(async ({ isCancelled, assertNotCancelled, progress, log }) => {
       }
       healthById.set(String(wrapped.raw.id), health)
       const filenameConflict = anomalies.find(item => item.type === 'filename-url-id-conflict' && String(item.bookId) === String(wrapped.raw.id))
-      if (filenameConflict && health.ehviewer?.status === 'parsed' && health.ehviewer.gid && health.ehviewer.token) {
+      if (filenameConflict && resolveBoundSource(wrapped.raw)?.provider !== 'nhentai' && health.ehviewer?.status === 'parsed' && health.ehviewer.gid && health.ehviewer.token) {
         const currentIdentity = extractEhentaiIdentity(wrapped.effective.url)
         const ehviewerIdentity = {
           gid: String(health.ehviewer.gid),
@@ -258,85 +257,53 @@ runtime.run(async ({ isCancelled, assertNotCancelled, progress, log }) => {
         }
         anomalies.push(pageCountAnomaly)
       }
+      const boundSource = resolveBoundSource(wrapped.raw)
       const ehviewer = health.ehviewer
-      if (['ambiguous', 'invalid'].includes(ehviewer?.status)) {
-        const recoverySupport = ehviewer.status === 'invalid'
-          ? getEhviewerRepairSupport({ filepath: wrapped.raw.filepath, type: wrapped.raw.type })
-          : null
-        anomalies.push(makeAnomaly(`ehviewer-${ehviewer.status}`, 'high', {
-          bookId: wrapped.raw.id,
-          filepath: wrapped.raw.filepath,
-          reason: ehviewer.status === 'ambiguous' ? '存在多个 .ehviewer，无法自动确认身份' : '.ehviewer 无法解析',
-          evidence: ehviewer.status === 'invalid' ? { ehviewer, recoverySupport, localPages: health.pageCount } : ehviewer,
-          recommendedAction: ehviewer.status === 'invalid' && !recoverySupport.supported
-            ? 'manual-replace-ehviewer'
-            : null
+      const currentUrl = wrapped.raw.url || null
+      const recoverySupport = getEhviewerRepairSupport(wrapped.raw)
+      const commonAction = { bookId: wrapped.raw.id, filepath: wrapped.raw.filepath, bookType: wrapped.raw.type,
+        expectedSize: wrapped.actual.size, expectedMtimeMs: wrapped.actual.mtimeMs, currentUrl }
+      if (boundSource?.provider === 'nhentai' && health.metaJson &&
+        (health.metaJson.status !== 'parsed' || health.metaJson.id !== boundSource.id)) {
+        anomalies.push(makeAnomaly('nhentai-meta-conflict', 'high', {
+          bookId: wrapped.raw.id, filepath: wrapped.raw.filepath,
+          reason: health.metaJson.status === 'absent' ? '当前绑定 nHentai，但缺少 meta.json'
+            : health.metaJson.status === 'invalid' ? 'meta.json 无法解析或没有有效 ID' : 'meta.json ID 与当前 nHentai 绑定不一致',
+          evidence: { boundSource, metaJson: health.metaJson, currentUrl },
+          recommendedAction: 'repair-nhentai-meta-after-approval',
+          action: { ...commonAction, type: 'repair-nhentai-meta', repairKind: 'nhentai-meta-sync-from-current-source',
+            identity: { id: boundSource.id }, entryPath: 'meta.json', targetExists: health.metaJson.status !== 'absent' }
         }))
       }
-      if (ehviewer?.status === 'absent') {
-        const currentUrl = String(wrapped.effective.url || '').trim()
-        const metadataKey = String(wrapped.raw.metadataKey || '').trim()
-        const urlIdentity = normalizeEhviewerIdentity(extractEhentaiIdentity(currentUrl))
-        const metadataKeyMatch = metadataKey.match(/^(?:exhentai|ehentai):([1-9]\d*):([0-9a-f]{10})$/i)
-        const metadataKeyIdentity = normalizeEhviewerIdentity(metadataKeyMatch
-          ? { gid: metadataKeyMatch[1], token: metadataKeyMatch[2] }
-          : null)
-        const identityConflict = (currentUrl && getMetadataSourceProvider(currentUrl) !== 'ehentai') ||
-          (metadataKey && !metadataKeyMatch) ||
-          (urlIdentity && metadataKeyIdentity && (
-          urlIdentity.gid !== metadataKeyIdentity.gid || urlIdentity.token !== metadataKeyIdentity.token
-          ))
-        const recoveryIdentity = identityConflict ? null : urlIdentity || metadataKeyIdentity
-        const recoverySupport = getEhviewerRepairSupport({ filepath: wrapped.raw.filepath, type: wrapped.raw.type })
-        const localPages = Number(health.pageCount)
-        if (recoveryIdentity && recoverySupport.supported && Number.isSafeInteger(localPages) && localPages > 0) {
-          anomalies.push(makeAnomaly('ehviewer-absent', 'high', {
-            bookId: wrapped.raw.id,
-            filepath: wrapped.raw.filepath,
-            reason: '已有 ExHentai/E-Hentai 来源，但本地缺少 .ehviewer',
-            evidence: {
-              ehviewer,
-              currentUrl: currentUrl || null,
-              metadataKey: metadataKey || null,
-              localPages,
-              recoverySupport
-            },
-            recommendedAction: 'create-ehviewer-after-approval',
-            action: {
-              type: 'repair-ehviewer',
-              repairKind: 'ehviewer-create-from-current-source',
-              bookId: wrapped.raw.id,
-              filepath: wrapped.raw.filepath,
-              bookType: wrapped.raw.type,
-              expectedSize: wrapped.actual.size,
-              expectedMtimeMs: wrapped.actual.mtimeMs,
-              currentUrl: currentUrl || null,
-              entryPath: '.ehviewer',
-              identity: recoveryIdentity,
-              pages: localPages
-            }
+      const currentIdentity = boundSource?.provider === 'ehentai'
+        ? { gid: boundSource.id, token: boundSource.token } : null
+      const identityMatches = Boolean(currentIdentity && ehviewer?.status === 'parsed' &&
+        currentIdentity.gid === String(ehviewer.gid) && currentIdentity.token === String(ehviewer.token).toLowerCase())
+      if (currentIdentity) {
+        const markerState = ehviewer?.status === 'parsed' ? identityMatches ? null : 'conflict' : ehviewer?.status
+        if (markerState) {
+          const type = markerState === 'conflict' ? 'ehviewer-url-conflict' : 'ehviewer-' + markerState
+          const identity = normalizeEhviewerIdentity(currentIdentity)
+          const pages = Number(health.pageCount)
+          const repairable = markerState !== 'ambiguous' && recoverySupport.supported && identity && Number.isSafeInteger(pages) && pages > 0
+          const repairKind = markerState === 'absent' ? 'ehviewer-create-from-current-source'
+            : markerState === 'invalid' ? 'ehviewer-rebuild-from-current-metadata' : 'ehviewer-sync-to-current-metadata'
+          anomalies.push(makeAnomaly(type, markerState === 'conflict' ? 'critical' : 'high', {
+            bookId: wrapped.raw.id, filepath: wrapped.raw.filepath,
+            reason: { absent: '已有 ExHentai/E-Hentai 来源，但本地缺少 .ehviewer', invalid: '.ehviewer 无法解析',
+              ambiguous: '存在多个 .ehviewer，无法自动确认身份', conflict: '.ehviewer 身份与当前绑定冲突' }[markerState],
+            evidence: { boundSource, ehviewer, currentUrl, metadataKey: wrapped.raw.metadataKey || null,
+              localPages: health.pageCount, recoverySupport },
+            recommendedAction: repairable ? markerState === 'absent' ? 'create-ehviewer-after-approval' : 'rebuild-ehviewer-after-approval'
+              : 'manual-replace-ehviewer',
+            action: repairable ? { ...commonAction, type: 'repair-ehviewer', repairKind, identity, pages,
+              entryPath: markerState === 'absent' ? '.ehviewer' : ehviewer.entryPath } : null
           }))
         }
-      }
-      if (!ehviewer?.gid || !ehviewer?.token) continue
-      const currentIdentity = extractEhentaiIdentity(wrapped.effective.url)
-      const identityMatches = currentIdentity?.gid === String(ehviewer.gid) && currentIdentity?.token === String(ehviewer.token).toLowerCase()
-      const candidateUrl = `https://exhentai.org/g/${ehviewer.gid}/${ehviewer.token}/`
-      if (currentIdentity?.gid && !identityMatches) {
-        anomalies.push(makeAnomaly('ehviewer-url-conflict', 'critical', {
-          bookId: wrapped.raw.id,
-          filepath: wrapped.raw.filepath,
-          reason: '.ehviewer 身份与当前 URL 冲突',
-          evidence: { ehviewer, currentUrl: wrapped.effective.url, candidateUrl },
-          recommendedAction: 'online-source-check'
-        }))
-      } else if (!wrapped.effective.url && wrapped.effective.status === 'tagged') {
+      } else if (!boundSource && !wrapped.effective.url && wrapped.effective.status === 'tagged' && ehviewer?.gid && ehviewer?.token) {
         anomalies.push(makeAnomaly('ehviewer-source-recoverable', 'high', {
-          bookId: wrapped.raw.id,
-          filepath: wrapped.raw.filepath,
-          reason: '可由 .ehviewer 恢复来源 URL',
-          evidence: { ehviewer, candidateUrl },
-          recommendedAction: 'online-source-check'
+          bookId: wrapped.raw.id, filepath: wrapped.raw.filepath, reason: '可由 .ehviewer 恢复来源 URL',
+          evidence: { ehviewer, candidateUrl: buildGalleryUrl('exhentai', ehviewer.gid, ehviewer.token) }, recommendedAction: 'online-source-check'
         }))
       }
       const pageDiff = Math.abs(Number(health.pageCount || 0) - Number(wrapped.effective.filecount || 0))
@@ -359,7 +326,7 @@ runtime.run(async ({ isCancelled, assertNotCancelled, progress, log }) => {
     for (let index = anomalies.length - 1; index >= 0; index -= 1) {
       const item = anomalies[index]
       if (!confirmedBookIds.has(String(item.bookId))) continue
-      if (IDENTITY_ANOMALY_TYPES.has(item.type)) anomalies.splice(index, 1)
+      if (IDENTITY_ANOMALY_TYPES.has(item.type) && item.action?.type !== 'repair-ehviewer') anomalies.splice(index, 1)
       else if (item.type === 'unverified-page-mismatch') anomalies[index] = makeAnomaly('exact-source-page-mismatch', 'medium', {
         bookId: item.bookId, filepath: item.filepath, reason: '已人工确认来源，但本地与来源页数不同', evidence: item.evidence
       })
@@ -449,12 +416,13 @@ runtime.run(async ({ isCancelled, assertNotCancelled, progress, log }) => {
         ].includes(item.type))
         .map(item => String(item.bookId)))
       const absentEhviewerIds = new Set(anomalies
-        .filter(item => item.type === 'ehviewer-absent' && item.bookId)
+        .filter(item => item.action?.type === 'repair-ehviewer' && item.bookId)
         .map(item => String(item.bookId)))
       const sources = []
       for (const wrapped of wrappedBooks) {
         if (!wrapped.actual || (requestedIds.size && !requestedIds.has(String(wrapped.raw.id)))) continue
         if (absentEhviewerIds.has(String(wrapped.raw.id))) continue
+        if (resolveBoundSource(wrapped.raw)?.provider === 'nhentai') continue
         // A non-EH metadata source is not a missing or unavailable EH identity.
         if (String(wrapped.effective.url || '').trim() && getMetadataSourceProvider(wrapped.effective.url) !== 'ehentai') continue
         const currentIdentity = extractEhentaiIdentity(wrapped.effective.url)
@@ -598,48 +566,6 @@ runtime.run(async ({ isCancelled, assertNotCancelled, progress, log }) => {
             }))
           }
         }
-        if (source.invalidEhviewer) {
-          const invalidAnomaly = anomalies.find(item => item.type === 'ehviewer-invalid' && String(item.bookId) === String(wrapped.raw.id))
-          const recoverySupport = getEhviewerRepairSupport({ filepath: wrapped.raw.filepath, type: wrapped.raw.type })
-          const currentGdata = currentIdentity ? versionMetadata.get(`${currentIdentity.gid}:${currentIdentity.token}`) : null
-          const recoveryIdentity = normalizeEhviewerIdentity(currentIdentity)
-          const recoveryTitle = sanitizeEhviewerTitle(wrapped.effective.title_jpn || wrapped.effective.title)
-          const recoveryPages = [currentGdata?.metadata?.filecount, health.pageCount]
-            .map(value => Number(value))
-            .find(value => Number.isSafeInteger(value) && value > 0) || null
-          if (invalidAnomaly) {
-            invalidAnomaly.evidence = {
-              ...(invalidAnomaly.evidence || {}),
-              currentUrl,
-              currentAvailability,
-              currentGdataStatus: currentGdata?.status || 'unchecked',
-              localPages: health.pageCount,
-              recoverySupport
-            }
-            if (recoverySupport.supported && recoveryIdentity && recoveryTitle && recoveryPages && currentGdata?.status === 'available') {
-              invalidAnomaly.recommendedAction = 'rebuild-ehviewer-after-approval'
-              invalidAnomaly.action = {
-                type: 'repair-ehviewer',
-                repairKind: 'ehviewer-rebuild-from-current-metadata',
-                bookId: wrapped.raw.id,
-                filepath: wrapped.raw.filepath,
-                bookType: wrapped.raw.type,
-                expectedSize: wrapped.actual.size,
-                expectedMtimeMs: wrapped.actual.mtimeMs,
-                currentUrl,
-                expectedTitle: recoveryTitle,
-                entryPath: ehviewer.entryPath || '.ehviewer',
-                identity: recoveryIdentity,
-                pages: recoveryPages,
-                availabilityProof: {
-                  checkedAt: Date.now(),
-                  current: currentAvailability,
-                  currentGdataStatus: currentGdata.status
-                }
-              }
-            }
-          }
-        }
         if (!ehviewerIdentity || !ehviewerAvailability) continue
         const sourceRecoverableAnomaly = !currentIdentity
           ? anomalies.find(item => item.type === 'ehviewer-source-recoverable' && String(item.bookId) === String(wrapped.raw.id))
@@ -668,47 +594,6 @@ runtime.run(async ({ isCancelled, assertNotCancelled, progress, log }) => {
           continue
         }
         const currentGdata = currentIdentity ? versionMetadata.get(`${currentIdentity.gid}:${currentIdentity.token}`) : null
-        const currentTitle = sanitizeEhviewerTitle(wrapped.effective.title_jpn || wrapped.effective.title)
-        const currentRecoveryIdentity = normalizeEhviewerIdentity(currentIdentity)
-        const currentRecoveryPages = [currentGdata?.metadata?.filecount, localPages]
-          .map(value => Number(value))
-          .find(value => Number.isSafeInteger(value) && value > 0) || null
-        if (currentIdentity && currentAvailable && isConclusiveUnavailable(ehviewerAvailability)) {
-          const recoverySupport = getEhviewerRepairSupport({ filepath: wrapped.raw.filepath, type: wrapped.raw.type })
-          const syncAction = buildEhviewerSyncAction({
-            bookId: wrapped.raw.id,
-            filepath: wrapped.raw.filepath,
-            bookType: wrapped.raw.type,
-            expectedSize: wrapped.actual.size,
-            expectedMtimeMs: wrapped.actual.mtimeMs,
-            currentUrl,
-            currentIdentity: currentRecoveryIdentity,
-            currentTitle,
-            pages: currentRecoveryPages,
-            entryPath: ehviewer.entryPath,
-            recoverySupport,
-            currentAvailability,
-            candidateAvailability: ehviewerAvailability,
-            currentGdata
-          })
-          const syncAnomaly = makeAnomaly('ehviewer-url-conflict-online', 'high', {
-            bookId: wrapped.raw.id,
-            filepath: wrapped.raw.filepath,
-            reason: '当前 URL 可访问，但 .ehviewer 对应 Gallery 不可用',
-            evidence: {
-              ...evidence,
-              currentGdataStatus: currentGdata?.status || 'unchecked',
-              recoverySupport,
-              repairTarget: 'current-url'
-            },
-            recommendedAction: syncAction
-              ? 'rebuild-ehviewer-after-approval'
-              : recoverySupport.supported ? 'manual-review' : 'manual-replace-ehviewer',
-            action: syncAction
-          })
-          anomalies.push(syncAnomaly)
-          continue
-        }
         const sameIdentity = currentIdentity && currentIdentity.gid === ehviewerIdentity.gid && currentIdentity.token === ehviewerIdentity.token
         if (sameIdentity) continue
         const candidateGdata = versionMetadata.get(`${ehviewerIdentity.gid}:${ehviewerIdentity.token}`)

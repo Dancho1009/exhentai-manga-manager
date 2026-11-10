@@ -271,7 +271,7 @@ test('anomaly worker proposes a local ehviewer marker for an existing ExHentai s
   assert.equal(report.anomalies.some(item => item.bookId === 'empty-book' && item.type === 'ehviewer-absent'), false)
 })
 
-test('anomaly worker does not create an ehviewer action for cross-source URL and metadata key conflicts', async t => {
+test('anomaly worker uses the saved key for cross-source URL conflicts', async t => {
   const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'manga-audit-ehviewer-source-conflict-'))
   t.after(() => fs.promises.rm(root, { recursive: true, force: true }))
   const library = path.join(root, 'Library')
@@ -305,7 +305,8 @@ test('anomaly worker does not create an ehviewer action for cross-source URL and
     options: { library, auditStorePath, onlinePolicy: 'none', forceLocal: true, ...databases }
   })
   assert.equal(report.anomalies.some(item => item.bookId === 'ex-conflict' && item.type === 'ehviewer-absent'), false)
-  assert.equal(report.anomalies.some(item => item.bookId === 'nh-conflict' && item.type === 'ehviewer-absent'), false)
+  assert.equal(report.anomalies.find(item => item.bookId === 'nh-conflict' && item.type === 'ehviewer-absent').action.identity.gid, '999999')
+  assert.equal(report.anomalies.find(item => item.bookId === 'ex-conflict' && item.type === 'nhentai-meta-conflict').action.identity.id, '999')
 })
 
 test('anomaly performance reports cache hits and forced reads without changing results', async t => {
@@ -498,7 +499,7 @@ test('non-EH metadata sources do not enter EH identity conflicts while local che
       options: { library, auditStorePath, onlinePolicy, forceOnline: true, ...databases } })
     assert.equal(report.summary.onlineIdentities, 0)
     assert.equal(report.anomalies.some(item => ['ehviewer-url-conflict', 'ehviewer-url-conflict-online', 'ehviewer-source-recoverable', 'gallery-domain-fallback'].includes(item.type)), false)
-    assert.equal(report.anomalies.some(item => item.bookId === 'healthy'), false)
+    assert.equal(report.anomalies.filter(item => item.bookId === 'healthy').every(item => item.type === 'nhentai-meta-conflict'), true)
     const incomplete = report.anomalies.find(item => item.bookId === 'local-gap' && item.type === 'metadata-incomplete')
     assert.equal(incomplete.evidence.currentUrl, books[1].url)
     assert.equal(incomplete.actionPolicy, 'manual')
@@ -636,7 +637,7 @@ test('manual confirmations survive repeated scans but retain local gaps, incompl
     const next = await writeWorkerReport({ workerFilename: 'anomaly_worker.js', root, jobId, options: { ...options, forceLocal } })
     assert.equal(next.summary.confirmedSources, 2)
     assert.equal(next.anomalies.filter(item => item.type === 'filename-url-id-conflict').length, 1)
-    assert.equal(next.anomalies.some(item => item.type === 'ehviewer-url-conflict'), false)
+    assert.equal(next.anomalies.find(item => item.type === 'ehviewer-url-conflict').action.type, 'repair-ehviewer')
     for (const id of ['absent', 'conflicting']) {
       assert.ok(next.anomalies.some(item => item.bookId === id && item.type === 'metadata-incomplete'))
       assert.ok(next.anomalies.some(item => item.bookId === id && item.type === 'archive-image-sequence-gap'))
@@ -649,9 +650,8 @@ test('manual confirmations survive repeated scans but retain local gaps, incompl
     for (const site of ['ehentai', 'exhentai']) await cache.set({ site, gid: '3379429', token: '156e2a74f0', status: 'copyright', httpStatus: 404, claimant: 'Fixture Comics', checkedAt: Date.now() })
   } finally { await cache.close() }
   const online = await writeWorkerReport({ workerFilename: 'anomaly_worker.js', root, jobId: 'online-confirmed', options: { ...options, onlinePolicy: 'urls' } })
-  assert.equal(online.summary.onlineIdentities, 1)
-  assert.equal(online.anomalies.filter(item => item.type === 'gallery-copyright').length, 1)
-  assert.equal(online.anomalies.find(item => item.type === 'gallery-copyright')?.bookId, 'conflicting')
+  assert.equal(online.summary.onlineIdentities, 0)
+  assert.equal(online.anomalies.find(item => item.bookId === 'conflicting' && item.type === 'ehviewer-url-conflict').action.type, 'repair-ehviewer')
   assert.equal(online.anomalies.some(item => item.type === 'ehviewer-url-conflict-online'), false)
   for (const [filepath, bytes] of bytesByPath) assert.deepEqual(await fs.promises.readFile(filepath), bytes)
   const zip = new AdmZip(bytesByPath.get(books[1].filepath))
@@ -1197,7 +1197,7 @@ test('review validation keeps anomaly and duplicate approval models independent'
       { id: 'repair', action: { type: 'repair-url', currentUrl: 'https://exhentai.org/g/1/aaaaaaaaaa/', newUrl: 'https://e-hentai.org/g/1/aaaaaaaaaa/' } },
       { id: 'version', action: { type: 'repair-url', repairKind: 'gallery-version-upgrade', currentUrl: 'https://exhentai.org/g/2/bbbbbbbbbb/', newUrl: 'https://exhentai.org/g/3/cccccccccc/' } },
       { id: 'source', action: { type: 'repair-url', repairKind: 'source-recovery', currentUrl: null, newUrl: 'https://exhentai.org/g/4/dddddddddd/' } },
-      { id: 'ehviewer', action: { type: 'repair-ehviewer', repairKind: 'ehviewer-rebuild-from-current-metadata' } },
+      { id: 'ehviewer', action: { type: 'repair-ehviewer', bookId: 'ehviewer-book', identity: { gid: '5', token: 'eeeeeeeeee' }, repairKind: 'ehviewer-rebuild-from-current-metadata' } },
       { id: 'local', action: { type: 'repair-local-scan', repairKind: 'local-scan-sync', updates: { pageCount: 1 } } },
       { id: 'unknown', action: { type: 'delete-file' } }
     ]
@@ -1804,7 +1804,7 @@ test('source recovery repairs one book independently when another book shares it
   assert.notEqual(remainingRecoveries[0].bookId, recoveries[0].bookId)
 })
 
-test('online audit offers to rebuild a stale unavailable .ehviewer from the current available URL', async t => {
+test('audit repairs stale .ehviewer locally even when cached sites disagree', async t => {
   const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'manga-audit-ehviewer-sync-'))
   const library = path.join(root, 'Library')
   const auditStorePath = path.join(root, 'audit')
@@ -1836,20 +1836,20 @@ test('online audit offers to rebuild a stale unavailable .ehviewer from the curr
     workerFilename: 'anomaly_worker.js', root, jobId: 'ehviewer-sync-job',
     options: { library, auditStorePath, onlinePolicy: 'conflicts', forceLocal: false, forceOnline: false, sevenZipPath: null, ehentaiSetting: {}, ...databases }
   })
-  const sync = report.anomalies.find(item => item.bookId === 'sync-book' && item.type === 'ehviewer-url-conflict-online')
+  const sync = report.anomalies.find(item => item.bookId === 'sync-book' && item.type === 'ehviewer-url-conflict')
   assert.ok(sync)
-  assert.equal(sync.reason, '当前 URL 可访问，但 .ehviewer 对应 Gallery 不可用')
+  assert.equal(sync.reason, '.ehviewer 身份与当前绑定冲突')
+  assert.equal(report.summary.onlineIdentities, 0)
+  assert.equal(sync.action.pages, 1)
   assert.equal(sync.action?.type, 'repair-ehviewer')
   assert.equal(sync.action?.repairKind, 'ehviewer-sync-to-current-metadata')
   assert.equal(sync.action?.currentUrl, 'https://exhentai.org/g/2000000/bbbbbbbbbb/')
   assert.deepEqual(sync.action?.identity, { gid: '2000000', token: 'bbbbbbbbbb' })
   assert.equal(sync.evidence?.localPages, 1)
-  assert.equal(sync.evidence?.pageSources?.currentUrl?.pages, 10)
-  assert.equal(sync.evidence?.pageSources?.ehviewerUrl?.pages, 7)
   const pageMismatch = report.anomalies.find(item => item.bookId === 'sync-book' && item.type === 'unverified-page-mismatch')
   assert.equal(pageMismatch.evidence?.localPages, 1)
-  assert.equal(pageMismatch.evidence?.pageSources?.currentUrl?.pages, 10)
-  assert.equal(pageMismatch.evidence?.pageSources?.ehviewerUrl?.pages, 7)
+  assert.equal(pageMismatch.evidence.remotePages, 10)
+  assert.equal(report.summary.onlineIdentities, 0)
 
   Manga = prepareMangaModel(databases.databasePath)
   Metadata = prepareMetadataModel(databases.metadataPath)
@@ -1890,7 +1890,7 @@ test('online audit offers to rebuild a stale unavailable .ehviewer from the curr
   assert.equal(rescanned.anomalies.some(item => item.bookId === 'sync-book' && ['ehviewer-url-conflict', 'ehviewer-url-conflict-online'].includes(item.type)), false)
 })
 
-test('online audit makes an unavailable current identity replaceable when the .ehviewer identity is available', async t => {
+test('file repair preserves an unavailable current binding even when the old marker is online', async t => {
   const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'manga-audit-identity-replacement-'))
   const library = path.join(root, 'Library')
   const auditStorePath = path.join(root, 'audit')
@@ -1921,12 +1921,12 @@ test('online audit makes an unavailable current identity replaceable when the .e
     workerFilename: 'anomaly_worker.js', root, jobId: 'identity-replacement-job',
     options: { library, auditStorePath, onlinePolicy: 'conflicts', forceLocal: false, forceOnline: false, sevenZipPath: null, ehentaiSetting: {}, ...databases }
   })
-  const replacement = report.anomalies.find(item => item.bookId === 'replacement-book' && item.type === 'ehviewer-url-conflict-online')
+  const replacement = report.anomalies.find(item => item.bookId === 'replacement-book' && item.type === 'ehviewer-url-conflict')
   assert.ok(replacement)
-  assert.equal(replacement.action?.type, 'repair-url')
-  assert.equal(replacement.action?.repairKind, 'identity-replacement')
+  assert.equal(replacement.action?.type, 'repair-ehviewer')
+  assert.equal(replacement.action?.repairKind, 'ehviewer-sync-to-current-metadata')
   assert.equal(replacement.action?.currentUrl, 'https://exhentai.org/g/4000000/dddddddddd/')
-  assert.equal(replacement.action?.newUrl, 'https://exhentai.org/g/3000000/cccccccccc/')
+  assert.deepEqual(replacement.action.identity, {gid:'4000000',token:'dddddddddd'})
 
   Manga = prepareMangaModel(databases.databasePath)
   Metadata = prepareMetadataModel(databases.metadataPath)
@@ -1952,13 +1952,13 @@ test('online audit makes an unavailable current identity replaceable when the .e
     })
   })
   const repairedBook = await Manga.findByPk('replacement-book', { raw: true })
-  const repairedMetadata = await Metadata.findByPk('exhentai:3000000:cccccccccc', { raw: true })
+  const repairedMetadata = await Metadata.findByPk('exhentai:4000000:dddddddddd', { raw: true })
   assert.equal(result.repairedCount, 1)
-  assert.equal(repairedBook.url, 'https://exhentai.org/g/3000000/cccccccccc/')
+  assert.equal(repairedBook.url, 'https://exhentai.org/g/4000000/dddddddddd/')
   assert.equal(repairedBook.title, 'Candidate title')
-  assert.equal(repairedBook.metadataKey, 'exhentai:3000000:cccccccccc')
+  assert.equal(repairedBook.metadataKey, 'exhentai:4000000:dddddddddd')
   assert.equal(repairedMetadata.url, repairedBook.url)
-  assert.equal(repairedMetadata.title, 'Candidate online title')
+  assert.equal(repairedMetadata.title, 'Candidate title')
 
   const rescanned = await writeWorkerReport({
     workerFilename: 'anomaly_worker.js', root, jobId: 'identity-replacement-rescan',
@@ -1967,7 +1967,7 @@ test('online audit makes an unavailable current identity replaceable when the .e
   assert.equal(rescanned.anomalies.some(item => item.bookId === 'replacement-book' && ['ehviewer-url-conflict', 'ehviewer-url-conflict-online'].includes(item.type)), false)
 })
 
-test('online audit makes a newer .ehviewer gallery version approvable and the repair survives rescan', async t => {
+test('file repair preserves the selected version instead of silently adopting the marker version', async t => {
   const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'manga-audit-version-upgrade-'))
   const library = path.join(root, 'Library')
   const auditStorePath = path.join(root, 'audit')
@@ -2020,12 +2020,12 @@ test('online audit makes a newer .ehviewer gallery version approvable and the re
     workerFilename: 'anomaly_worker.js', root, jobId: 'version-upgrade-job',
     options: { library, auditStorePath, onlinePolicy: 'conflicts', forceLocal: false, forceOnline: false, sevenZipPath: null, ehentaiSetting: {}, ...databases }
   })
-  const upgrade = report.anomalies.find(item => item.bookId === 'version-book' && item.type === 'gallery-version-outdated')
+  const upgrade = report.anomalies.find(item => item.bookId === 'version-book' && item.type === 'ehviewer-url-conflict')
   assert.ok(upgrade)
-  assert.equal(upgrade.action?.type, 'repair-url')
-  assert.equal(upgrade.action?.repairKind, 'gallery-version-upgrade')
+  assert.equal(upgrade.action?.type, 'repair-ehviewer')
+  assert.equal(upgrade.action?.repairKind, 'ehviewer-sync-to-current-metadata')
   assert.equal(upgrade.action?.currentUrl, 'https://exhentai.org/g/4050179/09c3a040d0/')
-  assert.equal(upgrade.action?.newUrl, 'https://exhentai.org/g/4055722/d7df36ff21/')
+  assert.deepEqual(upgrade.action.identity,{gid:'4050179',token:'09c3a040d0'})
   assert.equal(report.anomalies.some(item => item.bookId === 'version-book' && item.type === 'ehviewer-url-conflict-online'), false)
 
   Manga = prepareMangaModel(databases.databasePath)
@@ -2053,10 +2053,10 @@ test('online audit makes a newer .ehviewer gallery version approvable and the re
   })
   const repairedBook = await Manga.findByPk('version-book', { raw: true })
   assert.equal(result.repairedCount, 1)
-  assert.equal(repairedBook.url, 'https://exhentai.org/g/4055722/d7df36ff21/')
+  assert.equal(repairedBook.url, 'https://exhentai.org/g/4050179/09c3a040d0/')
   assert.equal(repairedBook.title, 'Historical title')
-  assert.equal(repairedBook.metadataKey, 'exhentai:4055722:d7df36ff21')
-  assert.equal((await Metadata.findByPk('exhentai:4055722:d7df36ff21', { raw: true })).title, 'Latest title')
+  assert.equal(repairedBook.metadataKey, 'exhentai:4050179:09c3a040d0')
+  assert.equal((await Metadata.findByPk('exhentai:4050179:09c3a040d0', { raw: true })).title, 'Historical title')
 
   const rescanned = await writeWorkerReport({
     workerFilename: 'anomaly_worker.js', root, jobId: 'version-upgrade-rescan',
@@ -2443,6 +2443,7 @@ test('repair execution skips stale approvals and continues valid repairs atomica
   assert.equal(repairStates.at(-1).currentItem, null)
 })
 
+
 test('health reads root nhentai meta.json for folders ZIP and CBZ without changing source files', async t => {
   const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'audit-meta-health-'))
   t.after(() => fs.promises.rm(root, { recursive: true, force: true }))
@@ -2472,4 +2473,156 @@ test('health reads root nhentai meta.json for folders ZIP and CBZ without changi
       assert.equal(health.pageCount, 1)
     }
   }
+})
+
+
+test('bound source audit proposes only the required marker and keeps metadata absence separate', async t => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'audit-bound-markers-'))
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true }))
+  const library = path.join(root, 'Library'); await fs.promises.mkdir(library)
+  const ehUrl = 'https://exhentai.org/g/123456/abcdef1234/'
+  const nhUrl = 'https://nhentai.net/g/582321/'
+  const cases = [
+    { id:'nh-absent', key:'nhentai:582321', url:ehUrl, eh:'bad', kind:'nhentai-meta-conflict' },
+    { id:'nh-good', key:'nhentai:582321', url:nhUrl, eh:'bad', meta:'{"id":582321}', kind:null },
+    { id:'nh-wrong', key:'nhentai:582321', url:nhUrl, meta:'{"id":9}', kind:'nhentai-meta-conflict' },
+    { id:'nh-invalid', key:'nhentai:582321', url:nhUrl, meta:'bad', kind:'nhentai-meta-conflict' },
+    { id:'nh-url-only', key:null, url:nhUrl, kind:'nhentai-meta-conflict' },
+    { id:'eh-absent', key:'exhentai:123456:abcdef1234', url:nhUrl, meta:'bad', kind:'ehviewer-absent' },
+    { id:'eh-invalid', key:'exhentai:123456:abcdef1234', url:ehUrl, eh:'bad', kind:'ehviewer-invalid' },
+    { id:'eh-conflict', key:'exhentai:123456:abcdef1234', url:ehUrl, eh:'VERSION2\n00000000\n999999\nabcdef1234\n', kind:'ehviewer-url-conflict' },
+    { id:'eh-key-only', key:'ehentai:123456:abcdef1234', url:null, kind:'ehviewer-absent' },
+    { id:'unbound', key:null, url:null, eh:'bad', kind:null }
+  ]
+  const books=[]
+  for (const c of cases) {
+    const filepath=path.join(library,c.id+'.zip'), zip=new AdmZip()
+    zip.addFile('001.jpg',Buffer.from('image'))
+    if(c.eh) zip.addFile('.ehviewer',Buffer.from(c.eh))
+    if(c.id==='nh-good') zip.addFile('nested/.ehviewer',Buffer.from('also bad'))
+    if(c.meta) zip.addFile('meta.json',Buffer.from(c.meta))
+    zip.writeZip(filepath)
+    const stat=await fs.promises.stat(filepath)
+    books.push({ id:c.id, title:c.id, hash:c.id, filepath, pageCount:1,bundleSize:stat.size,mtime:stat.mtime.toISOString(),filecount:1,url:c.url,status:c.key?'tagged':'non-tag' })
+  }
+  const databases=await createDatabases(root,books)
+  const Manga=prepareMangaModel(databases.databasePath), Metadata=prepareMetadataModel(databases.metadataPath)
+  for(const c of cases) await Manga.update({metadataKey:c.key,url:c.url},{where:{id:c.id}})
+  await Metadata.destroy({where:{}})
+  await Promise.all([Manga.sequelize.close(),Metadata.sequelize.close()])
+  for(const onlinePolicy of ['none','conflicts','urls']) {
+    const report=await writeWorkerReport({workerFilename:'anomaly_worker.js',root,jobId:'bound-'+onlinePolicy,options:{library,auditStorePath:path.join(root,'audit'),...databases,onlinePolicy,forceLocal:true}})
+    assert.equal(report.summary.onlineIdentities,0)
+    for(const c of cases) {
+      const issues=report.anomalies.filter(a=>a.bookId===c.id && /^(nhentai-meta|ehviewer-)/.test(a.type))
+      assert.deepEqual(issues.map(a=>a.type),c.kind?[c.kind]:[],c.id)
+      if(c.kind) {
+        assert.equal(issues[0].action.type,c.key?.startsWith('nhentai')||c.id==='nh-url-only'?'repair-nhentai-meta':'repair-ehviewer',c.id)
+        assert.equal(issues[0].evidence.boundSource.id,c.id.startsWith('nh-')?'582321':'123456')
+      }
+      assert.equal(report.anomalies.some(a=>a.bookId===c.id&&a.type==='metadata-missing'),Boolean(c.key),c.id)
+    }
+  }
+})
+
+
+test('source file repair uses saved binding locally and never creates Metadata or changes status', async t => {
+  const root=await fs.promises.mkdtemp(path.join(os.tmpdir(),'audit-bound-execute-'))
+  const library=path.join(root,'Library'), auditStorePath=path.join(root,'audit')
+  await fs.promises.mkdir(library)
+  const Manga=prepareMangaModel(path.join(root,'database.sqlite')), Metadata=prepareMetadataModel(path.join(root,'metadata.sqlite'))
+  await Promise.all([Manga.sync(),Metadata.sync()])
+  t.after(async()=>{await Promise.all([Manga.sequelize.close(),Metadata.sequelize.close()]);await fs.promises.rm(root,{recursive:true,force:true})})
+  for(const variant of ['nh-key-old-url','nh-url-only','eh-key-only','stale']) {
+    const nh=variant.startsWith('nh'), filepath=path.join(library,variant+'.zip')
+    const zip=new AdmZip();zip.addFile('001.jpg',Buffer.from('image'));zip.addFile('note.txt',Buffer.from('keep'))
+    if(!nh)zip.addFile('.ehviewer',Buffer.from('bad'))
+    zip.writeZip(filepath);const stat=await fs.promises.stat(filepath)
+    const metadataKey=variant==='nh-url-only'?null:nh?'nhentai:582321':'exhentai:123456:abcdef1234'
+    const url=variant==='nh-key-old-url'?'https://exhentai.org/g/999999/abcdef1234/':variant==='nh-url-only'?'https://nhentai.net/g/582321/':null
+    await Manga.create({id:variant,hash:variant,metadataKey,url,filepath,type:'zip',pageCount:1,bundleSize:stat.size,mtime:stat.mtime.toISOString(),status:variant==='nh-url-only'?'non-tag':'tagged'})
+    const action={type:nh?'repair-nhentai-meta':'repair-ehviewer',repairKind:nh?'nhentai-meta-sync-from-current-source':'ehviewer-rebuild-from-current-metadata',bookId:variant,filepath,bookType:'zip',expectedSize:stat.size,expectedMtimeMs:stat.mtimeMs,currentUrl:url,entryPath:nh?'meta.json':'.ehviewer',targetExists:false,identity:nh?{id:'582321'}:{gid:'123456',token:'abcdef1234'},pages:1}
+    if(variant==='stale') await Manga.update({metadataKey:'nhentai:99'},{where:{id:variant}})
+    const before=await Manga.findByPk(variant,{raw:true})
+    const anomaly={id:variant,bookId:variant,type:nh?'nhentai-meta-conflict':'ehviewer-invalid',action}
+    const report={reportId:'anomaly:'+variant,anomalies:[anomaly]}
+    const executionDir=path.join(auditStorePath,'executions',variant);await fs.promises.mkdir(executionDir,{recursive:true})
+    const result=await executeApprovedActions({taskType:'anomaly',anomalyReport:report,anomalyReview:{reportId:report.reportId,actionIds:[variant]},executionId:variant,executionDir,auditStorePath,Manga,Metadata,databasePath:path.join(root,'database.sqlite'),metadataPath:path.join(root,'metadata.sqlite'),library,rendererState:{},collectionList:[],setProgress:async()=>{},appendLog:async()=>{},isCancelled:()=>false,verifyRepairAction:async()=>{throw Error('FILE_REPAIR_MUST_NOT_CALL_NETWORK')}})
+    assert.equal(result.repairedCount,variant==='stale'?0:1,variant)
+    if(variant==='stale') {assert.equal(result.skippedItems[0].code,'APPROVAL_STALE_SOURCE');continue}
+    const after=await Manga.findByPk(variant,{raw:true})
+    for(const field of ['metadataKey','url','status'])assert.equal(after[field],before[field],variant+' '+field)
+    assert.equal(await Metadata.count(),0)
+    const health=await inspectBookHealth({filepath,type:'zip'})
+    if(nh)assert.equal(health.metaJson.id,'582321');else assert.equal(health.ehviewer.gid,'123456')
+    assert.equal(new AdmZip(filepath).getEntry('note.txt').getData().toString(),'keep')
+  }
+})
+
+test('completed NH file execution restores resolved anomaly ids from its verified action log', async t => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'manga-audit-resolved-legacy-'))
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true }))
+  const manager = new AuditWorkspaceManager({ storePath: root, coordinator: new LibraryTaskCoordinator() })
+  await manager.initialize()
+  const reportJobId = 'legacy-report'
+  const reportId = `anomaly:${reportJobId}`
+  const reportDir = await manager.repository.createJob('anomaly', reportJobId)
+  const reportPath = path.join(reportDir, 'report.json')
+  await atomicWriteJson(reportPath, {
+    reportType: 'anomaly', reportId, jobId: reportJobId, executable: true,
+    summary: { anomalies: 2, anomalyBooks: 2, actionableAnomalies: 2 },
+    anomalies: [
+      { id: 'legacy-fixed', bookId: 'book-a', action: { type: 'repair-nhentai-meta' } },
+      { id: 'legacy-remaining', bookId: 'book-b', action: { type: 'repair-nhentai-meta' } }
+    ]
+  })
+  const reportState = await manager.repository.activateReport('anomaly', reportJobId, reportPath)
+  await manager.setChannelState('anomaly', { ...reportState, status: 'completed' })
+  const executionJobId = 'legacy-execution'
+  const executionDir = await manager.repository.createJob('execution', executionJobId)
+  await fs.promises.writeFile(path.join(executionDir, 'action-audit.jsonl'), [
+    JSON.stringify({ status: 'prepared', type: 'repair-nhentai-meta', anomalyId: 'legacy-fixed' }),
+    JSON.stringify({ status: 'verified', taskType: 'anomaly', repairedCount: 1 })
+  ].join('\n') + '\n')
+  await manager.setChannelState('execution', {
+    status: 'completed',
+    latestJobId: executionJobId,
+    options: { sourceTaskType: 'anomaly', reportId }
+  })
+
+  const restored = new AuditWorkspaceManager({ storePath: root, coordinator: new LibraryTaskCoordinator() })
+  await restored.initialize()
+  assert.deepEqual(restored.getState().channels.anomaly.resolvedAnomalyIds, ['legacy-fixed'])
+  assert.deepEqual((await restored.getReport('anomaly')).anomalies.map(item => item.id), ['legacy-remaining'])
+})
+
+
+test('approval rejects a source file repair combined with a different selected source for the same book', () => {
+  const file={id:'file',bookId:'book',type:'ehviewer-url-conflict',action:{type:'repair-ehviewer',bookId:'book',identity:{gid:'123456',token:'abcdef1234'}}}
+  const source={id:'source',bookId:'book',type:'unverified-page-mismatch',action:{type:'repair-url',bookId:'book',currentUrl:'https://exhentai.org/g/123456/abcdef1234/',newUrl:'https://exhentai.org/g/999999/bbbbbbbbbb/'}}
+  const report={reportId:'anomaly:combined',anomalies:[file,source]}
+  assert.throws(()=>normalizeAnomalyReview(report,{reportId:report.reportId,actionIds:['file','source']}),/SOURCE_FILE_REPAIR_CONFLICT/)
+  source.action.newUrl='https://e-hentai.org/g/123456/abcdef1234/'
+  assert.equal(normalizeAnomalyReview(report,{reportId:report.reportId,actionIds:['file','source']}).actionIds.length,2)
+})
+
+test('combined NH marker and local scan repairs leave the final file snapshot in SQLite', async t => {
+  const root=await fs.promises.mkdtemp(path.join(os.tmpdir(),'audit-combined-snapshot-'))
+  const library=path.join(root,'Library'),filepath=path.join(library,'book'),auditStorePath=path.join(root,'audit')
+  await fs.promises.mkdir(filepath,{recursive:true});await fs.promises.writeFile(path.join(filepath,'001.jpg'),'image')
+  const stat=await fs.promises.stat(filepath),databasePath=path.join(root,'database.sqlite'),metadataPath=path.join(root,'metadata.sqlite')
+  const Manga=prepareMangaModel(databasePath),Metadata=prepareMetadataModel(metadataPath)
+  await Promise.all([Manga.sync(),Metadata.sync()])
+  t.after(async()=>{await Promise.all([Manga.sequelize.close(),Metadata.sequelize.close()]);await fs.promises.rm(root,{recursive:true,force:true})})
+  await Manga.create({id:'book',hash:'book',filepath,type:'folder',metadataKey:'nhentai:582321',url:'https://nhentai.net/g/582321/',bundleSize:5,mtime:stat.mtime.toISOString(),pageCount:0,status:'tagged'})
+  const common={bookId:'book',filepath,bookType:'folder',currentUrl:'https://nhentai.net/g/582321/',expectedSize:5,expectedMtimeMs:stat.mtimeMs}
+  const report={reportId:'anomaly:combined',anomalies:[{id:'file',bookId:'book',type:'nhentai-meta-conflict',action:{...common,type:'repair-nhentai-meta',repairKind:'nhentai-meta-sync-from-current-source',identity:{id:'582321'},entryPath:'meta.json',targetExists:false}},{id:'scan',bookId:'book',type:'scan-page-count-stale',action:{...common,type:'repair-local-scan',repairKind:'local-scan-sync',expectedPageCount:1,updates:{bundleSize:5,mtime:stat.mtime.toISOString(),pageCount:1}}}]}
+  const executionDir=path.join(auditStorePath,'executions','combined');await fs.promises.mkdir(executionDir,{recursive:true})
+  const result=await executeApprovedActions({taskType:'anomaly',anomalyReport:report,anomalyReview:{reportId:report.reportId,actionIds:['file','scan']},executionId:'combined',executionDir,auditStorePath,Manga,Metadata,databasePath,metadataPath,library,rendererState:{},collectionList:[],verifyRepairAction:async action=>({valid:true,localUpdates:action.updates})})
+  assert.equal(result.repairedCount,2)
+  const row=await Manga.findByPk('book',{raw:true})
+  const actualSize=(await Promise.all(['001.jpg','meta.json'].map(name=>fs.promises.stat(path.join(filepath,name))))).reduce((sum,s)=>sum+s.size,0)
+  assert.equal(row.bundleSize,actualSize)
+  assert.equal(new Date(row.mtime).getTime(),(await fs.promises.stat(filepath)).mtime.getTime())
+  assert.equal(row.pageCount,1)
 })

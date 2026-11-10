@@ -110,6 +110,19 @@ const extractMetadataSourceKey = value => {
 const isSameMetadataSource = (left, right) => Boolean(left && right &&
   left.provider === right.provider && left.id === right.id && left.token === right.token)
 
+const resolveBoundSource = ({ metadataKey, url } = {}) => {
+  const key = String(metadataKey || '').trim() || extractMetadataSourceKey(url)
+  const match = key?.match(/^(nhentai|exhentai|ehentai):([1-9]\d*)(?::([0-9a-z]+))?$/i)
+  if (!match) return null
+  const site = match[1].toLowerCase()
+  const id = match[2]
+  const token = match[3]?.toLowerCase() || null
+  if ((site === 'nhentai') === Boolean(token)) return null
+  const host = { nhentai: 'nhentai.net', exhentai: 'exhentai.org', ehentai: 'e-hentai.org' }[site]
+  return { provider: site === 'nhentai' ? 'nhentai' : 'ehentai', sourceKey: `${site}:${id}${token ? ':' + token : ''}`,
+    id, token, url: `https://${host}/g/${id}/${token ? token + '/' : ''}` }
+}
+
 const isAutomaticSourceReplacementBlocked = action => Boolean(action?.type === 'repair-url' &&
   action.repairKind !== 'manual-source-selection' && String(action.currentUrl || '').trim() &&
   extractMetadataSourceIdentity(action.currentUrl)?.provider !== 'ehentai')
@@ -154,6 +167,7 @@ module.exports = {
   getMetadataSourceProvider,
   extractMetadataSourceIdentity,
   extractMetadataSourceKey,
+  resolveBoundSource,
   isSameMetadataSource,
   isAutomaticSourceReplacementBlocked,
   extractFilenameIdentity,

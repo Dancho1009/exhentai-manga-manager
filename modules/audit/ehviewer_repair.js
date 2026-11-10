@@ -3,17 +3,13 @@ const path = require('path')
 const { createHash } = require('crypto')
 const AdmZip = require('adm-zip')
 const { nanoid } = require('nanoid')
-const { readEhviewerBuffer, readEhviewerFile } = require('../../fileLoader/ehviewer.js')
+const { readEhviewerBuffer } = require('../../fileLoader/ehviewer.js')
+const { readNhentaiMetaId } = require('../../fileLoader/zip.js')
 const { hashFile } = require('./utils.js')
 
 const ZIP_EXTENSIONS = new Set(['.zip', '.cbz'])
 
 const normalizeEntryPath = value => String(value || '').replace(/\\/g, '/').replace(/^\.\/+/, '')
-
-const sanitizeEhviewerTitle = value => String(value || '')
-  .replace(/[\u0000-\u001F\u007F]+/g, ' ')
-  .replace(/\s+/g, ' ')
-  .trim()
 
 const normalizeEhviewerIdentity = (identity = {}) => {
   const { gid, token } = identity || {}
@@ -30,6 +26,12 @@ const buildEhviewerVersion2Buffer = ({ gid, token, pages } = {}) => {
     throw new Error('EHVIEWER_RECOVERY_METADATA_INVALID')
   }
   return Buffer.from(`VERSION2\n00000000\n${identity.gid}\n${identity.token}\n1\n-1\n-1\n${normalizedPages}\n`, 'utf8')
+}
+
+const buildNhentaiMetaJsonBuffer = ({ id } = {}) => {
+  const numericId = Number(id)
+  if (!/^[1-9]\d*$/.test(String(id)) || !Number.isSafeInteger(numericId)) throw new Error('NHENTAI_META_ID_INVALID')
+  return Buffer.from(JSON.stringify({ id: numericId }, null, 2) + '\n', 'utf8')
 }
 
 const getEhviewerRepairSupport = ({ filepath, type, bookType } = {}) => {
@@ -70,13 +72,13 @@ const assertIdentityMatches = (actual, expected) => {
   }
 }
 
-const resolveFolderEntryPath = (folderpath, entryPath) => {
-  const normalized = normalizeEntryPath(entryPath || '.ehviewer')
-  if (path.posix.basename(normalized) !== '.ehviewer') throw new Error('EHVIEWER_REPAIR_TARGET_INVALID')
+const resolveFolderEntryPath = (folderpath, entryPath, filename) => {
+  const normalized = normalizeEntryPath(entryPath || filename)
+  if (path.posix.basename(normalized) !== filename) throw new Error('EHVIEWER_REPAIR_TARGET_INVALID')
   const target = path.resolve(folderpath, ...normalized.split('/'))
   const relative = path.relative(path.resolve(folderpath), target)
   if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
-    if (normalized !== '.ehviewer') throw new Error('EHVIEWER_REPAIR_TARGET_INVALID')
+    if (normalized !== filename) throw new Error('EHVIEWER_REPAIR_TARGET_INVALID')
   }
   return target
 }
@@ -106,14 +108,15 @@ const getBookFileSnapshot = async ({ filepath, type, bookType }) => {
   return { bundleSize: stat.size, mtime: stat.mtime.toISOString(), mtimeMs: stat.mtimeMs }
 }
 
-const prepareZipRepair = async ({ filepath, entryPath, content, identity, backupPath, repairKind }) => {
+const prepareZipRepair = async ({ filepath, entryPath, content, backupPath, filename, creating, verifyBuffer }) => {
   const sourceZip = new AdmZip(filepath)
   const before = snapshotZipEntries(sourceZip)
   const normalizedEntryPath = normalizeEntryPath(entryPath)
   const matchingEntries = sourceZip.getEntries().filter(entry => !entry.isDirectory && normalizeEntryPath(entry.entryName) === normalizedEntryPath)
-  const creating = repairKind === 'ehviewer-create-from-current-source'
-  const markerEntries = sourceZip.getEntries().filter(entry => !entry.isDirectory && path.posix.basename(normalizeEntryPath(entry.entryName)) === '.ehviewer')
-  if (path.posix.basename(normalizedEntryPath) !== '.ehviewer' || (creating && normalizedEntryPath !== '.ehviewer')) {
+  const markerEntries = filename === '.ehviewer'
+    ? sourceZip.getEntries().filter(entry => !entry.isDirectory && path.posix.basename(normalizeEntryPath(entry.entryName)) === filename)
+    : matchingEntries
+  if (path.posix.basename(normalizedEntryPath) !== filename || (creating && normalizedEntryPath !== filename)) {
     throw new Error('EHVIEWER_REPAIR_TARGET_INVALID')
   }
   if (creating && markerEntries.length > 0) {
@@ -133,7 +136,7 @@ const prepareZipRepair = async ({ filepath, entryPath, content, identity, backup
     const after = snapshotZipEntries(verifiedZip)
     assertOtherZipEntriesUnchanged(before, after, normalizedEntryPath)
     const repairedEntry = verifiedZip.getEntries().find(entry => !entry.isDirectory && normalizeEntryPath(entry.entryName) === normalizedEntryPath)
-    assertIdentityMatches(readEhviewerBuffer(repairedEntry.getData()), identity)
+    verifyBuffer(repairedEntry.getData())
   } catch (error) {
     await fs.promises.rm(preparedPath, { force: true }).catch(() => {})
     throw error
@@ -142,10 +145,9 @@ const prepareZipRepair = async ({ filepath, entryPath, content, identity, backup
   return { preparedPath, targetPath: filepath, originalHash, targetExists: true }
 }
 
-const prepareFolderRepair = async ({ filepath, entryPath, content, identity, backupPath, repairKind }) => {
-  const targetPath = resolveFolderEntryPath(filepath, entryPath)
-  const creating = repairKind === 'ehviewer-create-from-current-source'
-  if (creating && normalizeEntryPath(entryPath || '.ehviewer') !== '.ehviewer') {
+const prepareFolderRepair = async ({ filepath, entryPath, content, backupPath, filename, creating, verifyBuffer }) => {
+  const targetPath = resolveFolderEntryPath(filepath, entryPath, filename)
+  if (creating && normalizeEntryPath(entryPath || filename) !== filename) {
     throw new Error('EHVIEWER_REPAIR_TARGET_INVALID')
   }
   const targetExists = fs.existsSync(targetPath)
@@ -155,7 +157,7 @@ const prepareFolderRepair = async ({ filepath, entryPath, content, identity, bac
   const preparedPath = path.join(path.dirname(targetPath), `.${path.basename(targetPath)}.audit-${nanoid(10)}.tmp`)
   try {
     await fs.promises.writeFile(preparedPath, content)
-    assertIdentityMatches(await readEhviewerFile(preparedPath), identity)
+    verifyBuffer(await fs.promises.readFile(preparedPath))
   } catch (error) {
     await fs.promises.rm(preparedPath, { force: true }).catch(() => {})
     throw error
@@ -163,19 +165,16 @@ const prepareFolderRepair = async ({ filepath, entryPath, content, identity, bac
   return { preparedPath, targetPath, originalHash, targetExists }
 }
 
-const prepareEhviewerRepair = async ({ action, backupDir }) => {
+const prepareSourceFileRepair = async ({ action, backupDir, filename, content, identity, creating, verifyBuffer }) => {
   const support = getEhviewerRepairSupport(action)
   if (!support.supported) throw new Error(support.reason)
-  const identity = normalizeEhviewerIdentity(action.identity)
-  if (!identity) throw new Error('EHVIEWER_RECOVERY_METADATA_INVALID')
-  const content = buildEhviewerVersion2Buffer({ ...identity, pages: action.pages })
-  const creating = action.repairKind === 'ehviewer-create-from-current-source'
-  const backupRoot = path.join(backupDir, 'ehviewer-sources', String(action.bookId || nanoid(8)))
-  const sourceName = action.bookType === 'folder' ? '.ehviewer.original' : path.basename(action.filepath)
+  const backupRoot = path.join(backupDir, filename === '.ehviewer' ? 'ehviewer-sources' : 'nhentai-meta-sources', String(action.bookId || nanoid(8)))
+  const sourceName = action.bookType === 'folder' ? `${filename}.original` : path.basename(action.filepath)
   const backupPath = creating && action.bookType === 'folder' ? null : path.join(backupRoot, sourceName)
+  const options = { filepath: action.filepath, entryPath: action.entryPath, content, backupPath, filename, creating, verifyBuffer }
   const prepared = action.bookType === 'folder'
-    ? await prepareFolderRepair({ filepath: action.filepath, entryPath: action.entryPath, content, identity, backupPath, repairKind: action.repairKind })
-    : await prepareZipRepair({ filepath: action.filepath, entryPath: action.entryPath, content, identity, backupPath, repairKind: action.repairKind })
+    ? await prepareFolderRepair(options)
+    : await prepareZipRepair(options)
   const rollbackPath = prepared.targetExists ? `${prepared.targetPath}.audit-rollback-${nanoid(10)}` : null
   let applied = false
 
@@ -190,11 +189,11 @@ const prepareEhviewerRepair = async ({ action, backupDir }) => {
       try {
         await fs.promises.rename(prepared.preparedPath, prepared.targetPath)
         if (action.bookType === 'folder') {
-          assertIdentityMatches(await readEhviewerFile(prepared.targetPath), identity)
+          verifyBuffer(await fs.promises.readFile(prepared.targetPath))
         } else {
           const zip = new AdmZip(prepared.targetPath)
           const entry = zip.getEntries().find(value => !value.isDirectory && normalizeEntryPath(value.entryName) === normalizeEntryPath(action.entryPath))
-          assertIdentityMatches(entry ? readEhviewerBuffer(entry.getData()) : null, identity)
+          verifyBuffer(entry ? entry.getData() : null)
         }
         applied = true
       } catch (error) {
@@ -223,11 +222,43 @@ const prepareEhviewerRepair = async ({ action, backupDir }) => {
   }
 }
 
+const prepareEhviewerRepair = async ({ action, backupDir }) => {
+  const identity = normalizeEhviewerIdentity(action.identity)
+  if (!identity) throw new Error('EHVIEWER_RECOVERY_METADATA_INVALID')
+  return await prepareSourceFileRepair({
+    action,
+    backupDir,
+    filename: '.ehviewer',
+    content: buildEhviewerVersion2Buffer({ ...identity, pages: action.pages }),
+    identity,
+    creating: action.repairKind === 'ehviewer-create-from-current-source',
+    verifyBuffer: buffer => assertIdentityMatches(readEhviewerBuffer(buffer), identity)
+  })
+}
+
+const prepareNhentaiMetaRepair = async ({ action, backupDir }) => {
+  if (action.entryPath !== 'meta.json') throw new Error('EHVIEWER_REPAIR_TARGET_INVALID')
+  const content = buildNhentaiMetaJsonBuffer(action.identity)
+  const identity = { id: String(Number(action.identity.id)) }
+  return await prepareSourceFileRepair({
+    action,
+    backupDir,
+    filename: 'meta.json',
+    content,
+    identity,
+    creating: !action.targetExists,
+    verifyBuffer: buffer => {
+      if (readNhentaiMetaId(buffer) !== identity.id) throw new Error('EHVIEWER_REPAIR_VERIFY_FAILED')
+    }
+  })
+}
+
 module.exports = {
-  sanitizeEhviewerTitle,
   normalizeEhviewerIdentity,
   buildEhviewerVersion2Buffer,
+  buildNhentaiMetaJsonBuffer,
   getEhviewerRepairSupport,
   getBookFileSnapshot,
-  prepareEhviewerRepair
+  prepareEhviewerRepair,
+  prepareNhentaiMetaRepair
 }

@@ -10,9 +10,11 @@ const { executeApprovedActions } = require('../modules/audit/action_executor.js'
 const { inspectEhviewerIdentity } = require('../modules/audit/archive_inspector.js')
 const {
   buildEhviewerVersion2Buffer,
+  buildNhentaiMetaJsonBuffer,
   getEhviewerRepairSupport,
   normalizeEhviewerIdentity,
-  prepareEhviewerRepair
+  prepareEhviewerRepair,
+  prepareNhentaiMetaRepair
 } = require('../modules/audit/ehviewer_repair.js')
 
 const makeInvalidArchive = () => {
@@ -24,6 +26,151 @@ const makeInvalidArchive = () => {
 }
 
 const readZipEntry = (filepath, entryName) => new AdmZip(filepath).getEntry(entryName).getData()
+
+test('NH meta builder writes only a numeric id with an actual trailing newline and rejects invalid ids', () => {
+  assert.equal(buildNhentaiMetaJsonBuffer({ id: '582321' }).toString('utf8'), '{\n  "id": 582321\n}\n')
+  assert.equal(buildNhentaiMetaJsonBuffer({ id: 582321, title: 'ignored' }).toString('utf8'), '{\n  "id": 582321\n}\n')
+  for (const id of [undefined, null, '', 'invalid', '1e3', 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => buildNhentaiMetaJsonBuffer({ id }), /NHENTAI_META_ID_INVALID/)
+  }
+})
+
+test('NH folder creation preserves other files and rollback removes only the new root meta.json', async t => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'nhentai-folder-create-'))
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true }))
+  const filepath = path.join(root, 'book')
+  await fs.promises.mkdir(path.join(filepath, 'nested'), { recursive: true })
+  const otherFiles = {
+    '001.jpg': Buffer.from([0, 1, 2, 255]),
+    '.ehviewer': Buffer.from('keep invalid EH marker'),
+    'note.txt': Buffer.from('keep ancillary file'),
+    'nested/meta.json': Buffer.from('{"id":123}')
+  }
+  for (const [name, content] of Object.entries(otherFiles)) await fs.promises.writeFile(path.join(filepath, name), content)
+  const repair = await prepareNhentaiMetaRepair({
+    action: {
+      type: 'repair-nhentai-meta',
+      repairKind: 'nhentai-meta-sync-from-current-source',
+      bookType: 'folder', bookId: 'nh-folder-create', filepath,
+      identity: { id: '582321' }, entryPath: 'meta.json', targetExists: false
+    },
+    backupDir: path.join(root, 'backup')
+  })
+  assert.equal(repair.backupPath, null)
+  assert.equal(fs.existsSync(path.join(filepath, 'meta.json')), false)
+  await repair.apply()
+  assert.equal(await fs.promises.readFile(path.join(filepath, 'meta.json'), 'utf8'), '{\n  "id": 582321\n}\n')
+  assert.equal((await repair.snapshot()).bundleSize, Buffer.byteLength('{\n  "id": 582321\n}\n') + otherFiles['001.jpg'].length + otherFiles['.ehviewer'].length + otherFiles['note.txt'].length)
+  for (const [name, content] of Object.entries(otherFiles)) assert.deepEqual(await fs.promises.readFile(path.join(filepath, name)), content)
+  await repair.rollback()
+  assert.equal(fs.existsSync(path.join(filepath, 'meta.json')), false)
+  assert.deepEqual((await fs.promises.readdir(filepath)).sort(), ['.ehviewer', '001.jpg', 'nested', 'note.txt'])
+  for (const [name, content] of Object.entries(otherFiles)) assert.deepEqual(await fs.promises.readFile(path.join(filepath, name)), content)
+})
+
+test('NH ZIP creation preserves all other entries and rollback restores the original archive bytes', async t => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'nhentai-zip-create-'))
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true }))
+  const filepath = path.join(root, 'book.zip')
+  const otherEntries = {
+    '001.jpg': Buffer.from([0, 1, 2, 255]),
+    '.ehviewer': Buffer.from('keep root EH marker'),
+    'nested/.ehviewer': Buffer.from('keep second EH marker'),
+    'nested/meta.json': Buffer.from('{"id":123}'),
+    'note.txt': Buffer.from('keep ancillary file')
+  }
+  const zip = new AdmZip()
+  for (const [name, content] of Object.entries(otherEntries)) zip.addFile(name, content)
+  const original = zip.toBuffer()
+  await fs.promises.writeFile(filepath, original)
+  const repair = await prepareNhentaiMetaRepair({
+    action: {
+      type: 'repair-nhentai-meta',
+      repairKind: 'nhentai-meta-sync-from-current-source',
+      bookType: 'zip', bookId: 'nh-zip-create', filepath,
+      identity: { id: '582321' }, entryPath: 'meta.json', targetExists: false
+    },
+    backupDir: path.join(root, 'backup')
+  })
+  assert.deepEqual(await fs.promises.readFile(filepath), original)
+  assert.deepEqual(await fs.promises.readFile(repair.backupPath), original)
+  await repair.apply()
+  assert.equal(readZipEntry(filepath, 'meta.json').toString('utf8'), '{\n  "id": 582321\n}\n')
+  for (const [name, content] of Object.entries(otherEntries)) assert.deepEqual(readZipEntry(filepath, name), content)
+  assert.equal((await repair.snapshot()).bundleSize, (await fs.promises.stat(filepath)).size)
+  await repair.rollback()
+  assert.deepEqual(await fs.promises.readFile(filepath), original)
+})
+
+test('NH folder and CBZ replacement backs up invalid or mismatched metadata and restores it on rollback', async t => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'nhentai-meta-replace-'))
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true }))
+  for (const bookType of ['folder', 'cbz']) {
+    for (const [name, originalMeta] of [['invalid', Buffer.from('not JSON')], ['mismatch', Buffer.from('{"id":123,"title":"old title"}\n')]]) {
+      const filepath = path.join(root, `${bookType}-${name}${bookType === 'cbz' ? '.cbz' : ''}`)
+      const otherFiles = { '001.jpg': Buffer.from([0, 1, 2, 255]), '.ehviewer': Buffer.from('keep EH marker'), 'note.txt': Buffer.from('keep note') }
+      if (bookType === 'folder') {
+        await fs.promises.mkdir(filepath)
+        for (const [entry, content] of Object.entries({ ...otherFiles, 'meta.json': originalMeta })) await fs.promises.writeFile(path.join(filepath, entry), content)
+      } else {
+        const zip = new AdmZip()
+        for (const [entry, content] of Object.entries({ ...otherFiles, 'meta.json': originalMeta })) zip.addFile(entry, content)
+        await fs.promises.writeFile(filepath, zip.toBuffer())
+      }
+      const originalArchive = bookType === 'cbz' ? await fs.promises.readFile(filepath) : null
+      const repair = await prepareNhentaiMetaRepair({
+        action: {
+          type: 'repair-nhentai-meta',
+          repairKind: 'nhentai-meta-sync-from-current-source',
+          bookType, bookId: `${bookType}-${name}`, filepath,
+          identity: { id: '582321' }, entryPath: 'meta.json', targetExists: true
+        },
+        backupDir: path.join(root, 'backup')
+      })
+      assert.deepEqual(await fs.promises.readFile(repair.backupPath), bookType === 'folder' ? originalMeta : originalArchive)
+      await repair.apply()
+      const repairedMeta = bookType === 'folder' ? await fs.promises.readFile(path.join(filepath, 'meta.json')) : readZipEntry(filepath, 'meta.json')
+      assert.equal(repairedMeta.toString('utf8'), '{\n  "id": 582321\n}\n')
+      for (const [entry, content] of Object.entries(otherFiles)) {
+        assert.deepEqual(bookType === 'folder' ? await fs.promises.readFile(path.join(filepath, entry)) : readZipEntry(filepath, entry), content)
+      }
+      if (bookType === 'folder') assert.equal((await repair.snapshot()).bundleSize, repairedMeta.length + Object.values(otherFiles).reduce((size, content) => size + content.length, 0))
+      await repair.rollback()
+      assert.deepEqual(bookType === 'folder' ? await fs.promises.readFile(path.join(filepath, 'meta.json')) : await fs.promises.readFile(filepath), bookType === 'folder' ? originalMeta : originalArchive)
+    }
+  }
+})
+
+test('NH finalize retains the repaired file and backup without leaving temporary or rollback files', async t => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'nhentai-meta-finalize-'))
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true }))
+  for (const bookType of ['folder', 'zip']) {
+    const filepath = path.join(root, bookType === 'folder' ? 'book' : 'book.zip')
+    if (bookType === 'folder') {
+      await fs.promises.mkdir(filepath)
+      await fs.promises.writeFile(path.join(filepath, 'meta.json'), 'invalid JSON')
+    } else {
+      const zip = new AdmZip()
+      zip.addFile('meta.json', Buffer.from('invalid JSON'))
+      await fs.promises.writeFile(filepath, zip.toBuffer())
+    }
+    const repair = await prepareNhentaiMetaRepair({
+      action: {
+        type: 'repair-nhentai-meta',
+        repairKind: 'nhentai-meta-sync-from-current-source',
+        bookType, bookId: `finalize-${bookType}`, filepath,
+        identity: { id: '582321' }, entryPath: 'meta.json', targetExists: true
+      },
+      backupDir: path.join(root, 'backup')
+    })
+    await repair.apply()
+    await repair.finalize()
+    assert.equal((bookType === 'folder' ? await fs.promises.readFile(path.join(filepath, 'meta.json')) : readZipEntry(filepath, 'meta.json')).toString('utf8'), '{\n  "id": 582321\n}\n')
+    assert.equal(fs.existsSync(repair.backupPath), true)
+    assert.equal(fs.existsSync(repair.preparedPath), false)
+    assert.equal((await fs.promises.readdir(bookType === 'folder' ? filepath : root)).some(name => name.includes('.audit-rollback-')), false)
+  }
+})
 
 test('VERSION2 recovery builder writes the official header and rejects invalid identities or page counts', async () => {
   const buffer = buildEhviewerVersion2Buffer({ gid: '3865827', token: '75BE22627A', pages: 12 })

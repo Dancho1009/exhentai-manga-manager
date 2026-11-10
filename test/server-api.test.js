@@ -5,6 +5,128 @@ const os = require('os')
 const path = require('path')
 const { createServer } = require('../server/index.js')
 
+test('Web bound source marker approvals execute locally and preserve actual files and database bindings', { timeout: 30000 }, async t => {
+  const AdmZip = require('adm-zip')
+  const { getBookFileSnapshot } = require('../modules/audit/ehviewer_repair.js')
+  const storePath = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'emm-web-bound-markers-'))
+  const library = path.join(storePath, 'Library')
+  await fs.promises.mkdir(library)
+  await fs.promises.writeFile(path.join(storePath, 'setting.json'), JSON.stringify({ library }))
+  const instance = createServer({ storePath, staticRoot: path.join(storePath, 'missing-dist') })
+  await instance.runtime.ready
+  const server = await new Promise(resolve => {
+    const listener = instance.app.listen(0, '127.0.0.1', () => resolve(listener))
+  })
+  t.after(async () => {
+    await instance.close()
+    server.closeAllConnections()
+    await new Promise(resolve => server.close(resolve))
+    await fs.promises.rm(storePath, { recursive: true, force: true })
+  })
+  const base = `http://127.0.0.1:${server.address().port}/api/v1`
+  const request = async (route, method = 'GET', body) => {
+    const response = await fetch(base + route, { method, headers: { 'Content-Type': 'application/json' },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }) })
+    const value = await response.json()
+    assert.ok(response.ok, JSON.stringify(value))
+    return value.data
+  }
+  const waitForChannel = async (channel, jobId) => {
+    const deadline = Date.now() + 15000
+    while (Date.now() < deadline) {
+      const state = (await request('/audit/state')).channels[channel]
+      if (state.latestJobId === jobId && ['completed', 'failed', 'interrupted'].includes(state.status)) {
+        assert.equal(state.status, 'completed', state.error)
+        return state
+      }
+      await new Promise(resolve => setTimeout(resolve, 25))
+    }
+    assert.fail(`${channel} ${jobId} did not terminate`)
+  }
+  const cases = [
+    { id: 'nh-bound', type: 'zip', metadataKey: 'nhentai:582321', url: 'https://exhentai.org/g/123456/abcdef1234/', status: 'tagged', nhentai: true },
+    { id: 'eh-bound', type: 'folder', metadataKey: 'ehentai:123456:abcdef1234', url: 'https://nhentai.net/g/582321/', status: 'tagged', nhentai: false },
+    { id: 'nh-url-only', type: 'folder', metadataKey: null, url: 'https://nhentai.net/g/777777/', status: 'non-tag', nhentai: true },
+    { id: 'eh-metadata-missing', type: 'zip', metadataKey: 'exhentai:654321:abcdef1234', url: null, status: 'tagged', nhentai: false }
+  ]
+  const image = await fs.promises.readFile(path.join(__dirname, '..', 'public', 'icon.png'))
+  for (const book of cases) {
+    book.filepath = path.join(library, book.id + (book.type === 'zip' ? '.zip' : ''))
+    book.originalName = book.nhentai ? '.ehviewer' : 'meta.json'
+    book.originalContent = book.nhentai ? 'VERSION2\n00000000\n123456\nabcdef1234\n1\n-1\n-1\n1\n' : '{"id":582321,"title":"keep original"}\n'
+    if (book.type === 'folder') {
+      await fs.promises.mkdir(book.filepath)
+      await fs.promises.writeFile(path.join(book.filepath, '001.png'), image)
+      await fs.promises.writeFile(path.join(book.filepath, book.originalName), book.originalContent)
+    } else {
+      const zip = new AdmZip()
+      zip.addFile('001.png', image)
+      zip.addFile(book.originalName, Buffer.from(book.originalContent))
+      await fs.promises.writeFile(book.filepath, zip.toBuffer())
+    }
+    const snapshot = await getBookFileSnapshot(book)
+    await instance.runtime.Manga.create({ ...book, title: book.id, hash: book.id, pageCount: 1,
+      bundleSize: snapshot.bundleSize, mtime: snapshot.mtime, libraryKey: instance.runtime.platform.libraryKey,
+      relativePath: path.relative(library, book.filepath) })
+  }
+  await instance.runtime.Metadata.bulkCreate([
+    { sourceKey: 'nhentai:582321', title: 'Saved NH', url: 'https://nhentai.net/g/582321/', tags: { artist: ['nh'] } },
+    { sourceKey: 'ehentai:123456:abcdef1234', title: 'Saved EH', url: 'https://e-hentai.org/g/123456/abcdef1234/', tags: { artist: ['eh'] } }
+  ])
+  const metadataBefore = await instance.runtime.Metadata.findAll({ raw: true, order: [['sourceKey', 'ASC']] })
+  const scan = async () => {
+    const started = await request('/audit/tasks/anomaly', 'POST', { onlinePolicy: 'none', forceLocal: true })
+    await waitForChannel('anomaly', started.jobId)
+    return request('/audit/reports/anomaly')
+  }
+  const report = await scan()
+  const markers = report.anomalies.filter(item => item.action && ['repair-nhentai-meta', 'repair-ehviewer'].includes(item.action.type))
+  assert.deepEqual(markers.map(item => item.bookId).sort(), cases.map(book => book.id).sort())
+  for (const item of markers) {
+    const book = cases.find(book => book.id === item.bookId)
+    assert.equal(item.action.type, book.nhentai ? 'repair-nhentai-meta' : 'repair-ehviewer')
+    assert.equal(item.action.repairKind, book.nhentai ? 'nhentai-meta-sync-from-current-source' : 'ehviewer-create-from-current-source')
+    assert.equal(item.action.entryPath, book.nhentai ? 'meta.json' : '.ehviewer')
+    if (book.nhentai) assert.equal(item.action.targetExists, false)
+    assert.deepEqual(item.action.identity, book.nhentai ? { id: book.id === 'nh-url-only' ? '777777' : '582321' }
+      : { gid: book.id === 'eh-metadata-missing' ? '654321' : '123456', token: 'abcdef1234' })
+  }
+  await request('/audit/reviews/anomaly', 'PUT', { reportId: report.reportId, actionIds: markers.map(item => item.id) })
+  const approval = { taskType: 'anomaly', reportId: report.reportId }
+  const preview = await request('/audit/execution/preview', 'POST', approval)
+  assert.equal(preview.selectedCount, 4)
+  assert.equal(preview.nhentaiMetaRepairCount, 2)
+  assert.equal(preview.ehviewerRebuildCount, 2)
+  assert.equal(preview.identityReplacementCount, 0)
+  assert.equal(preview.orphanMetadataCount, 0)
+  const result = await request('/audit/execution', 'POST', approval)
+  const executionId = (await request('/audit/state')).channels.execution.latestJobId
+  assert.ok(executionId)
+  const terminal = await waitForChannel('execution', executionId)
+  assert.equal(terminal.options.reportId, report.reportId)
+  assert.equal(terminal.summary.repairedCount, 4)
+  assert.equal(result.repairedCount, 4)
+  assert.equal(result.skippedCount, 0)
+  for (const book of cases) {
+    const readEntry = async name => book.type === 'folder' ? fs.promises.readFile(path.join(book.filepath, name), 'utf8')
+      : new AdmZip(book.filepath).getEntry(name).getData().toString('utf8')
+    assert.equal(await readEntry(book.originalName), book.originalContent)
+    if (book.nhentai) {
+      const content = await readEntry('meta.json')
+      assert.deepEqual(JSON.parse(content), { id: book.id === 'nh-url-only' ? 777777 : 582321 })
+      assert.ok(content.endsWith('\n'))
+    } else assert.equal(await readEntry('.ehviewer'), `VERSION2\n00000000\n${book.id === 'eh-metadata-missing' ? '654321' : '123456'}\nabcdef1234\n1\n-1\n-1\n1\n`)
+    const row = await instance.runtime.Manga.findByPk(book.id, { raw: true })
+    assert.deepEqual({ metadataKey: row.metadataKey, url: row.url, status: row.status },
+      { metadataKey: book.metadataKey, url: book.url, status: book.status }, book.id)
+  }
+  assert.deepEqual(await instance.runtime.Metadata.findAll({ raw: true, order: [['sourceKey', 'ASC']] }), metadataBefore)
+  const rechecked = await scan()
+  assert.deepEqual(rechecked.anomalies.filter(item => /^(nhentai-meta|ehviewer-)/.test(item.type)), [])
+  assert.ok(rechecked.anomalies.some(item => item.bookId === 'eh-metadata-missing' && item.type === 'metadata-missing'))
+  assert.deepEqual(await instance.runtime.Metadata.findAll({ raw: true, order: [['sourceKey', 'ASC']] }), metadataBefore)
+})
+
 test('web API exposes runtime and audit state without Electron', async t => {
   const storePath = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'emm-web-'))
   const { app, runtime, close } = createServer({ storePath, staticRoot: path.join(storePath, 'missing-dist') })

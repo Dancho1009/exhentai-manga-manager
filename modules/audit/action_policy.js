@@ -6,6 +6,7 @@ const BATCH_SAFE_REPAIR_KINDS = new Set([
   'source-recovery',
   'identity-replacement',
   'gallery-version-upgrade',
+  'nhentai-meta-sync-from-current-source',
   'ehviewer-create-from-current-source',
   'ehviewer-rebuild-from-current-metadata',
   'ehviewer-sync-to-current-metadata',

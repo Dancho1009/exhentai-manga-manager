@@ -241,6 +241,40 @@ test('desktop adapter preserves preload events and review signatures', async () 
   assert.equal(removed, true)
 })
 
+test('desktop bound source marker approvals preserve IPC arguments and nhentaiMetaRepairCount', async () => {
+  const { createDesktopRuntime } = await loadModule('desktop.js')
+  const { buildExecutionPreview } = require('../modules/audit/review_validator.js')
+  const request = { taskType: 'anomaly', reportId: 'anomaly:bound-markers' }
+  const report = { reportId: request.reportId, executable: true, anomalies: [{ id: 'nh-marker', action: {
+    type: 'repair-nhentai-meta', repairKind: 'nhentai-meta-sync-from-current-source',
+    bookId: 'nh-book', entryPath: 'meta.json', targetExists: false, identity: { id: '582321' }
+  } }] }
+  const review = { reportId: request.reportId, actionIds: ['nh-marker'] }
+  const preview = buildExecutionPreview({ taskType: 'anomaly', report, review })
+  assert.equal(preview.selectedCount, 1)
+  assert.equal(preview.nhentaiMetaRepairCount, 1)
+  assert.equal(preview.identityReplacementCount, 0)
+  assert.equal(preview.orphanMetadataCount, 0)
+  const execution = { success: true, taskType: 'anomaly', repairedCount: 1, nhentaiMetaRepairCount: 1 }
+  for (const transport of ['preload', 'ipc']) {
+    const calls = []
+    const api = createDesktopRuntime(transport === 'ipc' ? { ipcRenderer: {
+      invoke: async (channel, ...args) => {
+        calls.push([channel, ...args])
+        return channel === 'audit:get-execution-preview' ? preview : execution
+      }
+    } } : {
+      getExecutionPreview: async (...args) => { calls.push(['audit:get-execution-preview', ...args]); return preview },
+      executeApproved: async (...args) => { calls.push(['audit:execute-approved', ...args]); return execution }
+    })
+    assert.deepEqual(await api.getExecutionPreview(request), preview, transport)
+    const result = await api.executeApproved(request)
+    assert.deepEqual(result, execution, transport)
+    assert.equal(result.nhentaiMetaRepairCount, 1, transport)
+    assert.deepEqual(calls, [['audit:get-execution-preview', request], ['audit:execute-approved', request]], transport)
+  }
+})
+
 test('desktop adapter initializes for the book-detail preload without app api', async () => {
   const { createDesktopRuntime } = await loadModule('desktop.js')
   const api = createDesktopRuntime({ ipcRenderer: { sendSync: () => '\\' } })

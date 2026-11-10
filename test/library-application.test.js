@@ -991,6 +991,77 @@ test('deep scan refreshes an existing URL-only non-tag source association', asyn
     { url: 'https://e-hentai.org/g/777/Token/', metadataKey: 'ehentai:777:token', status: 'tagged' })
 })
 
+test('bound source marker repair survives an ordinary deep scan without changing saved bindings or Metadata', async t => {
+  const { executeApprovedActions } = require('../modules/audit/action_executor.js')
+  const { getBookFileSnapshot } = require('../modules/audit/ehviewer_repair.js')
+  const { inspectBookHealth } = require('../modules/audit/archive_inspector.js')
+  for (const format of ['folder', 'zip', 'cbz']) {
+    for (const provider of ['nhentai', 'ehentai']) {
+      await t.test(`${provider} ${format}`, async t => {
+        const fixture = await createScanFixture(t, 0, 1)
+        const nhentai = provider === 'nhentai'
+        const originalName = nhentai ? '.ehviewer' : 'meta.json'
+        const originalContent = nhentai ? 'VERSION2\n00000000\n123456\nabcdef1234\n1\n-1\n-1\n1\n' : '{"id":582321,"title":"keep original"}\n'
+        const filepath = format === 'folder'
+          ? await addScanBook(fixture, 'bound-book')
+          : await addScanZipBook(fixture, 'bound-book', { [originalName]: originalContent }, format)
+        if (format === 'folder') await fs.promises.writeFile(path.join(filepath, originalName), originalContent)
+        await fixture.app.load({ scan: true, mode: 'deep' })
+        const book = (await fixture.Manga.findAll({ raw: true }))[0]
+        const binding = {
+          metadataKey: nhentai ? 'nhentai:582321' : 'ehentai:123456:abcdef1234',
+          url: nhentai ? 'https://exhentai.org/g/123456/abcdef1234/' : 'https://nhentai.net/g/582321/',
+          status: 'tagged'
+        }
+        await fixture.Metadata.bulkCreate([
+          { sourceKey: 'nhentai:582321', title: 'Saved NH metadata', url: 'https://nhentai.net/g/582321/', tags: { artist: ['nh'] } },
+          { sourceKey: 'ehentai:123456:abcdef1234', title: 'Saved EH metadata', url: 'https://e-hentai.org/g/123456/abcdef1234/', tags: { artist: ['eh'] } },
+          { sourceKey: 'exhentai:123456:abcdef1234', title: 'Old EX metadata' }
+        ])
+        await fixture.Manga.update(binding, { where: { id: book.id } })
+        const metadataBefore = await fixture.Metadata.findAll({ raw: true, order: [['sourceKey', 'ASC']] })
+        const snapshot = await getBookFileSnapshot({ filepath, type: book.type })
+        const action = {
+          type: nhentai ? 'repair-nhentai-meta' : 'repair-ehviewer',
+          repairKind: nhentai ? 'nhentai-meta-sync-from-current-source' : 'ehviewer-create-from-current-source',
+          bookId: book.id, filepath, bookType: book.type, currentUrl: binding.url,
+          expectedSize: snapshot.bundleSize, expectedMtimeMs: snapshot.mtimeMs,
+          entryPath: nhentai ? 'meta.json' : '.ehviewer', targetExists: false,
+          identity: nhentai ? { id: '582321' } : { gid: '123456', token: 'abcdef1234' }, pages: 1
+        }
+        const reportId = 'anomaly:bound-marker-scan'
+        const executionDir = path.join(fixture.root, 'audit', 'executions', 'bound-marker-scan')
+        await fs.promises.mkdir(executionDir, { recursive: true })
+        const result = await executeApprovedActions({
+          taskType: 'anomaly', anomalyReport: { reportId, executable: true, anomalies: [{ id: 'marker', action }] },
+          anomalyReview: { reportId, actionIds: ['marker'] }, executionId: 'bound-marker-scan', executionDir,
+          auditStorePath: path.join(fixture.root, 'audit'), library: fixture.paths.libraryPath,
+          Manga: fixture.Manga, Metadata: fixture.Metadata,
+          databasePath: path.join(fixture.paths.storePath, 'database.sqlite'), metadataPath: path.join(fixture.paths.storePath, 'metadata.sqlite'),
+          collectionList: [], rendererState: {},
+          verifyRepairAction: async () => { throw new Error('FILE_REPAIR_MUST_NOT_USE_NETWORK') }
+        })
+        assert.equal(result.repairedCount, 1)
+        const repaired = await fixture.Manga.findByPk(book.id, { raw: true })
+        assert.deepEqual({ metadataKey: repaired.metadataKey, url: repaired.url, status: repaired.status }, binding)
+        await fixture.app.load({ scan: true, mode: 'deep' })
+        const scanned = await fixture.Manga.findByPk(book.id, { raw: true })
+        assert.deepEqual({ metadataKey: scanned.metadataKey, url: scanned.url, status: scanned.status }, binding)
+        assert.deepEqual(await fixture.Metadata.findAll({ raw: true, order: [['sourceKey', 'ASC']] }), metadataBefore)
+        const health = await inspectBookHealth({ filepath, type: book.type })
+        assert.equal(health.metaJson.status, 'parsed')
+        assert.equal(health.metaJson.id, '582321')
+        assert.equal(health.ehviewer.status, 'parsed')
+        assert.equal(health.ehviewer.gid, '123456')
+        assert.equal(health.ehviewer.token, 'abcdef1234')
+        const originalAfter = format === 'folder' ? await fs.promises.readFile(path.join(filepath, originalName), 'utf8')
+          : new AdmZip(filepath).getEntry(originalName).getData().toString('utf8')
+        assert.equal(originalAfter, originalContent)
+      })
+    }
+  }
+})
+
 test('scan uses root nhentai meta.json as source identity', async t => {
   const fixture = await createScanFixture(t, 0, 3)
   const hitPath = await addScanZipBook(fixture, 'nhentai-meta-hit', { 'meta.json': JSON.stringify({ id: 547214 }) }, 'cbz')

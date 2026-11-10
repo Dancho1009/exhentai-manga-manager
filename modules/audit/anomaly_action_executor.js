@@ -7,13 +7,15 @@ const {
   restoreMetadataRows,
   createExecutionContext
 } = require('./execution_common.js')
-const { sanitizeEhviewerTitle, prepareEhviewerRepair, getBookFileSnapshot } = require('./ehviewer_repair.js')
+const { prepareEhviewerRepair, prepareNhentaiMetaRepair, getBookFileSnapshot } = require('./ehviewer_repair.js')
 const { inspectEhviewerIdentity } = require('./archive_inspector.js')
 const { buildSourceConfirmation, saveSourceConfirmations } = require('./source_confirmation.js')
 const { invalidateAuditCacheEntries } = require('./cache.js')
 const { mergeEffectiveBook } = require('../book_detail.js')
 const { getAnomalyAction } = require('./review_validator.js')
-const { metadataFingerprint, extractMetadataSourceKey, isAutomaticSourceReplacementBlocked } = require('./utils.js')
+const { metadataFingerprint, extractMetadataSourceKey, isAutomaticSourceReplacementBlocked, resolveBoundSource } = require('./utils.js')
+
+const isSourceFileAction = action => ['repair-ehviewer', 'repair-nhentai-meta'].includes(action.type)
 
 const selectMetadataFields = value => Object.fromEntries(
   ['title', 'title_jpn', 'tags', 'filecount', 'posted', 'filesize', 'category', 'rating']
@@ -69,9 +71,7 @@ const REPAIR_ERROR_MESSAGES = {
   REPAIR_CANDIDATE_GEO_BLOCKED: '候选 Gallery 存在地区限制，未执行换源',
   REPAIR_CANDIDATE_NOT_FOUND: '候选 Gallery 两站均未找到，未执行换源',
   INVALID_REPAIR_CANDIDATE_URL: '候选 Gallery URL 无效',
-  EHVIEWER_RECOVERY_GDATA_UNAVAILABLE: '当前 Gallery 的 gdata 元数据验证失败，未重写 .ehviewer',
-  EHVIEWER_RECOVERY_IDENTITY_CHANGED: '当前元数据 URL 已变化，原 .ehviewer 修复审批已失效',
-  APPROVAL_STALE_TITLE: '当前元数据标题已变化，原 .ehviewer 修复审批已失效',
+  APPROVAL_STALE_SOURCE: '当前来源绑定已变化，原来源文件修复审批已失效',
   APPROVAL_STALE_URL: '当前元数据 URL 已变化，原审批已失效，请重新检查后再执行',
   APPROVAL_STALE_SIZE: '文件大小已变化，原审批已失效',
   APPROVAL_STALE_MTIME: '文件修改时间已变化，原审批已失效',
@@ -213,23 +213,27 @@ const executeApprovedAnomalies = async ({
           if (!book) throw new Error(`BOOK_MISSING: ${action.bookId}`)
           const metadata = book.metadataKey ? await Metadata.findByPk(book.metadataKey, { raw: true }) : null
           const effectiveBook = mergeEffectiveBook({ manga: book, metadata })
-          if (action.type !== 'repair-local-scan') {
+          if (action.type !== 'repair-local-scan' && !isSourceFileAction(action)) {
             const effectiveUrl = normalizeApprovalUrl(effectiveBook.url)
             const approvedUrl = normalizeApprovalUrl(action.currentUrl)
             if (approvedUrl !== effectiveUrl) throw createStaleUrlError({ action, book, metadata, effectiveUrl })
           }
           if (isAutomaticSourceReplacementBlocked(action)) throw new Error('AUTOMATIC_CROSS_SOURCE_REPAIR')
-          if (action.type === 'repair-ehviewer' && action.repairKind !== 'ehviewer-create-from-current-source') {
-            const effectiveTitle = sanitizeEhviewerTitle(effectiveBook.title_jpn || effectiveBook.title)
-            if (effectiveTitle !== action.expectedTitle) throw new Error(`APPROVAL_STALE_TITLE: ${action.bookId}`)
+          if (isSourceFileAction(action)) {
+            const source = resolveBoundSource(book)
+            const expected = action.identity
+            const matches = action.type === 'repair-nhentai-meta'
+              ? source?.provider === 'nhentai' && source.id === String(expected.id)
+              : source?.provider === 'ehentai' && source.id === String(expected.gid) && source.token === expected.token
+            if (!matches) throw new Error('APPROVAL_STALE_SOURCE: ' + action.bookId)
           }
-          const prepared = action.type === 'repair-ehviewer' && action.repairKind === 'ehviewer-create-from-current-source'
+          const prepared = isSourceFileAction(action)
             ? { valid: true, identity: action.identity }
             : await verifyRepairAction?.(action)
           if (!prepared?.valid) {
             throw createRepairValidationError({ anomaly, action, prepared, index: completed + 1, total: approvedAnomalies.length })
           }
-          if (!['repair-local-scan', 'repair-ehviewer'].includes(action.type)) {
+          if (action.type !== 'repair-local-scan' && !isSourceFileAction(action)) {
             const targetSourceKey = extractMetadataSourceKey(prepared.newUrl || action.newUrl)
             if (targetSourceKey) affectedSourceKeys.add(targetSourceKey)
           }
@@ -245,7 +249,7 @@ const executeApprovedAnomalies = async ({
               book: { ...book, url: prepared.newUrl || action.newUrl }, ...sourceSnapshots.get(book.id), executionId
             })
           }
-          if (book.metadataKey) affectedSourceKeys.add(book.metadataKey)
+          if (book.metadataKey && !isSourceFileAction(action)) affectedSourceKeys.add(book.metadataKey)
           preparedRepairs.push({ anomaly, action, book, prepared, sourceConfirmation })
         }
       } catch (error) {
@@ -293,13 +297,16 @@ const executeApprovedAnomalies = async ({
     await backupExecutionState({ backupDir, databasePath, metadataPath, rendererState })
     const originalMetadataRows = await snapshotMetadataRows(Metadata, affectedSourceKeys)
 
-    for (const repair of preparedRepairs.filter(item => item.action.type === 'repair-ehviewer')) {
+    for (const repair of preparedRepairs.filter(item => isSourceFileAction(item.action))) {
       assertNotCancelled()
-      const fileRepair = await prepareEhviewerRepair({ action: repair.action, backupDir })
+      const prepare = repair.action.type === 'repair-ehviewer' ? prepareEhviewerRepair : prepareNhentaiMetaRepair
+      const fileRepair = await prepare({ action: repair.action, backupDir })
       repair.fileRepair = fileRepair
       preparedFileRepairs.push(fileRepair)
     }
 
+    // Scan actions carry the inspection snapshot; file repairs must write the final snapshot last.
+    preparedRepairs.sort((left, right) => Number(right.action.type === 'repair-local-scan') - Number(left.action.type === 'repair-local-scan'))
     const mangaTransaction = await Manga.sequelize.transaction()
     const metadataTransaction = await Metadata.sequelize.transaction()
     try {
@@ -320,7 +327,7 @@ const executeApprovedAnomalies = async ({
         } else {
           const book = await Manga.findByPk(repair.action.bookId, { transaction: mangaTransaction })
           if (!book) throw new Error(`BOOK_MISSING: ${repair.action.bookId}`)
-          if (repair.action.type === 'repair-ehviewer') {
+          if (isSourceFileAction(repair.action)) {
             await repair.fileRepair.apply()
             const fileSnapshot = await repair.fileRepair.snapshot()
             nextValues = { bundleSize: fileSnapshot.bundleSize, mtime: fileSnapshot.mtime }
@@ -350,10 +357,11 @@ const executeApprovedAnomalies = async ({
           ...(repair.sourceConfirmation ? { sourceConfirmation: repair.sourceConfirmation } : {}),
           ...(repair.action.type === 'delete-orphan-metadata'
             ? { sourceKey: repair.action.sourceKey }
-            : repair.action.type === 'repair-ehviewer'
+            : isSourceFileAction(repair.action)
             ? {
                 filepath: repair.action.filepath,
                 entryPath: repair.action.entryPath,
+                id: repair.action.identity?.id,
                 gid: repair.action.identity?.gid,
                 token: repair.action.identity?.token,
                 backupPath: repair.fileRepair.backupPath
@@ -403,7 +411,7 @@ const executeApprovedAnomalies = async ({
     })
     await invalidateAuditCacheEntries(
       auditStorePath,
-      preparedRepairs.filter(item => ['repair-ehviewer', 'repair-local-scan'].includes(item.action.type)).map(item => ({
+      preparedRepairs.filter(item => isSourceFileAction(item.action) || item.action.type === 'repair-local-scan').map(item => ({
         ...item.book,
         filepath: item.action.filepath
       }))

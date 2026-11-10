@@ -1,6 +1,16 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const { extractMetadataSourceKey } = require('../modules/audit/utils.js')
+const { resolveBoundSource } = require('../modules/audit/utils.js')
+
+test('bound source uses saved key before URL and falls back only for an empty key', () => {
+  assert.deepEqual(resolveBoundSource({ metadataKey: 'nhentai:582321', url: 'https://exhentai.org/g/123456/abcdef1234/' }), {
+    provider: 'nhentai', sourceKey: 'nhentai:582321', id: '582321', token: null, url: 'https://nhentai.net/g/582321/'
+  })
+  assert.equal(resolveBoundSource({ metadataKey: 'ehentai:123456:ABCDEF1234', url: 'https://nhentai.net/g/1/' }).url, 'https://e-hentai.org/g/123456/abcdef1234/')
+  assert.equal(resolveBoundSource({ url: 'https://nhentai.net/g/582321/' }).id, '582321')
+  assert.equal(resolveBoundSource({ metadataKey: 'unsupported:key', url: 'https://nhentai.net/g/582321/' }), null)
+})
 
 test('source keys keep ExHentai and E-Hentai namespaces separate', () => {
   const exhentai = extractMetadataSourceKey('https://exhentai.org/g/1001/ABC123/')
