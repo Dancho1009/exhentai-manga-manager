@@ -840,6 +840,33 @@ test('AI dedupe persists pair advice, reuses cached requests, and restores it af
   assert.equal(fixture.coordinator.getState().auditRunning, false)
 })
 
+test('cached classification skips per-unit persistence', async t => {
+  const fixture = await fixtureFor(t)
+  await run(fixture.service)
+
+  let persistCalls = 0
+  let persistRunManifestCalls = 0
+  const originalPersist = fixture.service.persist.bind(fixture.service)
+  const originalPersistRunManifest = fixture.service.persistRunManifest.bind(fixture.service)
+  fixture.service.persist = (...args) => {
+    persistCalls++
+    return originalPersist(...args)
+  }
+  fixture.service.persistRunManifest = (...args) => {
+    persistRunManifestCalls++
+    return originalPersistRunManifest(...args)
+  }
+
+  const second = await run(fixture.service)
+  assert.equal(second.requests, 0)
+  assert.equal(second.classificationCached, 3)
+  assert.equal(persistCalls, 3)
+  assert.equal(persistRunManifestCalls, 2)
+  const results = await fixture.service.getResults({ task: 'dedupe', reportId: fixture.report.reportId })
+  assert.equal(results.length, 3)
+  assert.ok(results.every(result => result.status === 'completed' && result.fromCache === true))
+})
+
 test('AI dedupe advice is bound to report, evidence revision, metadata, and current files', async t => {
   const fixture = await fixtureFor(t, { count: 2 })
   await run(fixture.service)
