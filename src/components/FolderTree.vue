@@ -12,7 +12,7 @@
     ></el-input>
     <el-tree
       ref="treeRef"
-      :data="folderTreeData"
+      :data="folderTreeOptions"
       node-key="folderPath"
       :default-expanded-keys="expandNodes"
       :expand-on-click-node="false"
@@ -26,16 +26,23 @@
 
 <script setup>
 import { runtimeApi, runtimeStorage } from '../runtime/index.js'
-import { ref, watch, onMounted } from 'vue'
+import { computed, ref, watch, onMounted } from 'vue'
+import { useI18n } from 'vue-i18n'
 
 import { storeToRefs } from 'pinia'
 import { useAppStore } from '../pinia.js'
 const appStore = useAppStore()
 const { setting, bookList, pathSep, folderTreeData } = storeToRefs(appStore)
+const { t } = useI18n()
 
 const emit = defineEmits(['chunkList'])
 
 const sideVisibleFolderTree = ref(false)
+
+const folderTreeOptions = computed(() => [
+  { label: t('m.all'), value: '', folderPath: '' },
+  ...folderTreeData.value
+])
 
 const openFolderTree = () => {
   sideVisibleFolderTree.value = !sideVisibleFolderTree.value
@@ -80,7 +87,7 @@ watch(treeFilterText, (value) => {
   treeRef.value.filter(value)
 })
 const filterTreeNode = (val, data) => {
-  if (!val) return true
+  if (!val || !data.folderPath) return true
   return data.label.includes(val)
 }
 

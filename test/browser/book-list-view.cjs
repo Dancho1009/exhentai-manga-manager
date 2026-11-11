@@ -37,7 +37,10 @@ module.exports = async ({ chromium, executablePath, baseUrl, screenshotDir }) =>
         if (channel === 'load-setting') return structuredClone(setting)
         if (channel === 'load-book-list') return structuredClone(books)
         if (channel === 'load-collection-list') return [{ id: 'collection-1', title: 'Fixture collection', list: ['hash-27', 'hash-28'] }]
-        if (channel === 'get-folder-tree') return []
+        if (channel === 'get-folder-tree') return [
+          { label: 'EhViewer', value: 'EhViewer', folderPath: 'EhViewer' },
+          { label: 'EhViewer2', value: 'EhViewer2', folderPath: 'EhViewer2' }
+        ]
         if (channel === 'get-locale') return 'zh-CN'
         if (channel === 'get-ehviewer-data') return null
         return null
@@ -80,6 +83,16 @@ module.exports = async ({ chromium, executablePath, baseUrl, screenshotDir }) =>
   try {
     await page.goto(baseUrl)
     await home.locator('.book-card').first().waitFor()
+    const initialFolderTreeBookCount = (await page.locator('.pagination-bar .el-pagination__total').innerText()).replace(/\s+/g, '')
+    await page.locator('button[title="文件夹树"]').click()
+    const folderTreeDrawer = page.locator('.side-tree-modal:visible')
+    await folderTreeDrawer.getByText('全部', { exact: true }).waitFor()
+    await folderTreeDrawer.getByText('EhViewer', { exact: true }).click()
+    await page.waitForFunction(() => document.querySelector('.pagination-bar .el-pagination__total')?.textContent.replace(/\s+/g, '') === '共0条')
+    await folderTreeDrawer.getByText('全部', { exact: true }).click()
+    await page.waitForFunction(count => document.querySelector('.pagination-bar .el-pagination__total')?.textContent.replace(/\s+/g, '') === count, initialFolderTreeBookCount)
+    await folderTreeDrawer.locator('.el-drawer__close-btn').click()
+    await folderTreeDrawer.waitFor({ state: 'hidden' })
     assert.equal(await app(vm => vm.bookListViewMode), 'card')
     const initialIds = await home.locator('.book-card-frame').evaluateAll(nodes => nodes.map(node => node.dataset.bookId))
     await switchTo('list')
