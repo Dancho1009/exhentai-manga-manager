@@ -560,7 +560,7 @@
       </div>
     </el-scrollbar>
     <template #footer>
-      <el-button @click="storagePickerVisible = false">{{$t('m.cancel')}}</el-button>
+      <el-button @click="storagePickerVisible = false">{{$t('c.cancel')}}</el-button>
       <el-button type="primary" @click="chooseStorageDirectory">{{$t('m.storagePickerChoose')}}</el-button>
     </template>
   </el-dialog>
@@ -570,7 +570,7 @@
       <el-option v-for="file in metadataFiles" :key="file.path" :label="file.name" :value="file.path" />
     </el-select>
     <template #footer>
-      <el-button @click="metadataFilePickerVisible = false">{{$t('m.cancel')}}</el-button>
+      <el-button @click="metadataFilePickerVisible = false">{{$t('c.cancel')}}</el-button>
       <el-button type="primary" :disabled="!metadataFileSelection" @click="confirmMetadataFileImport">{{metadataFilePickerMode === 'restore' ? $t('m.importMetadata') : $t('m.importMetadataFromSqlite')}}</el-button>
     </template>
   </el-dialog>
