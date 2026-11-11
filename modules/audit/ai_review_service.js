@@ -593,6 +593,7 @@ class AiReviewService extends EventEmitter {
         }
       }
       this.publish({ phase: 'classifying', completed: 0, total: unitCount, candidateCount: unitCount })
+      await this.persist()
       let cursor = 0
       const processUnit = async (unit, context) => {
         check()
@@ -640,10 +641,11 @@ class AiReviewService extends EventEmitter {
         this.results.set(id, result)
         manifest.resultIds.push(id)
         this.publish({ completed: this.state.completed + 1 })
-        await this.persist()
+        const shouldPersistUnit = !result.fromCache
+        if (shouldPersistUnit) await this.persist()
         this.traceStore?.batch(context, { status: result.status === 'failed' ? 'failed' : result.missingCount ? 'partial' : result.fromCache ? 'cached' : 'completed',
           savedCount: result.status === 'failed' || result.missingCount ? 0 : unit.pairs.length, completedAt: new Date().toISOString() })
-        await this.persistRunManifest({ ...manifest, resultIds: [...manifest.resultIds], classification: { ...manifest.classification } })
+        if (shouldPersistUnit) await this.persistRunManifest({ ...manifest, resultIds: [...manifest.resultIds], classification: { ...manifest.classification } })
       }
       const outcomes = await Promise.allSettled(Array.from({ length: Math.min(config.concurrency, unitCount) }, async () => {
         while (cursor < unitCount) {
