@@ -249,12 +249,18 @@ const run = async () => {
   fs.writeFileSync(screenshotPath, Buffer.from(screenshot.data, 'base64'))
   const logState = await auditCdp.send('Runtime.evaluate', {
     expression: `(async () => {
+      document.querySelector('[data-testid="audit-runtime-log-open"]')?.click()
+      await new Promise(resolve => setTimeout(resolve, 350))
       const panel = document.querySelector('.runtime-log-panel')
+      const drawer = document.querySelector('.audit-runtime-center')
+      const drawerRect = drawer?.getBoundingClientRect()
+      const drawerStyle = drawer ? getComputedStyle(drawer) : null
       const state = await window.auditApi.getRuntimeState()
       const logs = await window.auditApi.getRuntimeLogs(400)
       panel?.scrollIntoView({ block: 'end' })
       return {
         panel: Boolean(panel),
+        drawerOpen: Boolean(drawer && drawerStyle.display !== 'none' && drawerStyle.visibility !== 'hidden' && drawerRect.top < innerHeight && drawerRect.bottom > 0),
         taskCount: state.tasks.length,
         logCount: logs.length,
         displayedCount: panel?.querySelectorAll('.runtime-log-entry').length || 0,
@@ -266,7 +272,7 @@ const run = async () => {
     returnByValue: true
   })
   const runtimeLogs = logState.result.value
-  if (!runtimeLogs?.panel || !runtimeLogs.hasStateListener || !runtimeLogs.hasLogListener || runtimeLogs.displayedCount > 400) {
+  if (!runtimeLogs?.panel || !runtimeLogs.drawerOpen || !runtimeLogs.hasStateListener || !runtimeLogs.hasLogListener || runtimeLogs.displayedCount > 400) {
     throw new Error(`Shared runtime panel or preload API missing: ${JSON.stringify(runtimeLogs)}`)
   }
   const logScreenshotPath = screenshotPath.replace(/(\.png)?$/i, '-log.png')

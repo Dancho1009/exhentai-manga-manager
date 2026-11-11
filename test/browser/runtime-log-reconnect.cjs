@@ -62,7 +62,8 @@ module.exports = async ({ chromium, executablePath, baseUrl, screenshotDir }) =>
           gates.push(gate)
           await page.goto(`${origin}${view === 'audit' ? '/audit.html' : '/'}`)
           if (view === 'home') await page.locator('.book-search-bar').getByRole('button', { name: /活动任务/ }).click()
-          await page.locator('.runtime-log-panel:visible').waitFor()
+          else await page.getByTestId('audit-runtime-log-open').click()
+          await page.locator(view === 'audit' ? '.audit-runtime-center .runtime-log-panel:visible' : '.runtime-log-panel:visible').waitFor()
           await gate.started
           const rendered = async (count, messages = Array(count).fill('同毫秒相同内容')) => {
             await page.waitForFunction(expected => document.querySelectorAll('.runtime-log-entry').length === expected, count)
@@ -97,6 +98,7 @@ module.exports = async ({ chromium, executablePath, baseUrl, screenshotDir }) =>
             await rendered(4, [...recovered, '同毫秒相同内容'])
             await page.reload()
             if (view === 'home') await page.locator('.book-search-bar').getByRole('button', { name: /活动任务/ }).click()
+            else await page.getByTestId('audit-runtime-log-open').click()
             await rendered(4, [...recovered, '同毫秒相同内容'])
           } else if (order === 'http-late') {
             await settledStream(1)

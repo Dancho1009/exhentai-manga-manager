@@ -8,6 +8,8 @@
         </div>
         <div class="audit-actions">
           <el-tag v-if="activeTask" type="warning" effect="plain">{{ activeTaskLabel }}</el-tag>
+          <el-button v-if="aiAvailable" data-testid="audit-ai-trace-open" size="small" @click="openRuntimeCenter('ai')">AI 批次详情</el-button>
+          <el-button data-testid="audit-runtime-log-open" size="small" @click="openRuntimeCenter('logs')">运行日志 <el-tag size="small" effect="plain">{{ logs.length }}/400</el-tag></el-button>
           <el-tooltip :content="$t('audit.clearInspectionRecords')">
             <el-button
               type="danger"
@@ -109,14 +111,30 @@
         @confirm="confirmExecution"
       />
 
-      <runtime-log-panel
-        :logs="logs"
-        :tasks="runtimeTasks"
-        :cancel-pending="[...runtimeCancelPending]"
-        collapsible
-        show-ai-trace
-        @cancel-task="cancelRuntimeTask"
-      />
+      <el-drawer v-model="runtimeCenterVisible" direction="btt" size="60%" class="audit-runtime-center">
+        <template #header>
+          <div class="runtime-center-header">
+            <strong>运行中心</strong>
+            <el-button-group size="small">
+              <el-button data-testid="audit-ai-trace-switch" :type="runtimeCenterView === 'ai' ? 'primary' : ''" @click="runtimeCenterView = 'ai'">AI 批次详情</el-button>
+              <el-button data-testid="audit-runtime-log-switch" :type="runtimeCenterView === 'logs' ? 'primary' : ''" @click="runtimeCenterView = 'logs'">任务与日志</el-button>
+            </el-button-group>
+          </div>
+        </template>
+        <div class="runtime-center-body">
+          <div v-show="runtimeCenterView === 'ai'" class="runtime-center-view runtime-center-view-ai">
+            <AiTracePanel />
+          </div>
+          <div v-show="runtimeCenterView === 'logs'" class="runtime-center-view runtime-center-view-logs">
+            <RuntimeLogPanel
+              :logs="logs"
+              :tasks="runtimeTasks"
+              :cancel-pending="[...runtimeCancelPending]"
+              @cancel-task="cancelRuntimeTask"
+            />
+          </div>
+        </div>
+      </el-drawer>
     </main>
   </el-config-provider>
 </template>
@@ -132,6 +150,7 @@ import enElement from 'element-plus/dist/locale/en.mjs'
 import AnomalyPanel from './audit/AnomalyPanel.vue'
 import DedupePanel from './audit/DedupePanel.vue'
 import AiAnalysisPanel from './audit/AiAnalysisPanel.vue'
+import AiTracePanel from './audit/AiTracePanel.vue'
 import AuditExecutionConfirmDialog from './audit/AuditExecutionConfirmDialog.vue'
 import RuntimeLogPanel from './components/RuntimeLogPanel.vue'
 import AuditTaskStages from './audit/AuditTaskStages.vue'
@@ -179,6 +198,8 @@ const dedupeReview = ref({ reportId: null, selections: {}, decisions: {} })
 const logs = ref([])
 const runtimeTasks = ref([])
 const runtimeCancelPending = ref(new Set())
+const runtimeCenterVisible = ref(false)
+const runtimeCenterView = ref('ai')
 const activeTab = ref('anomaly')
 const actionPending = ref(false)
 const dataLoadCount = ref(0)
@@ -208,6 +229,10 @@ const aiTaskLabel = computed(() => aiState.value.task === 'discovery'
   ? t('audit.aiFullLibrary')
   : te(`ai.task_${aiState.value.task}`) ? t(`ai.task_${aiState.value.task}`) : t('audit.aiFullLibrary'))
 const cancelAi = async () => { try { aiState.value = await runtimeApi.ai.cancel() } catch (error) { showError(error) } }
+const openRuntimeCenter = view => {
+  runtimeCenterView.value = view
+  runtimeCenterVisible.value = true
+}
 let clockTimer
 const now = ref(Date.now())
 
@@ -659,6 +684,17 @@ onBeforeUnmount(() => {
 .ai-task-band { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 8px 18px; background: var(--el-fill-color-light); font-size: 13px; }
 .audit-tabs :deep(.el-tabs__content) { height: calc(100% - 56px); min-height: 0; overflow: hidden; }
 .audit-tabs :deep(.el-tab-pane) { height: 100%; min-height: 0; }
+.audit-runtime-center :deep(.el-drawer__body) { min-height: 0; padding: 0; overflow: hidden; }
+.runtime-center-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; }
+.runtime-center-body, .runtime-center-view { height: 100%; min-height: 0; }
+.runtime-center-view { overflow: hidden; }
+.runtime-center-view :deep(.ai-trace-panel) { display: flex; flex-direction: column; height: 100%; padding: 12px 18px 16px; overflow: hidden; }
+.runtime-center-view :deep(.trace-summary) { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px 16px; flex: 0 0 auto; line-height: 1.5; }
+.runtime-center-view :deep(.ai-batch-list) { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; }
+.runtime-center-view :deep(.ai-batch-list > .el-table) { flex: 1 1 auto; min-height: 0; height: auto !important; }
+.runtime-center-view :deep(.runtime-log-panel) { display: flex; height: 100%; margin: 0; border: 0; border-radius: 0; }
+.runtime-center-view :deep(.runtime-log-body) { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; }
+.runtime-center-view :deep(.runtime-log-content) { flex: 1 1 auto; min-height: 0; max-height: none; }
 @media (max-width: 900px) {
   .audit-toolbar { align-items: flex-start; }
   .audit-heading h1 { font-size: 21px; }

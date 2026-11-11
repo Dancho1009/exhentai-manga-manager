@@ -57,8 +57,6 @@
         </div>
       </div>
 
-      <AiTracePanel v-if="showAiTrace" />
-
       <div ref="logContainer" class="runtime-log-content" @scroll="handleScroll">
         <div v-for="(entry, index) in filteredLogs" :key="`${entry.at}-${entry.module}-${entry.event}-${index}`" class="runtime-log-entry" :class="`runtime-log-level-${entry.level || 'info'}`">
           <time>{{ formatTime(entry.at) }}</time>
@@ -76,13 +74,11 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ArrowRight } from '@element-plus/icons-vue'
 import { formatBeijingLogTime } from '../audit/logTime.mjs'
-import AiTracePanel from '../audit/AiTracePanel.vue'
 
 const props = defineProps({
   logs: { type: Array, default: () => [] },
   tasks: { type: Array, default: () => [] },
   cancelPending: { type: Array, default: () => [] },
-  showAiTrace: { type: Boolean, default: false },
   collapsible: { type: Boolean, default: false }
 })
 const emit = defineEmits(['cancel-task'])

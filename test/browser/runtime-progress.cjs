@@ -72,8 +72,9 @@ module.exports = async ({ chromium, executablePath, baseUrl, screenshotDir }) =>
             assert.equal(await width(), '0%', 'No related task resets the bar, even while another module is active')
           }
         } else if (mode.endsWith('state-late') || mode === 'audit-initial') {
-          if (!audit) await page.locator('.runtime-status-entry').click()
-          await page.locator('.runtime-log-panel:visible').waitFor()
+          if (audit) await page.getByTestId('audit-runtime-log-open').click()
+          else await page.locator('.runtime-status-entry').click()
+          await page.locator(audit ? '.audit-runtime-center .runtime-log-panel:visible' : '.runtime-log-panel:visible').waitFor()
           if (mode === 'audit-initial') {
             await page.waitForFunction(() => document.querySelectorAll('.runtime-log-task').length === 1)
             assert.match(await page.locator('.runtime-log-task').innerText(), /import · 3\/10/)

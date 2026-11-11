@@ -77,6 +77,8 @@ const runFixture = async () => {
         await waitFor(win, `document.querySelector('.runtime-status-entry')?.textContent.includes('活动任务 1')`)
         assert.equal(await win.webContents.executeJavaScript(`Boolean(document.querySelector('.runtime-log-panel'))`), false)
         await win.webContents.executeJavaScript(`document.querySelector('.runtime-status-entry').click()`)
+      } else {
+        await win.webContents.executeJavaScript(`document.querySelector('[data-testid="audit-runtime-log-open"]').click()`)
       }
       await waitFor(win, `document.querySelector('.runtime-log-entry')?.textContent.includes('Electron 共享日志')`)
       await waitFor(win, `document.querySelector('.runtime-log-task')?.textContent.includes('已运行 1分')`)
@@ -111,12 +113,13 @@ const runFixture = async () => {
       assert.equal(await win.webContents.executeJavaScript(`window.fixtureEvents.length`), 2)
     }
     await waitFor(windows[0], `document.querySelector('.runtime-status-entry').textContent.includes('活动任务 0')`)
-    await waitFor(windows[1], `Boolean(document.querySelector('.runtime-log-panel .ai-trace-panel'))`)
+    await windows[1].webContents.executeJavaScript(`document.querySelector('[data-testid="audit-ai-trace-open"]').click()`)
+    await waitFor(windows[1], `(() => { const drawer = document.querySelector('.audit-runtime-center'); if (!drawer) return false; const style = getComputedStyle(drawer); const rect = drawer.getBoundingClientRect(); return style.display !== 'none' && style.visibility !== 'hidden' && rect.top < innerHeight && rect.bottom > 0 })()`)
     windows[1].webContents.send('ai-trace:events', [{ seq: 1, runId: 'trace-fixture', event: 'completed', at: entry.at, run: { runId: 'trace-fixture', task: 'discovery', status: 'completed', phase: 'queue_ready', totalBooks: 2 } }])
     await waitFor(windows[1], `document.querySelector('.trace-summary b').textContent === '2'`)
     assert.equal(await windows[1].webContents.executeJavaScript(`document.querySelectorAll('.runtime-log-entry').length`), 3, 'AI trace events do not synthesize shared log entries')
     assert.deepEqual(errors, [], 'Fixture renderers have no console errors')
-    fs.writeFileSync(path.join(output, 'validation.json'), JSON.stringify({ success: true, preloads: ['preload.js', 'audit-preload.js'], calls, checks: ['initial-state-and-logs', 'renderer-query-mapping', 'ipc-events-and-unsubscribe', 'shared-panel-and-elapsed', 'top-entry-and-count', 'audit-ai-trace-preserved'] }, null, 2))
+    fs.writeFileSync(path.join(output, 'validation.json'), JSON.stringify({ success: true, preloads: ['preload.js', 'audit-preload.js'], calls, checks: ['initial-state-and-logs', 'renderer-query-mapping', 'ipc-events-and-unsubscribe', 'runtime-drawer-and-elapsed', 'top-entry-and-count', 'audit-ai-trace-preserved'] }, null, 2))
     console.log(`STAGE4_ELECTRON_SMOKE_OK ${output}`)
   } finally {
     for (const win of windows) win.destroy()
