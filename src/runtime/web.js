@@ -25,13 +25,21 @@ export const createWebRuntime = ({
   }
   const login = async () => {
     if (!browser?.prompt) throw Object.assign(new Error('AUTH_REQUIRED'), { code: 'AUTH_REQUIRED', status: 401 })
-    const token = String(browser.prompt('请输入 Web 访问密码', '') || '')
-    if (!token) throw Object.assign(new Error('AUTH_REQUIRED'), { code: 'AUTH_REQUIRED', status: 401 })
-    const response = await fetchImpl(`${baseUrl}/auth/login`, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }) })
-    const value = await parseResponse(response)
-    if (!response.ok) {
-      const detail = value?.error
-      throw Object.assign(new Error(detail?.message || response.statusText), { code: detail?.code || 'AUTH_REQUIRED', status: response.status })
+    let message = '请输入 Web 访问密码'
+    while (true) {
+      const token = String(browser.prompt(message, '') || '')
+      if (!token) throw Object.assign(new Error('AUTH_REQUIRED'), { code: 'AUTH_REQUIRED', status: 401 })
+      const response = await fetchImpl(`${baseUrl}/auth/login`, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }) })
+      const value = await parseResponse(response)
+      if (response.status === 401) {
+        message = `${value.error.message}\n请重新输入 Web 访问密码`
+        continue
+      }
+      if (!response.ok) {
+        const detail = value?.error
+        throw Object.assign(new Error(detail?.message || response.statusText), { code: detail?.code || 'AUTH_REQUIRED', status: response.status })
+      }
+      return
     }
   }
   const ensureSession = async () => {

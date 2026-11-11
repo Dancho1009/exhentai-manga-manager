@@ -116,7 +116,7 @@ const createServer = (options = {}) => {
     const suppliedHash = crypto.createHash('sha256').update(supplied).digest('hex')
     if (suppliedHash.length !== expectedAuthHash.length || !crypto.timingSafeEqual(Buffer.from(expectedAuthHash), Buffer.from(suppliedHash))) {
       response.locals.runtimeErrorCode = 'AUTH_REQUIRED'
-      return response.status(401).set('WWW-Authenticate', 'Basic realm="Manga Manager", charset="UTF-8"')
+      return response.status(401)
         .json(failure(Object.assign(new Error('访问密码不正确。'), { code: 'AUTH_REQUIRED' })))
     }
     return response.set('Set-Cookie', `manga_auth=${suppliedHash}; Path=/; HttpOnly; SameSite=Lax`).json(success({ authenticated: true }))
@@ -125,7 +125,7 @@ const createServer = (options = {}) => {
     app.use('/api', (request, response, next) => {
       if (!isAuthorized(request)) {
         response.locals.runtimeErrorCode = 'AUTH_REQUIRED'
-        return response.status(401).set('WWW-Authenticate', 'Basic realm="Manga Manager", charset="UTF-8"')
+        return response.status(401)
           .json(failure(Object.assign(new Error('请使用配置的访问密码登录。'), { code: 'AUTH_REQUIRED' })))
       }
       next()

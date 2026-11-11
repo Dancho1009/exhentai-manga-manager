@@ -5,6 +5,90 @@ const path = require('node:path')
 
 const loadModule = async file => import(`data:text/javascript;base64,${Buffer.from(await fs.readFile(path.join(__dirname, '..', 'src', 'runtime', file))).toString('base64')}`)
 
+test('web login re-prompts after a wrong password while requests and SSE share the same session', async () => {
+  const { createWebRuntime } = await loadModule('web.js')
+  const prompts = [], requests = [], sources = []
+  const tokens = ['wrong', 'correct']
+  let authenticated = false
+  const reply = (status, data) => ({ ok: status === 200, status, json: async () => data })
+  class Events {
+    constructor(url) { assert.equal(authenticated, true); sources.push(url) }
+    addEventListener() {}
+    close() {}
+  }
+  const api = createWebRuntime({
+    browser: { prompt: (message, value) => { prompts.push({ message, value }); return tokens.shift() } },
+    EventSourceImpl: Events,
+    fetchImpl: async (url, options) => {
+      requests.push(url)
+      if (url.endsWith('/auth/status')) return reply(200, { required: true, authenticated })
+      if (url.endsWith('/auth/login')) {
+        assert.equal(options.credentials, 'same-origin')
+        if (JSON.parse(options.body).token === 'wrong') return reply(401, { error: { code: 'AUTH_REQUIRED', message: '访问密码不正确。' } })
+        authenticated = true
+        return reply(200, { authenticated: true })
+      }
+      assert.equal(authenticated, true)
+      return reply(200, { route: url })
+    }
+  })
+  const unsubscribe = api.onState(() => {})
+  const results = await Promise.all([api.getRuntimeState(), api.getRuntimeLogs()])
+  assert.deepEqual(results.map(value => value.route), ['/api/v1/runtime/state', '/api/v1/runtime/logs?limit=400'])
+  assert.deepEqual(prompts, [
+    { message: '请输入 Web 访问密码', value: '' },
+    { message: '访问密码不正确。\n请重新输入 Web 访问密码', value: '' }
+  ])
+  assert.equal(requests.filter(url => url.endsWith('/auth/status')).length, 1)
+  assert.equal(requests.filter(url => url.endsWith('/auth/login')).length, 2)
+  assert.deepEqual(sources, ['/api/v1/events'])
+  unsubscribe()
+})
+
+test('web login stops when the user cancels or leaves the password empty', async t => {
+  const { createWebRuntime } = await loadModule('web.js')
+  for (const tokens of [[null], [''], ['wrong', null], ['wrong', '']]) {
+    await t.test(JSON.stringify(tokens), async () => {
+      const inputs = [...tokens], requests = []
+      let prompts = 0
+      const api = createWebRuntime({
+        browser: { prompt: () => { prompts++; return inputs.shift() } },
+        fetchImpl: async url => {
+          requests.push(url)
+          return url.endsWith('/auth/status')
+            ? { ok: true, status: 200, json: async () => ({ required: true, authenticated: false }) }
+            : { ok: false, status: 401, json: async () => ({ error: { code: 'AUTH_REQUIRED', message: '访问密码不正确。' } }) }
+        }
+      })
+      await assert.rejects(api.getRuntimeState(), { code: 'AUTH_REQUIRED', status: 401 })
+      assert.equal(prompts, tokens.length)
+      assert.deepEqual(requests, ['/api/v1/auth/status', ...tokens.slice(1).map(() => '/api/v1/auth/login')])
+    })
+  }
+})
+
+test('web login propagates network and server errors without another password prompt', async t => {
+  const { createWebRuntime } = await loadModule('web.js')
+  for (const failure of ['network', 'server']) {
+    await t.test(failure, async () => {
+      const networkError = new Error('connection lost')
+      let prompts = 0, loginRequests = 0
+      const api = createWebRuntime({
+        browser: { prompt: () => { prompts++; return 'password' } },
+        fetchImpl: async url => {
+          if (url.endsWith('/auth/status')) return { ok: true, status: 200, json: async () => ({ required: true, authenticated: false }) }
+          loginRequests++
+          if (failure === 'network') throw networkError
+          return { ok: false, status: 500, json: async () => ({ error: { code: 'SERVER_ERROR', message: '服务器错误' } }) }
+        }
+      })
+      await assert.rejects(api.getRuntimeState(), failure === 'network' ? networkError : { code: 'SERVER_ERROR', status: 500, message: '服务器错误' })
+      assert.equal(prompts, 1)
+      assert.equal(loginRequests, 1)
+    })
+  }
+})
+
 test('web runtime reads actual API values and sends review edits through PUT', async () => {
   const { createWebRuntime } = await loadModule('web.js')
   const requests = []
