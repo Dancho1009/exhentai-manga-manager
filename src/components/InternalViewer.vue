@@ -232,11 +232,22 @@ const emit = defineEmits([
 
 let ComicReader = null
 const isComicReadDisplay = ref(false)
+let comicReadCloseButton = null
 
 const showComicReader = _.throttle((imageList) => {
   if (ComicReader) {
     isComicReadDisplay.value = true
     ComicReader.open(imageList)
+    if (runtimeApi.runtime === 'web' && !comicReadCloseButton) {
+      comicReadCloseButton = document.createElement('button')
+      comicReadCloseButton.type = 'button'
+      comicReadCloseButton.className = 'comic-read-close-button'
+      comicReadCloseButton.textContent = '×'
+      comicReadCloseButton.title = '关闭阅读'
+      comicReadCloseButton.setAttribute('aria-label', '关闭阅读')
+      comicReadCloseButton.addEventListener('click', handleStopReadManga)
+      document.body.append(comicReadCloseButton)
+    }
   }
 }, 1000)
 
@@ -247,7 +258,8 @@ const closeComicReader = () => {
     ComicReader = null
     const comicReadElement = document.getElementById('ComicRead')
     if (comicReadElement) comicReadElement.remove()
-    runtimeApi.updateWindowTitle()
+    comicReadCloseButton?.remove()
+    comicReadCloseButton = null
   }
 }
 
@@ -256,7 +268,13 @@ const initComicRead = async () => {
     try {
       const { initComicReader, defaultConfig } = await import('@hymbz/comic-read-script/ComicReader.umd.js')
       const configObject = defaultConfig()
-      configObject.props.onExit = closeComicReader
+      const appBackground = getComputedStyle(document.documentElement).getPropertyValue('--el-bg-color').trim()
+      configObject.props.option = {
+        ...configObject.props.option,
+        darkMode: !_.includes(setting.value.theme, 'light'),
+        ...(appBackground ? { customBackground: appBackground } : {}),
+      }
+      configObject.props.onExit = handleStopReadManga
       ComicReader = initComicReader(configObject)
     } catch (error) {
       console.error('Failed to load ComicRead:', error)
@@ -349,7 +367,7 @@ onMounted(() => {
     if (pendingImages.length >= 10 || viewerImageList.value.length < 10) {
       flushPendingImages()
 
-      if (setting.value.viewerType === 'comicread') {
+      if (setting.value.viewerType === 'comicread' && showThumbnail.value === false) {
         totalPage.value = arg.total
         nextTick(() => {
           showComicReader(viewerImageFilepathList.value)
@@ -360,7 +378,7 @@ onMounted(() => {
     if ((viewerImageList.value.length + pendingImages.length) === arg.total) {
       flushPendingImages()
 
-      if (setting.value.viewerType === 'comicread') {
+      if (setting.value.viewerType === 'comicread' && showThumbnail.value === false) {
         totalPage.value = arg.total
         nextTick(() => {
           showComicReader(viewerImageFilepathList.value)
@@ -427,12 +445,12 @@ const viewManga = (book, viewerHeight = '100%') => {
   insertLocalReadRecord(book.id)
   runtimeApi.library.getReader(_.cloneDeep(book))
   .then(() => {
-    if (!setting.value.viewerType || setting.value.viewerType === 'original') {
+    if (setting.value.viewerType === 'comicread' && showThumbnail.value === false) {
+      initComicRead()
+    } else {
       drawerVisibleViewer.value = true
       if (setting.value.keepReadingProgress && showThumbnail.value === false) handleJumpToReadingProgress(book)
       viewerLoading.close()
-    } else if (setting.value.viewerType === 'comicread') {
-      initComicRead()
     }
     book.readCount += 1
     runtimeApi.library.incrementReadCount(book.id)
@@ -746,6 +764,7 @@ const useNewCover = async (filepath) => {
 }
 
 const handleStopReadManga = () => {
+  if (isComicReadDisplay.value) closeComicReader()
   if (setting.value.keepReadingProgress) saveReadingProgress()
   runtimeApi.library.closeReader()
   runtimeApi.updateWindowTitle()
@@ -1045,6 +1064,26 @@ defineExpose({
       width: 32px
 .viewer-close-button:hover
   color: var(--el-color-primary) !important
+
+.comic-read-close-button
+  position: fixed
+  top: 16px
+  right: 16px
+  z-index: 2147483647
+  width: 36px
+  height: 36px
+  border: 1px solid var(--el-border-color)
+  border-radius: 50%
+  background: var(--el-fill-color-dark)
+  color: var(--el-text-color-primary)
+  font-size: 26px
+  line-height: 32px
+  cursor: pointer
+  opacity: 0.86
+
+.comic-read-close-button:hover
+  opacity: 1
+  color: var(--el-color-primary)
 
 .viewer-mode-setting
   opacity: 0.05

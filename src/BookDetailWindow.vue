@@ -500,7 +500,7 @@ const resolveMouseDown = event => {
   if (event.button !== 3) return
   const ui = currentUi()
   if (ui === 'viewer-comicread') {
-    viewerRef.value?.closeComicReader()
+    viewerRef.value?.handleStopReadManga()
   } else if (ui === 'viewer-content' || ui === 'viewer-thumbnail') {
     viewerRef.value.drawerVisibleViewer = false
   } else if (ui === 'tag-search') {
@@ -515,13 +515,18 @@ const resolveMouseDown = event => {
 const handleExternalOpen = async context => {
   if (searchRef.value?.dialogVisibleEhSearch) searchRef.value.dialogVisibleEhSearch = false
   if (viewerRef.value?.isComicReadDisplay) {
-    viewerRef.value.closeComicReader()
     viewerRef.value.handleStopReadManga()
   }
   if (viewerRef.value?.drawerVisibleViewer) {
     viewerRef.value.drawerVisibleViewer = false
   }
   await loadContext(context, { resetSearch: true })
+}
+
+const resolveContextMenu = event => {
+  if (event.defaultPrevented || currentUi() !== 'viewer-comicread') return
+  event.preventDefault()
+  viewerRef.value?.handleStopReadManga()
 }
 
 onMounted(async () => {
@@ -574,6 +579,7 @@ onMounted(async () => {
   window.addEventListener('keydown', resolveKey)
   window.addEventListener('wheel', resolveWheel)
   window.addEventListener('mousedown', resolveMouseDown)
+  window.addEventListener('contextmenu', resolveContextMenu)
 
   const context = await bookDetailApi.getContext()
   if (context) await loadContext(context)
@@ -587,6 +593,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', resolveKey)
   window.removeEventListener('wheel', resolveWheel)
   window.removeEventListener('mousedown', resolveMouseDown)
+  window.removeEventListener('contextmenu', resolveContextMenu)
   for (const dispose of disposers) dispose()
 })
 </script>

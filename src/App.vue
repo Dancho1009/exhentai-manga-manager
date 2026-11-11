@@ -480,6 +480,7 @@ export default defineComponent({
     window.addEventListener('keydown', this.resolveKey)
     window.addEventListener('wheel', this.resolveWheel)
     window.addEventListener('mousedown', this.resolveMouseDown)
+    window.addEventListener('contextmenu', this.resolveContextMenu)
     window.addEventListener('scroll', this.closePreviewOnScroll, true)
     window.addEventListener('resize', this.closePreviewOnScroll)
     this.runtimeUnsubscribers.push(runtimeApi.library.onAction(async arg => {
@@ -540,6 +541,7 @@ export default defineComponent({
     window.removeEventListener('keydown', this.resolveKey)
     window.removeEventListener('wheel', this.resolveWheel)
     window.removeEventListener('mousedown', this.resolveMouseDown)
+    window.removeEventListener('contextmenu', this.resolveContextMenu)
     window.removeEventListener('scroll', this.closePreviewOnScroll, true)
     window.removeEventListener('resize', this.closePreviewOnScroll)
     this.closeBookCoverPreview()
@@ -709,8 +711,6 @@ export default defineComponent({
             }
           }
         }
-      } else if (currentUIValue === 'viewer-comicread') {
-        // do nothing for now
       } else if (currentUIValue === 'bookdetail') {
         if (event.key === 'Enter') {
           event.preventDefault()
@@ -790,7 +790,7 @@ export default defineComponent({
       const currentUIValue = this.currentUI()
       if (event.button === 3) {
         if (currentUIValue === 'viewer-comicread') {
-          this.$refs.InternalViewerRef.closeComicReader()
+          this.$refs.InternalViewerRef.handleStopReadManga()
           return
         }
         document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape'}))
@@ -804,6 +804,11 @@ export default defineComponent({
           this.revertAction()
         }
       }
+    },
+    resolveContextMenu (event) {
+      if (event.defaultPrevented || this.currentUI() !== 'viewer-comicread') return
+      event.preventDefault()
+      this.$refs.InternalViewerRef.handleStopReadManga()
     },
     switchFullscreen () {
       runtimeApi.switchFullscreen()
