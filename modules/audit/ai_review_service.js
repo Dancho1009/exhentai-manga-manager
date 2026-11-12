@@ -240,6 +240,7 @@ class AiReviewService extends EventEmitter {
       runId: this.state.runId
     }
     const legacySemanticAliases = new Map()
+    const legacyRelationProfiles = new Set([profile])
     const loadLegacySemanticAliases = async () => {
       let filenames = []
       try { filenames = (await fs.promises.readdir(path.join(this.root, 'runs'))).filter(name => name.endsWith('.json')) }
@@ -249,6 +250,7 @@ class AiReviewService extends EventEmitter {
         const promptVersion = Number.isInteger(manifest.promptVersion) ? manifest.promptVersion : AI_PROMPT_VERSION
         const rulesVersion = Number.isInteger(manifest.rulesVersion) ? manifest.rulesVersion : DEDUPE_RULES_VERSION
         if (promptVersion !== AI_PROMPT_VERSION || ![3, DEDUPE_RULES_VERSION].includes(rulesVersion)) continue
+        legacyRelationProfiles.add(manifest.profile)
         for (const [bookId, snapshotKey] of Object.entries(manifest.books)) {
           if (typeof snapshotKey !== 'string' || !snapshotKey) continue
           const identity = `${bookId}:${snapshotKey}:${promptVersion}:${rulesVersion}`
@@ -306,7 +308,9 @@ class AiReviewService extends EventEmitter {
       const source = { ...semanticSource, model: model || semanticSource.model }
       await saveCache(key, cacheEnvelope(semantic, { source, snapshotKey: bookSnapshotKey(book) }))
     }
-    const cacheKey = payload => stableId('ai-relations-v3', profile, payload)
+    const cacheKey = payload => payload.task === 'normalize'
+      ? stableId('ai-relations-v3', profile, payload)
+      : stableId('ai-relations-v3', AI_CLASSIFY_VERSION, payload)
     const manifest = { runId: this.state.runId, task: request.task, profile, promptVersion: AI_PROMPT_VERSION,
       rulesVersion: DEDUPE_RULES_VERSION, createdAt: new Date().toISOString(), status: 'running',
       books: Object.fromEntries(allBooks.map(book => [book.id, bookSnapshotKey(book)])), normalization: { cached: 0, requested: 0, succeeded: 0 },
@@ -332,26 +336,39 @@ class AiReviewService extends EventEmitter {
     const call = async (payload, context, { repairEvidence = false } = {}) => {
       check()
       const key = cacheKey(payload)
-      const cached = !request.force && await cache.getAiResult(key)
+      let cached = null
+      let cachedValue = null
+      let cachedKey = null
+      if (!request.force) {
+        const candidateKeys = payload.task === 'normalize' ? [key] : [key, ...[...legacyRelationProfiles].map(legacyProfile => stableId('ai-relations-v3', legacyProfile, payload))]
+        for (const candidateKey of candidateKeys) {
+          const candidate = await cache.getAiResult(candidateKey)
+          if (!candidate) continue
+          try {
+            const value = validate(candidate.value, payload)
+            if (payload.task === 'normalize' && value.books.some(book => book.uncertainties.includes('AI omitted this book; its semantics remain unknown.'))) throw new Error('AI_INCOMPLETE_CACHE')
+            if (payload.task !== 'normalize' && value.relations.some(relation => relation.reason === 'AI omitted the requested pair; no conclusion is available.')) throw new Error('AI_INCOMPLETE_CACHE')
+            cached = candidate
+            cachedValue = value
+            cachedKey = candidateKey
+            break
+          } catch (error) {
+            // A cached response from an older output contract is a miss. Try
+            // the next legacy profile before re-running it under the current schema.
+          }
+        }
+      }
       check()
       if (fatalError) throw fatalError
       if (cached) {
-        try {
-          const value = validate(cached.value, payload)
-          if (payload.task === 'normalize' && value.books.some(book => book.uncertainties.includes('AI omitted this book; its semantics remain unknown.'))) throw new Error('AI_INCOMPLETE_CACHE')
-          if (payload.task !== 'normalize' && value.relations.some(relation => relation.reason === 'AI omitted the requested pair; no conclusion is available.')) throw new Error('AI_INCOMPLETE_CACHE')
-          this.publish({ cached: this.state.cached + 1 })
-          if (payload.task !== 'normalize') this.publish({ classificationCached: this.state.classificationCached + 1 })
-          else this.publish({ normalizationCached: this.state.normalizationCached + payload.books.length })
-          this.trace('cache:hit', { task: payload.task, bookCount: payload.books.length, pairCount: payload.pairs.length, cachedCount: this.state.cached, status: 'cached' })
-          this.traceStore?.batch(context, { status: 'cached', returnedCount: payload.task === 'normalize' ? value.books.length : value.relations.length,
-            validatedCount: payload.task === 'normalize' ? value.books.length : value.relations.length, savedCount: payload.task === 'normalize' ? value.books.length : value.relations.length })
-          return { ...cached, value, fromCache: true, diagnostics: { missingIds: [] } }
-        } catch (error) {
-          // A cached response from an older output contract is a miss. Re-run
-          // it under the current schema instead of surfacing a stale failure.
-          this.trace('cache:miss', { task: payload.task, bookCount: payload.books.length, pairCount: payload.pairs.length })
-        }
+        if (cachedKey !== key) await saveCache(key, cached)
+        this.publish({ cached: this.state.cached + 1 })
+        if (payload.task !== 'normalize') this.publish({ classificationCached: this.state.classificationCached + 1 })
+        else this.publish({ normalizationCached: this.state.normalizationCached + payload.books.length })
+        this.trace('cache:hit', { task: payload.task, bookCount: payload.books.length, pairCount: payload.pairs.length, cachedCount: this.state.cached, status: 'cached' })
+        this.traceStore?.batch(context, { status: 'cached', returnedCount: payload.task === 'normalize' ? cachedValue.books.length : cachedValue.relations.length,
+          validatedCount: payload.task === 'normalize' ? cachedValue.books.length : cachedValue.relations.length, savedCount: payload.task === 'normalize' ? cachedValue.books.length : cachedValue.relations.length })
+        return { ...cached, value: cachedValue, fromCache: true, diagnostics: { missingIds: [] } }
       }
       this.trace('cache:miss', { task: payload.task, bookCount: payload.books.length, pairCount: payload.pairs.length })
       this.publish({ requests: this.state.requests + 1 })

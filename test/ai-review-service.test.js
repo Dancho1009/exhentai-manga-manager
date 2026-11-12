@@ -557,35 +557,35 @@ for (const compatibleReasoningProtocol of ['openai', 'deepseek']) {
     assert.equal(manifest.profile, legacyProfile)
     const [result] = await fixture.service.getResults({ task: 'dedupe' })
     assert.equal(result.fromCache, true)
-    assert.equal(result.inputFingerprint, legacyPairKey)
+    assert.notEqual(result.inputFingerprint, legacyPairKey)
     assert.deepEqual(result.relations, legacyResult.value.relations)
 
     fixture.config.compatibleReasoningProtocol = 'responses'
     const responses = await run(fixture.service)
     assert.equal(responses.status, 'completed')
-    assert.equal(responses.requests, 1, 'Responses must classify the pair in its own transport group')
-    assert.equal(responses.classificationCached, 0)
-    assert.equal(fixture.calls.length, 1)
+    assert.equal(responses.requests, 0)
+    assert.equal(responses.classificationCached, 1)
+    assert.equal(fixture.calls.length, 0)
     const responsesManifest = JSON.parse(await fs.readFile(path.join(fixture.root, 'audit', 'ai', 'runs', `${responses.runId}.json`), 'utf8'))
     assert.notEqual(responsesManifest.profile, legacyProfile)
     const [responsesResult] = await fixture.service.getResults({ task: 'dedupe' })
-    assert.notEqual(responsesResult.inputFingerprint, legacyPairKey)
-    assert.equal(responsesResult.fromCache, false)
-    assert.equal(responsesResult.relations[0].relation, 'unrelated')
+    assert.equal(responsesResult.inputFingerprint, result.inputFingerprint)
+    assert.equal(responsesResult.fromCache, true)
+    assert.deepEqual(responsesResult.relations, legacyResult.value.relations)
     const repeatResponses = await run(fixture.service)
     assert.equal(repeatResponses.requests, 0)
     assert.equal(repeatResponses.classificationCached, 1)
-    assert.equal(fixture.calls.length, 1)
+    assert.equal(fixture.calls.length, 0)
 
     fixture.config.compatibleReasoningProtocol = 'chat_completions'
     const restoredChat = await run(fixture.service)
     assert.equal(restoredChat.status, 'completed')
     assert.equal(restoredChat.requests, 0)
     assert.equal(restoredChat.classificationCached, 1)
-    assert.equal(fixture.calls.length, 1)
+    assert.equal(fixture.calls.length, 0)
     const [restoredResult] = await fixture.service.getResults({ task: 'dedupe' })
     assert.equal(restoredResult.fromCache, true)
-    assert.equal(restoredResult.inputFingerprint, legacyPairKey)
+    assert.equal(restoredResult.inputFingerprint, result.inputFingerprint)
     assert.deepEqual(restoredResult.relations, legacyResult.value.relations)
   })
 }
@@ -610,11 +610,11 @@ test('Responses discovery reuses unchanged single-book semantic cache while clas
   assert.equal(responses.normalizationCached, 2)
   assert.equal(responses.normalizationRequested, 0)
   assert.equal(responses.normalizationMigrated, 0)
-  assert.equal(responses.classificationCached, 0)
-  assert.equal(responses.requests, 1)
-  assert.deepEqual(fixture.calls.slice(boundary).map(call => call.payload.task), ['dedupe'])
+  assert.equal(responses.classificationCached, 1)
+  assert.equal(responses.requests, 0)
+  assert.deepEqual(fixture.calls.slice(boundary).map(call => call.payload.task), [])
   const [responsesResult] = await fixture.service.getResults({ task: 'discovery' })
-  assert.notEqual(responsesResult.inputFingerprint, chatResult.inputFingerprint)
+  assert.equal(responsesResult.inputFingerprint, chatResult.inputFingerprint)
   const reusedCache = await AuditCache.open(fixture.auditStorePath)
   for (const [index, key] of semanticKeys.entries()) {
     assert.deepEqual(await reusedCache.getAiResult(key), savedSemantics[index], 'The original semantic cache key and saved envelope are retained without rewriting')
@@ -627,7 +627,7 @@ test('Responses discovery reuses unchanged single-book semantic cache while clas
   assert.equal(restoredChat.requests, 0)
   assert.equal(restoredChat.normalizationCached, 2)
   assert.equal(restoredChat.classificationCached, 1)
-  assert.equal(fixture.calls.length, boundary + 1)
+  assert.equal(fixture.calls.length, boundary)
   const [restoredResult] = await fixture.service.getResults({ task: 'discovery' })
   assert.equal(restoredResult.inputFingerprint, chatResult.inputFingerprint)
 })
@@ -708,18 +708,71 @@ test('AI discovery reuses unchanged single-book semantics across providers and m
   const fixture = await fixtureFor(t, { count: 2, config: {
     chatgptJsonModel: 'json-model', chatgptAccountModel: 'account-model'
   } })
-  await run(fixture.service, { task: 'discovery' })
+  const first = await run(fixture.service, { task: 'discovery' })
+  assert.equal(first.status, 'completed')
+  const [firstResult] = await fixture.service.getResults({ task: 'discovery' })
+  const books = await fixture.loadBooks()
+  const semanticKeys = books.map(book => stableId('ai-semantic-v4', bookSnapshotKey(book), AI_PROMPT_VERSION))
+  const originalCache = await AuditCache.open(fixture.auditStorePath)
+  const savedSemantics = await Promise.all(semanticKeys.map(key => originalCache.getAiResult(key)))
+  await originalCache.close()
+  assert.ok(savedSemantics.every(saved => saved?.kind === 'book-semantic'))
+
   const boundary = fixture.calls.length
-  fixture.config.provider = 'chatgpt-json'
-  fixture.config.chatgptJsonModel = 'another-json-model'
-  fixture.config.chatgptJsonReasoningEffort = 'max'
+  fixture.config.compatibleReasoningProtocol = 'responses'
   const second = await run(fixture.service, { task: 'discovery' })
   const newCalls = fixture.calls.slice(boundary)
+  assert.equal(second.status, 'completed')
   assert.equal(second.normalizationCached, 2)
+  assert.equal(second.normalizationRequested, 0)
+  assert.equal(second.requests, 0)
+  assert.equal(second.classificationCached, 1)
   assert.equal(newCalls.filter(call => call.payload.task === 'normalize').length, 0)
-  assert.equal(newCalls.filter(call => call.payload.task === 'dedupe').length, 1,
-    'Pair conclusions remain transport-specific while single-book semantics are reused')
+  assert.equal(newCalls.filter(call => call.payload.task === 'dedupe').length, 0)
   assert.equal(second.normalizationMigrated, 0)
+
+  const [secondResult] = await fixture.service.getResults({ task: 'discovery' })
+  assert.equal(secondResult.inputFingerprint, firstResult.inputFingerprint)
+  const reusedCache = await AuditCache.open(fixture.auditStorePath)
+  for (const [index, key] of semanticKeys.entries()) {
+    assert.deepEqual(await reusedCache.getAiResult(key), savedSemantics[index],
+      'The original semantic cache key and saved envelope are retained without rewriting')
+  }
+  await reusedCache.close()
+})
+
+test('AI relation cache migrates old profile-bound entries across models', async t => {
+  const fixture = await fixtureFor(t, { count: 2 })
+  const first = await run(fixture.service)
+  assert.equal(first.status, 'completed')
+  assert.equal(first.requests, 1)
+  assert.equal(fixture.calls.length, 1)
+
+  const manifest = JSON.parse(await fs.readFile(path.join(fixture.root, 'audit', 'ai', 'runs', `${first.runId}.json`), 'utf8'))
+  const [firstResult] = await fixture.service.getResults({ task: 'dedupe' })
+  const firstPayload = fixture.calls.find(call => call.payload.task === 'dedupe').payload
+  const canonicalKey = firstResult.inputFingerprint
+  const oldKey = stableId('ai-relations-v3', manifest.profile, firstPayload)
+  const cache = await AuditCache.open(fixture.auditStorePath)
+  const saved = await cache.getAiResult(canonicalKey)
+  assert.ok(saved)
+  await cache.db.run('DELETE FROM ai_results WHERE fingerprint = ?', canonicalKey)
+  await cache.putAiResult(oldKey, saved)
+  await cache.db.close()
+
+  const boundary = fixture.calls.length
+  fixture.config.model = 'another-model'
+  const second = await run(fixture.service)
+  assert.equal(second.status, 'completed')
+  assert.equal(second.requests, 0)
+  assert.equal(second.classificationCached, 1)
+  assert.equal(fixture.calls.length, boundary)
+  const [secondResult] = await fixture.service.getResults({ task: 'dedupe' })
+  assert.equal(secondResult.fromCache, true)
+
+  const restoredCache = await AuditCache.open(fixture.auditStorePath)
+  assert.ok(await restoredCache.getAiResult(canonicalKey))
+  await restoredCache.close()
 })
 
 test('AI discovery migrates legacy model-bound single-book cache entries', async t => {
@@ -890,29 +943,40 @@ test('AI dedupe advice is bound to report, evidence revision, metadata, and curr
   assert.equal(await isStale(), true)
 })
 
-test('AI cache separates service types and selected ChatGPT models while preserving the API model', async t => {
+test('AI relation cache reuses conclusions across providers, models, response modes, and reasoning while preserving the API model', async t => {
   const fixture = await fixtureFor(t, { count: 2, config: {
     chatgptJsonModel: 'json-model', chatgptAccountModel: 'account-model'
   } })
-  assert.equal((await run(fixture.service)).requests, 1)
-  assert.equal((await run(fixture.service)).cached, 1)
+  const first = await run(fixture.service)
+  assert.equal(first.requests, 1)
+  assert.equal(first.cached, 0)
+  assert.equal(fixture.calls.length, 1)
+
+  const assertCached = async message => {
+    const boundary = fixture.calls.length
+    const state = await run(fixture.service)
+    assert.equal(state.requests, 0, message)
+    assert.equal(state.cached, 1, message)
+    assert.equal(fixture.calls.length, boundary, message)
+  }
+
+  fixture.config.responseMode = 'json_object'
+  await assertCached('Changing response mode reuses the relation conclusion')
+  fixture.config.compatibleReasoningProtocol = 'responses'
+  await assertCached('Changing compatible reasoning protocol reuses the relation conclusion')
   fixture.config.provider = 'chatgpt-json'
-  assert.equal((await run(fixture.service)).requests, 1, 'A different transport does not reuse compatible-API results')
-  assert.equal((await run(fixture.service)).cached, 1)
+  await assertCached('Changing provider reuses the relation conclusion')
   fixture.config.chatgptJsonModel = 'another-json-model'
-  assert.equal((await run(fixture.service)).requests, 1, 'The selected JSON model participates in the cache profile')
+  await assertCached('Changing the selected JSON model reuses the relation conclusion')
   fixture.config.chatgptJsonReasoningEffort = 'max'
-  assert.equal((await run(fixture.service)).requests, 1, 'Changing reasoning effort requests a fresh analysis')
-  assert.equal((await run(fixture.service)).cached, 1)
+  await assertCached('Changing JSON reasoning effort reuses the relation conclusion')
   fixture.config.chatgptJsonReasoningEffort = 'medium'
-  assert.equal((await run(fixture.service)).cached, 1, 'Returning to the original effort reuses its matching result')
+  await assertCached('Returning to the original JSON reasoning effort reuses the relation conclusion')
   fixture.config.provider = 'chatgpt-account'
-  assert.equal((await run(fixture.service)).requests, 1)
+  await assertCached('Changing to the account provider reuses the relation conclusion')
   fixture.config.chatgptAccountModel = 'another-account-model'
-  assert.equal((await run(fixture.service)).requests, 1, 'The selected account model participates in the cache profile')
+  await assertCached('Changing the selected account model reuses the relation conclusion')
   assert.equal(fixture.config.model, 'test-model', 'Resolving ChatGPT must preserve the saved compatible-API model')
-  fixture.config.provider = 'compatible'
-  assert.equal((await run(fixture.service)).cached, 1, 'Returning to the original API reuses its matching result')
 })
 
 test('AI analysis captures its selected provider and models for the entire run', async t => {
