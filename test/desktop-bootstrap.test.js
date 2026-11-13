@@ -353,6 +353,15 @@ test('automatic format upgrade has a dedicated progress window before the main w
   assert.ok(rendererSource.includes('正在检查数据格式'))
 })
 
+test('format upgrade window becomes closable before bootstrap waits for its closed event', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'index.js'), 'utf8')
+  const start = source.indexOf('const closeFormatWindow = async () => {')
+  const end = source.indexOf('  const reportBootstrapProgress', start)
+  const closeBlock = source.slice(start, end)
+  assert.ok(closeBlock.indexOf('formatWindow.setClosable(true)') >= 0)
+  assert.ok(closeBlock.indexOf('formatWindow.setClosable(true)') < closeBlock.indexOf('formatWindow.close()'))
+})
+
 test('explicit migration relocates canonical data without rewriting the source database', async t => {
   const f = fixture(t), sourceDir = path.join(f.root, 'source'), targetDir = path.join(f.root, 'target')
   fs.mkdirSync(sourceDir)

@@ -31,6 +31,7 @@ const initializeDesktop = async () => {
     if (!formatWindow || formatWindow.isDestroyed()) return
     await new Promise(resolve => {
       formatWindow.once('closed', resolve)
+      formatWindow.setClosable(true)
       formatWindow.close()
       if (formatWindow.isDestroyed()) resolve()
     })
