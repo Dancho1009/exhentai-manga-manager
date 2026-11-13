@@ -13,8 +13,6 @@
     "build": "vite build",
     "test:audit": "node --test test/*.test.js",
     "preview": "vite preview",
-    "web": "node server/index.js",
-    "web:start": "node server/index.js",
     "start": "chcp 65001 && electron .",
     "pack": "electron-builder --dir",
     "dist": "auto-changelog && vite build && electron-builder",
@@ -23,10 +21,7 @@
     "release": "node scripts/release.cjs all",
     "release:docker": "node scripts/release.cjs docker",
     "release:desktop": "node scripts/release.cjs desktop",
-    "test:browser": "node scripts/browser-smoke.cjs",
-    "data:migrate": "node scripts/migrate-data.cjs",
-    "data:migrate:desktop": "node scripts/migrate-desktop-store.cjs",
-    "data:migrate:paths": "node scripts/migrate-library-paths.cjs"
+    "test:browser": "node scripts/browser-smoke.cjs"
   },
   "build": {
     "appId": "electron.e-hentai.tagger",
@@ -47,9 +42,7 @@
       "preload.js",
       "audit-preload.js",
       "ai-inspector-preload.js",
-      "book-detail-preload.js",
-      "scripts/migrate-desktop-store.cjs",
-      "scripts/migrate-data.cjs"
+      "book-detail-preload.js"
     ],
     "extraResources": [
       {

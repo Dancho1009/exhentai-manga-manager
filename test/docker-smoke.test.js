@@ -9,9 +9,21 @@ const { runSmoke } = require('../scripts/docker-smoke.cjs')
 test('Docker starts through the Web format bootstrap and keeps the data mounts', async () => {
   const dockerfile = await fs.readFile(path.join(__dirname, '..', 'Dockerfile'), 'utf8')
   const compose = await fs.readFile(path.join(__dirname, '..', 'docker-compose.yml'), 'utf8')
+  const packageJson = JSON.parse(await fs.readFile(path.join(__dirname, '..', 'package.json'), 'utf8'))
+  const serverSource = await fs.readFile(path.join(__dirname, '..', 'server/index.js'), 'utf8')
   assert.match(dockerfile, /CMD \["node", "scripts\/web-bootstrap\.cjs"\]/)
   assert.match(compose, /- "\.\/data:\/data"/)
   assert.match(compose, /\/volume3\/homes\/Dancho\/备份\/EhViewer:\/volume3\/homes\/Dancho\/备份\/EhViewer/)
+  assert.equal(packageJson.scripts.web, undefined)
+  assert.equal(packageJson.scripts['web:start'], undefined)
+  assert.equal(packageJson.scripts['data:migrate'], undefined)
+  assert.equal(packageJson.scripts['data:migrate:desktop'], undefined)
+  assert.equal(packageJson.scripts['data:migrate:paths'], undefined)
+  assert.doesNotMatch(serverSource, /if \(require\.main === module\)/)
+  for (const filename of ['scripts/migrate-data.cjs', 'scripts/migrate-desktop-store.cjs', 'scripts/migrate-library-paths.cjs']) {
+    await assert.rejects(fs.access(path.join(__dirname, '..', filename)), { code: 'ENOENT' })
+    assert.equal(packageJson.build.files.includes(filename), false)
+  }
 })
 
 test('Docker smoke probe verifies health, authenticated HTTP, and initial SSE state', async t => {

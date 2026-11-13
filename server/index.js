@@ -419,16 +419,4 @@ const createServer = (options = {}) => {
   return { app, runtime, close, assetUrl, present }
 }
 
-if (require.main === module) {
-  const port = Number(process.env.PORT || 8080)
-  const host = process.env.HOST || (process.env.WEB_AUTH_TOKEN ? '0.0.0.0' : '127.0.0.1')
-  const { app, runtime, close } = createServer()
-  const server = app.listen(port, host, () => console.log(`Web server listening at http://${host}:${port}`))
-  runtime.ready.catch(error => { console.error('Web runtime initialization failed:', error.message); server.close(); process.exitCode = 1 })
-  for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => {
-    server.close()
-    close().catch(error => { console.error(error.message); process.exitCode = 1 })
-  })
-}
-
 module.exports = { createServer, createWebRuntime }
