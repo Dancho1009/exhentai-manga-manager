@@ -97,6 +97,7 @@ const desktopImport = async t => {
     ipcMain: { handle: (name, handler) => handlers.set(name, handler) },
     mainWindow, safeSend, isWindowAvailable: value => value && !value.isDestroyed(),
     sendMessageToWebContents: value => messages.push({ channel: 'message', value }),
+    normalRelaunchArgs: argv => argv,
     bookDetailService: { invalidateTagCatalog: () => lifecycle.push('invalidate') },
     notifyLibraryChanged: () => lifecycle.push('library.changed'),
     dialog: picker,
@@ -108,7 +109,7 @@ const desktopImport = async t => {
         exits.push({ code, tasks: registry.snapshot().tasks, log: fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8') : '' })
       }
     },
-    console: { log: () => {} }, wait: ms => new Promise(resolve => setTimeout(resolve, ms))
+    console: { log: () => {} }, process: { argv: [] }, wait: ms => new Promise(resolve => setTimeout(resolve, ms))
   }, { filename: indexPath })
   t.after(async () => {
     for (const worker of workers) worker.emit('message', { type: 'error', error: 'Fixture cleanup' })

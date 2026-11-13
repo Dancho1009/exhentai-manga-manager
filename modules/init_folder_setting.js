@@ -4,26 +4,11 @@ const path = require('path')
 const { getRootPath } = require('./utils.js')
 
 
-let STORE_PATH = app.getPath('userData')
-if (!fs.existsSync(STORE_PATH)) {
-  fs.mkdirSync(STORE_PATH)
-}
-const rootPath = getRootPath()
-let isPortable = false
-try {
-  const dataPath = path.join(rootPath, 'data')
-  fs.accessSync(dataPath)
-  STORE_PATH = dataPath
-  isPortable = true
-} catch {
-  try {
-    fs.accessSync(path.join(rootPath, 'portable'))
-    STORE_PATH = rootPath
-    isPortable = true
-  } catch {
-    STORE_PATH = app.getPath('userData')
-  }
-}
+const { resolveDesktopDataDir } = require('./runtime/desktop_bootstrap.js')
+const bootstrap = resolveDesktopDataDir({ profileDir: app.getPath('userData'), rootDir: getRootPath() })
+if (bootstrap.migration) throw new Error('DESKTOP_DATA_MIGRATION_REQUIRED')
+const STORE_PATH = bootstrap.dataDir
+const isPortable = STORE_PATH === path.join(getRootPath(), 'data')
 
 const TEMP_PATH = path.join(STORE_PATH, 'tmp')
 const COVER_PATH = path.join(STORE_PATH, 'cover')

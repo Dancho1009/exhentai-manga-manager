@@ -5,6 +5,81 @@ if (!app.requestSingleInstanceLock()) {
   return
 }
 
+// Resolve the fixed profile pointer and finish any in-place format upgrade
+// before importing a business service.
+const { CURRENT_FORMAT_VERSION, resolveDesktopBootstrap, resolveDesktopDataDir, ensureDesktopStoreReady, requestedCleanupDir, normalRelaunchArgs } = require('./modules/runtime/desktop_bootstrap.js')
+const { getRootPath: bootstrapRootPath } = require('./modules/utils.js')
+const appReadyPromise = app.whenReady()
+let pendingSecondInstance = false
+let pendingActivate = false
+const earlySecondInstance = () => { pendingSecondInstance = true }
+const earlyActivate = () => { pendingActivate = true }
+app.on('second-instance', earlySecondInstance)
+app.on('activate', earlyActivate)
+let resolveReadySetting, rejectReadySetting
+const readySetting = new Promise((resolve, reject) => { resolveReadySetting = resolve; rejectReadySetting = reject })
+let desktopCleanupDir = null
+let desktopCleanupPromptShown = false
+appReadyPromise.then(async () => {
+  const startupSetting = await readySetting.catch(() => null)
+  if (!startupSetting?.proxy) return
+  await session.defaultSession.setProxy({ mode: 'fixed_servers', proxyRules: startupSetting.proxy })
+})
+const initializeDesktop = async () => {
+  let formatWindow = null
+  const closeFormatWindow = async () => {
+    if (!formatWindow || formatWindow.isDestroyed()) return
+    await new Promise(resolve => {
+      formatWindow.once('closed', resolve)
+      formatWindow.close()
+      if (formatWindow.isDestroyed()) resolve()
+    })
+    formatWindow = null
+  }
+  const reportBootstrapProgress = event => {
+    if (['copy', 'convert'].includes(event.phase) && event.completed !== event.total && event.completed % 100 !== 0) return
+    const detail = event.message || `${event.completed || 0}/${event.total || 0}`
+    console.log(`[desktop-bootstrap] ${event.phase}: ${detail}`)
+    if (formatWindow && !formatWindow.isDestroyed()) {
+      formatWindow.webContents.send('data-migration:progress', event)
+      formatWindow.setProgressBar(event.phase === 'copy' && event.bytesTotal ? event.bytesCompleted / event.bytesTotal : event.total ? event.completed / event.total : 2)
+    }
+  }
+  let desktopBootstrap, selectedBootstrap
+  try {
+    const profileDir = app.getPath('userData')
+    const rootDir = bootstrapRootPath()
+    selectedBootstrap = resolveDesktopDataDir({ profileDir, rootDir })
+    if (!selectedBootstrap.migration && selectedBootstrap.formatVersion !== CURRENT_FORMAT_VERSION && selectedBootstrap.formatVersion <= CURRENT_FORMAT_VERSION) {
+      await appReadyPromise
+      const { createFormatUpgradeWindow } = require('./modules/runtime/desktop_migration.js')
+      formatWindow = await createFormatUpgradeWindow(BrowserWindow)
+      formatWindow.setProgressBar(2)
+    }
+    desktopBootstrap = await resolveDesktopBootstrap({ profileDir, rootDir, selectedBootstrap, onProgress: reportBootstrapProgress })
+    if (!desktopBootstrap.migration) await ensureDesktopStoreReady(desktopBootstrap, reportBootstrapProgress)
+  } catch (error) {
+    if (formatWindow && !formatWindow.isDestroyed()) {
+      reportBootstrapProgress({ phase: 'failure', completed: 0, total: 0, bytesCompleted: 0, bytesTotal: 0, message: error.message })
+      await closeFormatWindow()
+    }
+    const { handleBootstrapFailure } = require('./modules/runtime/desktop_migration.js')
+    rejectReadySetting(error)
+    await handleBootstrapFailure({ app, dialog, error, profileDir: app.getPath('userData') })
+    return
+  }
+  if (desktopBootstrap.migration) {
+    const { runDesktopMigration } = require('./modules/runtime/desktop_migration.js')
+    rejectReadySetting(new Error('DESKTOP_DATA_MIGRATION_REQUIRED'))
+    await appReadyPromise
+    await runDesktopMigration({ app, BrowserWindow, ipcMain, dialog, bootstrap: desktopBootstrap })
+    return
+  }
+  await closeFormatWindow()
+  desktopCleanupDir = requestedCleanupDir(process.argv.slice(1))
+  desktopCleanupPromptShown = false
+  const { promptDesktopCleanup } = require('./modules/runtime/desktop_migration.js')
+
 // Keep this origin stable: reading progress and UI preferences live in localStorage.
 const DEV_SERVER_URL = 'http://localhost:15374'
 
@@ -23,7 +98,7 @@ const { open } = require('sqlite')
 const windowStateKeeper = require('electron-window-state')
 const express = require('express')
 
-const { prepareMangaModel, prepareMetadataModel, ensureMangaPathFields } = require('./modules/database')
+const { prepareMangaModel, prepareMetadataModel } = require('./modules/database')
 const {
   createBookDetailService,
   createBookDetailWindowRegistry,
@@ -89,6 +164,7 @@ const normalizeScanConcurrency = (value) => {
 
 preparePath()
 let setting = prepareSetting()
+resolveReadySetting(setting)
 setting.ai = normalizeAiConfig(setting.ai)
 let settingsWriteQueue = Promise.resolve()
 const persistSetting = () => {
@@ -200,7 +276,7 @@ const databaseReady = (async () => {
     await Manga.sync()
   }
   await Metadata.sync()
-  await ensureMangaPathFields(Manga, { libraryRoot: setting.library, libraryKey: 'default' })
+  Manga.setPathContext?.({ libraryRoot: setting.library, storePath: STORE_PATH, libraryKey: desktopRuntime.libraryKey })
 })()
 
 process
@@ -233,10 +309,6 @@ const revealMainWindow = () => {
   mainWindow.show()
   mainWindow.focus()
 }
-app.on('second-instance', () => {
-  revealMainWindowOnReady = true
-  revealMainWindow()
-})
 let auditWindow
 let aiInspectorWindow
 let aiInspectorSelection = {}
@@ -420,6 +492,10 @@ const createWindow = () => {
       } else {
         win.minimize()
       }
+    }
+    if (!desktopCleanupPromptShown && desktopCleanupDir) {
+      desktopCleanupPromptShown = true
+      void promptDesktopCleanup({ dialog, window: win, cleanupDir: desktopCleanupDir })
     }
   })
   win.on('close', event => {
@@ -649,7 +725,7 @@ const createBookDetailWindow = context => {
 
 app.commandLine.appendSwitch('js-flags', '--max-old-space-size=65536')
 // app.disableHardwareAcceleration()
-app.whenReady().then(async () => {
+appReadyPromise.then(async () => {
   await auditWorkspaceManager.initialize()
   await aiReviewService.initialize()
   await clearFolder(VIEWER_PATH)
@@ -657,21 +733,13 @@ app.whenReady().then(async () => {
   const primaryDisplay = screen.getPrimaryDisplay()
   screenWidth = Math.floor(primaryDisplay.workAreaSize.width * primaryDisplay.scaleFactor)
   mainWindow = createWindow()
+  if (pendingActivate && mainWindow && !mainWindow.isDestroyed()) revealMainWindow()
 })
+app.removeListener('activate', earlyActivate)
 app.on('activate', () => {
   if (!mainWindow || mainWindow.isDestroyed()) {
     mainWindow = createWindow()
   }
-})
-
-app.on('ready', async () => {
-  if (setting.proxy) {
-    await session.defaultSession.setProxy({
-      mode: 'fixed_servers',
-      proxyRules: setting.proxy
-    })
-  }
-  // session.defaultSession.loadExtension(path.join(__dirname, './devtools'))
 })
 
 app.on('window-all-closed', () => {
@@ -679,6 +747,13 @@ app.on('window-all-closed', () => {
     app.quit()
   }
 })
+
+app.removeListener('second-instance', earlySecondInstance)
+app.on('second-instance', () => {
+  revealMainWindowOnReady = true
+  revealMainWindow()
+})
+if (pendingSecondInstance) revealMainWindowOnReady = true
 
 app.on('before-quit', event => {
   aiOAuth.dispose()
@@ -2017,7 +2092,7 @@ ipcMain.handle('import-database', async (event, arg) => {
         taskRegistry.finish(operationId, { status })
       }
       await appLogger.close()
-      app.relaunch()
+      app.relaunch({ args: normalRelaunchArgs(process.argv.slice(1)) })
       app.exit(0)
     } else {
       sendMessageToWebContents('Import failed because the source folder is empty')
@@ -2652,4 +2727,13 @@ const enableLANBrowsing = () => {
 
 ipcMain.handle('enable-LAN-browsing', async (event, arg) => {
   enableLANBrowsing()
+})
+
+}
+
+void initializeDesktop().catch(async error => {
+  rejectReadySetting(error)
+  await app.whenReady()
+  dialog.showErrorBox('应用启动失败', error.message)
+  app.quit()
 })

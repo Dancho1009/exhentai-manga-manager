@@ -60,7 +60,7 @@ const supervise = async () => {
       })
     })
     if (scenarios[name].uncaughtException) {
-      const filename = path.join(outputRoot, name, 'profile', 'logs', 'desktop.jsonl')
+      const filename = path.join(outputRoot, name, 'data', 'logs', 'desktop.jsonl')
       const entries = fs.readFileSync(filename, 'utf8').trim().split(/\r?\n/).map(line => JSON.parse(line))
       assert.ok(entries.some(entry => entry.event === 'uncaught_exception' && entry.details?.errorCode === 'STARTUP_SMOKE_UNCAUGHT'), 'Uncaught exception is persisted before process exit')
       results.push({ success: true, scenario: name, uncaughtExceptionPersisted: true })
@@ -87,16 +87,19 @@ const runScenario = async () => {
   app.setPath('userData', profile)
   app.setPath('sessionData', path.join(profile, 'browser-session'))
   require('../modules/utils.js').getRootPath = () => projectRoot
+  const dataDir = path.join(scenarioRoot, 'data')
+  fs.mkdirSync(dataDir)
+  require('../modules/runtime/desktop_bootstrap.js').writeRuntimePointer(profile, dataDir)
   const { prepareSetting, STORE_PATH } = require('../modules/init_folder_setting.js')
-  assert.equal(STORE_PATH, profile)
-  const library = path.join(profile, 'Library')
+  assert.equal(STORE_PATH, dataDir)
+  const library = path.join(dataDir, 'Library')
   fs.mkdirSync(library)
-  const setting = { ...prepareSetting(), library, metadataPath: profile, language: scenario.language, theme: scenario.theme,
+  const setting = { ...prepareSetting(), library, metadataPath: dataDir, language: scenario.language, theme: scenario.theme,
     loadOnStart: false, autoCheckUpdates: false, enabledLANBrowsing: false, proxy: '', startOnLogin: false,
     minimizeOnStart: Boolean(scenario.minimizeOnStart), minimizeToTray: Boolean(scenario.minimizeToTray), closeToTray: Boolean(scenario.closeToTray) }
-  fs.writeFileSync(path.join(profile, 'setting.json'), JSON.stringify(setting, null, 2))
-  fs.writeFileSync(path.join(profile, 'collectionList.json'), '[]')
-  fs.writeFileSync(path.join(profile, '.startup-smoke-fixture'), 'Isolated startup test; no user library data.')
+  fs.writeFileSync(path.join(dataDir, 'setting.json'), JSON.stringify(setting, null, 2))
+  fs.writeFileSync(path.join(dataDir, 'collectionList.json'), '[]')
+  fs.writeFileSync(path.join(dataDir, '.startup-smoke-fixture'), 'Isolated startup test; no user library data.')
 
   const actions = [], requests = [], unexpectedRequests = [], screenshots = []
   let main, server, moduleMode = 'hold', heldModule, readyCount = 0, trayCount = 0
@@ -245,7 +248,7 @@ const runScenario = async () => {
     await waitUntil(() => readyCount > 0, 'ready-to-show emitted')
     const returnedSetting = await evaluate('window.appApi.loadSetting()')
     assert.equal(returnedSetting.library, library, 'Production IPC reads only the fixture profile')
-    assert.equal(returnedSetting.metadataPath, profile)
+    assert.equal(returnedSetting.metadataPath, dataDir)
     assert.deepEqual(fs.readdirSync(library), [], 'Fixture library stays empty')
     if (scenario.minimizeOnStart) {
       assert.equal(actions.filter(action => action.name === 'show').length, 0, 'Minimized startup never shows early')
