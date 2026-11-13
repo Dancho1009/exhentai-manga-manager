@@ -19,6 +19,8 @@ const createDesktopRendererIpc = api => {
       case 'runtime:get-state': return api.getRuntimeState(...args)
       case 'runtime:get-logs': return api.getRuntimeLogs(...args)
       case 'runtime:cancel-task': return api.cancelRuntimeTask(...args)
+      case 'runtime:get-data-directory': return api.getDataDirectory(...args)
+      case 'runtime:migrate-data-directory': return api.migrateDataDirectory(value)
       case 'load-book-list': return api.library.load(value)
       case 'load-collection-list': return api.library.getCollections(...args)
       case 'save-collection-list': return api.library.saveCollections(value)

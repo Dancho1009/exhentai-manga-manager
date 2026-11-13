@@ -151,6 +151,8 @@ export const createDesktopRuntime = (source = globalThis.window?.appApi || globa
     getRuntimeState: typeof api.getRuntimeState === 'function' ? api.getRuntimeState.bind(api) : createIpcMethod(ipc, 'getRuntimeState', 'runtime:get-state'),
     getRuntimeLogs: typeof api.getRuntimeLogs === 'function' ? api.getRuntimeLogs.bind(api) : createIpcMethod(ipc, 'getRuntimeLogs', 'runtime:get-logs'),
     cancelRuntimeTask: bindMethod(api, 'cancelRuntimeTask'),
+    getDataDirectory: createSourceMethod(api, ipc, 'getDataDirectory', 'runtime:get-data-directory'),
+    migrateDataDirectory: createSourceMethod(api, ipc, 'migrateDataDirectory', 'runtime:migrate-data-directory'),
     onRuntimeState: typeof api.onRuntimeState === 'function' ? api.onRuntimeState : createIpcListener(ipc, 'runtime:state'),
     onRuntimeLog: typeof api.onRuntimeLog === 'function' ? api.onRuntimeLog : createIpcListener(ipc, 'runtime:log'),
     library: createDesktopLibrary(api, ipc),

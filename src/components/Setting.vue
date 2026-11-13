@@ -10,6 +10,14 @@
     <el-tabs v-model="activeSettingPanel" class="setting-tabs">
       <el-tab-pane :label="$t('m.general')" name="general">
         <el-row :gutter="8">
+          <el-col v-if="runtimeApi.runtime === 'desktop'" :span="24">
+            <div class="setting-line">
+              <el-input :model-value="dataDirectory" readonly>
+                <template #prepend><span class="setting-label">{{$t('m.dataDirectory')}}</span></template>
+                <template #append><el-button :loading="migratingDataDirectory" @click="selectDataDirectory">{{$t('m.migrateDataDirectory')}}</el-button></template>
+              </el-input>
+            </div>
+          </el-col>
           <el-col :span="24">
             <div class="setting-line">
               <el-input v-model="setting.library" :readonly="runtimeApi.runtime === 'web'">
@@ -601,6 +609,25 @@ const { printMessage, runWithTaskMessage } = appStore
 
 const { t, locale } = useI18n()
 
+const dataDirectory = ref('')
+const migratingDataDirectory = ref(false)
+const selectDataDirectory = async () => {
+  const selected = await runtimeApi.selectFolder(t('m.dataDirectory'))
+  if (!selected) return
+  const confirmed = await ElMessageBox.confirm(t('m.migrateDataDirectoryConfirm'), t('m.migrateDataDirectory'), {
+    confirmButtonText: t('m.migrateDataDirectory'), cancelButtonText: t('c.cancel'), type: 'warning'
+  }).then(() => true, () => false)
+  if (!confirmed) return
+  migratingDataDirectory.value = true
+  try {
+    await saveSettingNow()
+    await runtimeApi.migrateDataDirectory(selected)
+  } catch (error) {
+    migratingDataDirectory.value = false
+    printMessage('error', error.message)
+  }
+}
+
 const storagePickerVisible = ref(false)
 const storagePickerTarget = ref('')
 const storagePickerPath = ref('/')
@@ -621,6 +648,7 @@ const emit = defineEmits([
 ])
 
 onMounted(() => {
+  if (runtimeApi.runtime === 'desktop') void runtimeApi.getDataDirectory().then(value => { dataDirectory.value = value.dataDir })
   runtimeApi.loadSetting()
     .then(async (res) => {
       setting.value = res

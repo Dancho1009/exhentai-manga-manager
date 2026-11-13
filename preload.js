@@ -86,6 +86,8 @@ contextBridge.exposeInMainWorld('appApi', {
   getReport: call('audit:get-report'),
   getReview: call('audit:get-review'),
   getRuntimeState: call('runtime:get-state'),
+  getDataDirectory: call('runtime:get-data-directory'),
+  migrateDataDirectory: call('runtime:migrate-data-directory'),
   getRuntimeLogs: call('runtime:get-logs'),
   cancelRuntimeTask: call('runtime:cancel-task'),
   getBookPreview: call('audit:get-book-preview'),

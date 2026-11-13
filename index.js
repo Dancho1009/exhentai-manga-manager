@@ -1949,6 +1949,21 @@ ipcMain.handle('load-setting', async (event, arg) => {
   return setting
 })
 
+ipcMain.handle('runtime:get-data-directory', () => ({ dataDir: STORE_PATH }))
+
+ipcMain.handle('runtime:migrate-data-directory', async (_event, targetDir) => {
+  const { assertMigrationIdle, validateMigrationTarget } = require('./modules/runtime/desktop_migration.js')
+  assertMigrationIdle({ taskRegistry, coordinator: libraryTaskCoordinator })
+  const selectedTarget = await validateMigrationTarget(STORE_PATH, targetDir)
+  await settingsWriteQueue
+  assertMigrationIdle({ taskRegistry, coordinator: libraryTaskCoordinator })
+  libraryTaskCoordinator.beginAudit('data-directory-migration')
+  const { normalRelaunchArgs } = require('./modules/runtime/desktop_bootstrap.js')
+  app.relaunch({ args: [...normalRelaunchArgs(process.argv.slice(1)), `--migrate-data-dir=${selectedTarget}`] })
+  app.quit()
+  return { restarting: true, targetDir: selectedTarget }
+})
+
 ipcMain.handle('save-setting', async (event, receiveSetting) => {
   return await libraryTaskCoordinator.runMutation('save-setting', async () => {
   // AI settings have their own save endpoint; a stale general-settings form must not overwrite them.
@@ -1984,6 +1999,7 @@ ipcMain.handle('save-setting', async (event, receiveSetting) => {
     })
   }
   setting = receiveSetting
+  Manga.setPathContext?.({ libraryRoot: setting.library, storePath: STORE_PATH, libraryKey: desktopRuntime.libraryKey })
   bookDetailWindowRegistry.broadcast('book-detail:setting-changed', setting)
   bookDetailWindowRegistry.forEachWindow(win => win.setBackgroundColor(getThemeBackgroundColor(setting.theme)))
   if (tray && !setting.minimizeToTray && !setting.closeToTray) {

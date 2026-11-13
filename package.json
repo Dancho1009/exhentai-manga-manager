@@ -25,6 +25,7 @@
     "release:desktop": "node scripts/release.cjs desktop",
     "test:browser": "node scripts/browser-smoke.cjs",
     "data:migrate": "node scripts/migrate-data.cjs",
+    "data:migrate:desktop": "node scripts/migrate-desktop-store.cjs",
     "data:migrate:paths": "node scripts/migrate-library-paths.cjs"
   },
   "build": {
@@ -46,7 +47,8 @@
       "preload.js",
       "audit-preload.js",
       "ai-inspector-preload.js",
-      "book-detail-preload.js"
+      "book-detail-preload.js",
+      "scripts/migrate-desktop-store.cjs"
     ],
     "extraResources": [
       {
