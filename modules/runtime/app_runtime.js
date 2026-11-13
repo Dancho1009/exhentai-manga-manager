@@ -4,9 +4,24 @@ const path = require('path')
 const RUNTIME_MODES = new Set(['desktop', 'web'])
 const windowsPath = value => /^[a-z]:[\\/]|^\\\\/i.test(value)
 const pathApi = value => windowsPath(value) ? path.win32 : path.posix
+const absolutePath = value => /^[a-z]:|^\\\\|^\//i.test(value)
+
+const validateRelativePath = (relative, errorCode) => {
+  if (typeof relative !== 'string' || relative.includes('\\') || relative.split('/').includes('..') || absolutePath(relative)) {
+    throw new Error(errorCode)
+  }
+  return relative
+}
 
 // Compare using source-platform rules during Windows -> Linux import.
 const relativeLibraryPath = (filename, root) => {
+  const api = pathApi(root)
+  const relative = api.relative(api.normalize(root), api.normalize(filename))
+  if (relative === '..' || relative.startsWith(`..${api.sep}`) || api.isAbsolute(relative)) return null
+  return relative.split(api.sep).join('/')
+}
+
+const relativeStorePath = (filename, root) => {
   const api = pathApi(root)
   const relative = api.relative(api.normalize(root), api.normalize(filename))
   if (relative === '..' || relative.startsWith(`..${api.sep}`) || api.isAbsolute(relative)) return null
@@ -84,9 +99,11 @@ const resolveStoragePath = async (value, { storageRoot, storageRoots } = {}) => 
 }
 
 const resolveLibraryPath = (root, relative) => {
-  if (typeof relative !== 'string' || relative.includes('\\') || relative.split('/').includes('..') || /^[a-z]:|^\//i.test(relative)) {
-    throw new Error('INVALID_LIBRARY_RELATIVE_PATH')
-  }
+  validateRelativePath(relative, 'INVALID_LIBRARY_RELATIVE_PATH')
+  return pathApi(root).join(root, ...relative.split('/'))
+}
+const resolveStorePath = (root, relative) => {
+  validateRelativePath(relative, 'INVALID_STORE_RELATIVE_PATH')
   return pathApi(root).join(root, ...relative.split('/'))
 }
 const resolveBookPath = (libraryRoot, relativePath) => resolveLibraryPath(libraryRoot, relativePath)
@@ -181,4 +198,5 @@ const createAppRuntime = (options = {}) => {
 }
 
 module.exports = { RUNTIME_MODES, createAppRuntime, createRuntime: createAppRuntime, createPathMapper,
-  parsePathMappings, replacePathPrefix, relativeLibraryPath, pathIdentityKey, resolveLibraryPath, resolveBookPath, resolveStoragePath, discoverStorageRoots }
+  parsePathMappings, replacePathPrefix, relativeLibraryPath, relativeStorePath, pathIdentityKey, resolveLibraryPath, resolveStorePath,
+  resolveBookPath, resolveStoragePath, discoverStorageRoots }

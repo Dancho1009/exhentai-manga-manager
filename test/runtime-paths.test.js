@@ -3,8 +3,46 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs/promises')
 const os = require('node:os')
 const path = require('node:path')
-const { pathIdentityKey, resolveStoragePath, discoverStorageRoots } = require('../modules/runtime/app_runtime.js')
+const {
+  pathIdentityKey, relativeStorePath, resolveStorePath, resolveStoragePath, discoverStorageRoots
+} = require('../modules/runtime/app_runtime.js')
 const { ensureMangaPathFields } = require('../modules/database.js')
+
+test('store-relative paths use slash separators for Windows drive roots', () => {
+  const storePath = String.raw`C:\app\data`
+  const absolutePath = String.raw`C:\app\data\cover\nested\abc.webp`
+
+  assert.equal(relativeStorePath(absolutePath, storePath), 'cover/nested/abc.webp')
+  assert.equal(resolveStorePath(storePath, 'cover/nested/abc.webp'), String.raw`C:\app\data\cover\nested\abc.webp`)
+})
+
+test('store-relative paths support UNC roots', () => {
+  const storePath = String.raw`\\server\share\data`
+  const absolutePath = String.raw`\\server\share\data\audit\jobs\state.json`
+
+  assert.equal(relativeStorePath(absolutePath, storePath), 'audit/jobs/state.json')
+  assert.equal(resolveStorePath(storePath, 'audit/jobs/state.json'), String.raw`\\server\share\data\audit\jobs\state.json`)
+})
+
+test('store-relative paths support Linux roots and nested values', () => {
+  const storePath = '/data'
+  const absolutePath = '/data/audit/page-recovery/jobs/recovery-1/state.json'
+
+  assert.equal(relativeStorePath(absolutePath, storePath), 'audit/page-recovery/jobs/recovery-1/state.json')
+  assert.equal(resolveStorePath(storePath, 'audit/page-recovery/jobs/recovery-1/state.json'), absolutePath)
+})
+
+test('store-relative resolver rejects absolute values and parent traversal', () => {
+  const storePath = '/data'
+
+  for (const value of ['/outside/file', String.raw`C:\outside\file`, String.raw`\\server\share\file`]) {
+    assert.throws(() => resolveStorePath(storePath, value), /INVALID_STORE_RELATIVE_PATH/)
+  }
+  for (const value of ['../outside/file', 'audit/../outside/file', String.raw`audit\..\outside\file`]) {
+    assert.throws(() => resolveStorePath(storePath, value), /INVALID_STORE_RELATIVE_PATH/)
+  }
+  assert.equal(relativeStorePath('/outside/file', storePath), null)
+})
 
 test('storage path resolver accepts the storage root and descendants', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'manga-storage-root-'))

@@ -6,7 +6,7 @@ const path = require('node:path')
 const { ValidationError, UniqueConstraintError } = require('sequelize')
 const AdmZip = require('adm-zip')
 const { createLibraryApplication } = require('../modules/library_application.js')
-const { prepareMangaModel, prepareMetadataModel } = require('../modules/database.js')
+const { prepareMangaModel, prepareMetadataModel, ensureMangaPathFields } = require('../modules/database.js')
 const { createTaskRegistry } = require('../modules/task_registry.js')
 const { LibraryTaskCoordinator } = require('../modules/audit/task_coordinator.js')
 const { getBookFilelist } = require('../fileLoader/index.js')
@@ -30,9 +30,10 @@ const addScanZipBook = async (fixture, name, entries = {}, extension = 'zip') =>
 const createScanFixture = async (t, count, scanConcurrency) => {
   const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'emm-scan-batches-'))
   const paths = { libraryPath: path.join(root, 'Library'), storePath: path.join(root, 'store'),
-    tempPath: path.join(root, 'tmp'), coverPath: path.join(root, 'cover'), viewerPath: path.join(root, 'viewer'),
+    tempPath: path.join(root, 'tmp'), coverPath: path.join(root, 'store', 'cover'), viewerPath: path.join(root, 'viewer'),
     sevenZipPath: process.platform === 'win32' ? path.resolve(__dirname, '../resources/extraResources/7z.exe') : '/usr/bin/7zz' }
-  await Promise.all([paths.libraryPath, paths.storePath, paths.tempPath, paths.coverPath]
+  await fs.promises.mkdir(paths.storePath)
+  await Promise.all([paths.libraryPath, paths.tempPath, paths.coverPath]
     .map(directory => fs.promises.mkdir(directory)))
   const Manga = prepareMangaModel(path.join(paths.storePath, 'database.sqlite'))
   const Metadata = prepareMetadataModel(path.join(paths.storePath, 'metadata.sqlite'))
@@ -115,6 +116,60 @@ test('shared library save persists stable path identity and rejects paths outsid
   assert.equal(Object.hasOwn(mangaUpdates[0].values, 'rating'), false)
   assert.deepEqual(metadataUpdates, [{ values: { title: 'Updated' }, options: { where: { sourceKey: 'exhentai:1:token' } } }])
   await assert.rejects(app.saveBook({ id: 'book-1', filepath: '/outside/book.cbz' }), error => error.message === 'LIBRARY_PATH_OUTSIDE_LIBRARY')
+})
+
+test('shared library save stores an absolute cover as a store-relative path', async t => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'emm-canonical-save-'))
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true }))
+  const library = path.join(root, 'Library')
+  const storePath = path.join(root, 'Store')
+  const coverPath = path.join(storePath, 'cover', 'book.webp')
+  const filepath = path.join(library, 'nested', 'book.cbz')
+  const updates = []
+  const row = { id: 'book-1', filepath: path.join(root, 'old-library', 'book.cbz'), relativePath: 'old.cbz', libraryKey: 'fixture' }
+  const Manga = {
+    findByPk: async () => row,
+    update: async (values, options) => updates.push({ values, options })
+  }
+  const runtime = {
+    libraryKey: 'fixture',
+    paths: { libraryPath: library, storePath, tempPath: path.join(root, 'tmp'), coverPath: path.join(storePath, 'cover'), viewerPath: path.join(storePath, 'viewer'), sevenZipPath: path.join(root, 'missing-7z') },
+    capabilities: { canMutateLibrary: true }
+  }
+  const app = createLibraryApplication({ runtime, Manga, getMetadata: () => ({}), getSetting: () => ({ library }),
+    books: { invalidateTagCatalog: () => {}, getEffectiveBookById: async id => ({ ...row, id, filepath, coverPath }) },
+    coordinator: { runMutation: (_name, task) => task() } })
+
+  await app.saveBook({ id: row.id, filepath, coverPath })
+
+  assert.deepEqual(updates[0].values, {
+    filepath,
+    relativePath: 'nested/book.cbz',
+    libraryKey: 'fixture',
+    coverPath: 'cover/book.webp'
+  })
+})
+
+test('Manga reads resolve canonical library identity and store-relative covers at the runtime boundary', async t => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'emm-canonical-read-'))
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true }))
+  const library = path.join(root, 'Library')
+  const storePath = path.join(root, 'Store')
+  const Manga = prepareMangaModel(path.join(storePath, 'database.sqlite'))
+  await fs.promises.mkdir(library, { recursive: true })
+  await fs.promises.mkdir(storePath, { recursive: true })
+  await Manga.sync()
+  await Manga.create({ id: 'book-1', filepath: path.join(root, 'old-library', 'stale.cbz'), relativePath: 'nested/book.cbz', libraryKey: 'fixture', coverPath: 'cover/book.webp' })
+  await ensureMangaPathFields(Manga, { libraryRoot: library, storePath, libraryKey: 'fixture' })
+
+  const book = await Manga.findByPk('book-1', { raw: true })
+  const [persisted] = await Manga.sequelize.query('SELECT filepath, relativePath, libraryKey, coverPath FROM Mangas WHERE id = \'book-1\'')
+  assert.equal(book.filepath, path.join(library, 'nested', 'book.cbz'))
+  assert.equal(book.coverPath, path.join(storePath, 'cover', 'book.webp'))
+  assert.deepEqual(persisted[0], {
+    filepath: path.join(library, 'nested', 'book.cbz'), relativePath: 'nested/book.cbz', libraryKey: 'fixture', coverPath: 'cover/book.webp'
+  })
+  await Manga.sequelize.close()
 })
 
 test('ordinary save treats rating omission, null, and zero as explicit Manga patches', async () => {
@@ -217,7 +272,7 @@ test('reset patch clears only current metadata association and URL', async () =>
 test('shared delete operation keeps desktop trash policy at the adapter boundary', async () => {
   const library = path.join(process.cwd(), 'fixture-library')
   const filepath = path.join(library, 'book.cbz')
-  const rows = [{ id: 'book-1', hash: 'hash-1', filepath }]
+  const rows = [{ id: 'book-1', hash: 'hash-1', filepath: path.join(library, 'stale.cbz'), relativePath: 'book.cbz', libraryKey: 'fixture' }]
   const removed = []
   const destroyed = []
   const savedCollections = []
@@ -238,7 +293,7 @@ test('shared delete operation keeps desktop trash policy at the adapter boundary
   const result = await app.operation('delete-local-book', [filepath])
   assert.deepEqual(result, { success: true, bookIds: ['book-1'] })
   assert.deepEqual(removed, [filepath])
-  assert.deepEqual(destroyed, [{ where: { filepath } }])
+  assert.deepEqual(destroyed, [{ where: { id: 'book-1' } }])
   assert.deepEqual(savedCollections, [[{ name: 'Saved', list: ['keep'] }]])
 })
 
@@ -314,6 +369,38 @@ test('library scan skips per-file stat in quick mode and keeps it in deep mode',
   const deepResult = await app.load({ scan: true, mode: 'deep' })
   assert.equal(fileStatCalls, 1)
   assert.equal(deepResult[0].id, 'book-1')
+})
+
+test('library scan derives canonical identity from a discovered filepath before cover generation', async t => {
+  const fixture = await createScanFixture(t, 0, 1)
+  await addScanBook(fixture, 'discovered-book')
+
+  const books = await fixture.app.load({ scan: true, mode: 'deep' })
+
+  assert.equal(books.length, 1)
+  assert.equal(books[0].relativePath, 'discovered-book')
+  assert.equal(books[0].libraryKey, 'fixture')
+  await fs.promises.access(books[0].coverPath)
+})
+
+test('registered book repair resolves its canonical path despite a stale physical filepath', async t => {
+  const fixture = await createScanFixture(t, 1, 1)
+  const [book] = await fixture.app.load({ scan: true, mode: 'deep' })
+  await fixture.Manga.sequelize.query('UPDATE Mangas SET filepath = :filepath WHERE id = :id', {
+    replacements: { filepath: path.join(fixture.root, 'old-library', 'missing-book'), id: book.id }
+  })
+
+  const repaired = await fixture.app.patchBook({ bookId: book.id })
+
+  assert.equal(repaired.filepath, path.join(fixture.paths.libraryPath, 'book-000'))
+  assert.equal(repaired.relativePath, 'book-000')
+  assert.equal(repaired.libraryKey, 'fixture')
+  await fs.promises.access(repaired.coverPath)
+  const [persisted] = await fixture.Manga.sequelize.query('SELECT coverPath FROM Mangas WHERE id = :id', {
+    replacements: { id: book.id }
+  })
+  assert.equal(path.isAbsolute(persisted[0].coverPath), false)
+  assert.ok(persisted[0].coverPath.startsWith('cover/'))
 })
 
 test('read count broadcasts an updated book instead of a deletion-shaped partial event', async () => {
@@ -709,7 +796,8 @@ test('scan batches roll back callback errors and report only earlier committed r
   for (const failedRound of [1, 2]) {
     await t.test(`round ${failedRound} callback fails`, async t => {
       const fixture = await createScanFixture(t, 6, 2)
-      await fixture.Manga.create({ id: 'stale', filepath: path.join(fixture.paths.libraryPath, 'missing-book'), type: 'folder' })
+      await fixture.Manga.create({ id: 'stale', filepath: path.join(fixture.paths.libraryPath, 'missing-book'),
+        relativePath: 'missing-book', libraryKey: 'fixture', type: 'folder' })
       fixture.collections[0].list.push('stale')
       fixture.sql.length = 0
       fixture.writes.length = 0
@@ -764,7 +852,8 @@ test('scan batches roll back callback errors and report only earlier committed r
 
 test('scan batches expose queryInterface COMMIT failure and the actual SQLite dependency cleanup', async t => {
   const fixture = await createScanFixture(t, 6, 2)
-  await fixture.Manga.create({ id: 'stale', filepath: path.join(fixture.paths.libraryPath, 'missing-book'), type: 'folder' })
+  await fixture.Manga.create({ id: 'stale', filepath: path.join(fixture.paths.libraryPath, 'missing-book'),
+    relativePath: 'missing-book', libraryKey: 'fixture', type: 'folder' })
   fixture.collections[0].list.push('stale')
   fixture.sql.length = 0
   fixture.writes.length = 0

@@ -1,5 +1,9 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
+const fs = require('fs')
+const os = require('os')
+const path = require('path')
+const { prepareMangaModel, prepareMetadataModel } = require('../modules/database.js')
 
 const {
   MAX_NAVIGATION_ITEMS,
@@ -158,6 +162,75 @@ test('book detail service resolves same hash and different source keys independe
     ['a', 'Ex title', 4], ['b', 'E title', 3], ['c', 'Ex title', 4]
   ])
   assert.equal((await service.getEffectiveBookById('b')).title, 'E title')
+})
+
+test('single book detail resolves canonical SQLite paths and preserves persisted relative covers', async t => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'emm-detail-canonical-paths-'))
+  const library = path.join(root, 'Library')
+  const storePath = path.join(root, 'Store')
+  await fs.promises.mkdir(storePath)
+  const Manga = prepareMangaModel(path.join(storePath, 'database.sqlite'))
+  const Metadata = prepareMetadataModel(path.join(storePath, 'metadata.sqlite'))
+  t.after(async () => {
+    await Promise.all([Manga.sequelize.close(), Metadata.sequelize.close()])
+    await fs.promises.rm(root, { recursive: true, force: true })
+  })
+  await Promise.all([Manga.sync(), Metadata.sync()])
+  const staleFilepath = path.join(root, 'old-library', 'stale.cbz')
+  await Manga.create({
+    id: 'book-1',
+    filepath: staleFilepath,
+    relativePath: 'nested/book.cbz',
+    libraryKey: 'fixture',
+    coverPath: 'cover/book.webp'
+  })
+  Manga.setPathContext({ libraryRoot: library, storePath, libraryKey: 'fixture' })
+  const service = createBookDetailService({ Manga, getMetadata: () => Metadata })
+
+  const detail = await service.getEffectiveBookById('book-1')
+  const [listed] = await service.getEffectiveBooks()
+
+  assert.equal(detail.filepath, path.join(library, 'nested', 'book.cbz'))
+  assert.equal(detail.coverPath, path.join(storePath, 'cover', 'book.webp'))
+  assert.equal(detail.relativePath, 'nested/book.cbz')
+  assert.equal(detail.libraryKey, 'fixture')
+  assert.equal(listed.filepath, detail.filepath)
+  assert.equal(listed.coverPath, detail.coverPath)
+  const [persisted] = await Manga.sequelize.query('SELECT filepath, relativePath, libraryKey, coverPath FROM Mangas WHERE id = \'book-1\'')
+  assert.deepEqual(persisted[0], {
+    filepath: staleFilepath,
+    relativePath: 'nested/book.cbz',
+    libraryKey: 'fixture',
+    coverPath: 'cover/book.webp'
+  })
+})
+
+test('single book detail rejects invalid canonical SQLite references instead of returning a stale filepath', async t => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'emm-detail-invalid-reference-'))
+  const Manga = prepareMangaModel(path.join(root, 'database.sqlite'))
+  t.after(async () => {
+    await Manga.sequelize.close()
+    await fs.promises.rm(root, { recursive: true, force: true })
+  })
+  await Manga.sync()
+  const staleFilepath = path.join(root, 'old-library', 'stale.cbz')
+  const cases = [
+    { id: 'missing-relative', relativePath: null, libraryKey: 'fixture', error: /INVALID_LIBRARY_RELATIVE_PATH/ },
+    { id: 'wrong-library', relativePath: 'nested/book.cbz', libraryKey: 'other', error: /INVALID_LIBRARY_BOOK_REFERENCE/ }
+  ]
+  await Manga.bulkCreate(cases.map(({ error, ...reference }) => ({ ...reference, filepath: staleFilepath })))
+  const offlineRows = await Manga.findAll({ raw: true })
+  assert.equal(offlineRows.length, 2)
+  assert.equal(offlineRows.every(row => row.filepath === staleFilepath), true)
+  Manga.setPathContext({ libraryRoot: path.join(root, 'Library'), libraryKey: 'fixture' })
+  const service = createBookDetailService({ Manga, getMetadata: () => null })
+
+  for (const reference of cases) {
+    await t.test(reference.id, async () => {
+      await assert.rejects(service.getEffectiveBookById(reference.id), reference.error)
+      await assert.rejects(Manga.findByPk(reference.id), reference.error)
+    })
+  }
 })
 
 test('effective reads do not select Manga or Metadata legacy source columns', async () => {

@@ -12,7 +12,7 @@ const { findSameFile } = require('../fileLoader/folder.js')
 const { createBookDetailService } = require('./book_detail.js')
 const { extractNhentaiId } = require('./nhentai.js')
 const { atomicWriteJson, extractMetadataSourceKey } = require('./audit/utils.js')
-const { pathIdentityKey, relativeLibraryPath } = require('./runtime/app_runtime.js')
+const { pathIdentityKey, relativeLibraryPath, relativeStorePath, resolveLibraryPath, resolveStorePath } = require('./runtime/app_runtime.js')
 
 const concurrency = value => Math.max(1, Number.parseInt(value, 10) || 1)
 const LOCAL_PATCH_FIELDS = new Set(['filepath', 'relativePath', 'libraryKey', 'type', 'pageCount', 'bundleSize', 'mtime', 'coverPath', 'coverHash', 'status', 'date', 'rating', 'mark', 'hiddenBook', 'readCount', 'exist'])
@@ -41,6 +41,15 @@ const createLibraryApplication = ({ runtime, Manga, getMetadata, getSetting, get
   const persistCollections = saveCollections || (async value => atomicWriteJson(path.join(paths.storePath, 'collectionList.json'), value))
   const books = providedBooks || createBookDetailService({ Manga, getMetadata })
   const readerSessions = new Map()
+  const storeRelativePath = value => {
+    const relative = relativeStorePath(value, paths.storePath)
+    if (relative !== null) return relative
+    return relativeStorePath(resolveStorePath(paths.storePath, value), paths.storePath)
+  }
+  const setPathContext = () => Manga.setPathContext?.({
+    libraryRoot: getSetting().library || paths.libraryPath, storePath: paths.storePath, libraryKey: runtime.libraryKey || 'default'
+  })
+  setPathContext()
   const pathFields = filepath => {
     if (typeof filepath !== 'string' || !filepath) return {}
     const localPath = runtime.toLocalPath ? runtime.toLocalPath(filepath) : filepath
@@ -55,8 +64,11 @@ const createLibraryApplication = ({ runtime, Manga, getMetadata, getSetting, get
   const readCover = async book => {
     const tempPath = await fs.promises.mkdtemp(path.join(paths.tempPath, 'cover-'))
     try {
-      const result = await geneCover(book.filepath, book.type || 'archive', { tempPath, coverPath: paths.coverPath, sevenZipPath: paths.sevenZipPath })
-      return { hash: result.targetHash, coverPath: result.coverPath, pageCount: result.pageCount,
+      const libraryRoot = getSetting().library || paths.libraryPath
+      if (book.libraryKey !== (runtime.libraryKey || 'default')) throw new Error('INVALID_LIBRARY_BOOK_REFERENCE')
+      const filepath = resolveLibraryPath(libraryRoot, book.relativePath)
+      const result = await geneCover(filepath, book.type || 'archive', { tempPath, coverPath: paths.coverPath, sevenZipPath: paths.sevenZipPath })
+      return { hash: result.targetHash, coverPath: storeRelativePath(result.coverPath), pageCount: result.pageCount,
         bundleSize: result.bundleSize, mtime: result.mtime.toJSON(), coverHash: result.coverHash }
     } finally {
       await fs.promises.rm(tempPath, { recursive: true, force: true })
@@ -71,11 +83,13 @@ const createLibraryApplication = ({ runtime, Manga, getMetadata, getSetting, get
   }
   const saveBook = async patch => {
     assertWritable()
+    setPathContext()
     if (!patch?.id) throw new Error('INVALID_BOOK_ID')
     const previous = await Manga.findByPk(patch.id, { attributes: MANGA_SCAN_ATTRIBUTES, raw: true })
     if (!previous) throw new Error('BOOK_NOT_FOUND')
     const mangaValues = pickPatch(patch, LOCAL_PATCH_FIELDS)
     if (Object.hasOwn(patch, 'filepath')) Object.assign(mangaValues, pathFields(patch.filepath))
+    if (Object.hasOwn(patch, 'coverPath')) mangaValues.coverPath = patch.coverPath ? storeRelativePath(patch.coverPath) : patch.coverPath
     const metadataValues = pickPatch(patch, METADATA_PATCH_FIELDS)
     const Metadata = getMetadata()
     const hasUrl = Object.hasOwn(patch, 'url')
@@ -127,6 +141,7 @@ const createLibraryApplication = ({ runtime, Manga, getMetadata, getSetting, get
     }
     try {
     const library = getSetting().library || paths.libraryPath
+    setPathContext()
     // An unavailable mount is not an empty library.
     await fs.promises.access(library, fs.constants.R_OK)
     if (rebuild) {
@@ -232,7 +247,7 @@ const createLibraryApplication = ({ runtime, Manga, getMetadata, getSetting, get
           return { kind: 'write', file, operation: 'updated', bookId: old.id, values: sourceFields }
         }
         if (!old) {
-          const matched = await findSameFile(file.filepath, file.type, Manga)
+          const matched = await findSameFile(file.filepath, file.type, Manga, { libraryKey: runtime.libraryKey || 'default' })
           const previous = matched && existing.find(item => item.id === matched.id)
           if (previous && !previous.exist && !files.some(item => path.resolve(item.filepath) === path.resolve(previous.filepath))) {
             previous.exist = true
@@ -240,7 +255,7 @@ const createLibraryApplication = ({ runtime, Manga, getMetadata, getSetting, get
               values: { ...pathFields(file.filepath), ...await getSourceFields(file, previous) } }
           }
         }
-        const cover = await readCover(file)
+        const cover = await readCover({ ...file, ...pathFields(file.filepath) })
         const sourceFields = await getSourceFields(file, old)
         // Physical refresh must not replace edited titles/tags with filenames.
         const updates = { ...cover, ...pathFields(file.filepath), type: file.type, exist: true, ...sourceFields }
@@ -539,9 +554,13 @@ const createLibraryApplication = ({ runtime, Manga, getMetadata, getSetting, get
     if (name === 'delete-local-book') return coordinator.runMutation('delete-local-book', async () => {
       assertWritable()
       const filepath = assertLibraryPath(args[0])
-      const deletedBooks = await Manga.findAll({ where: { filepath }, attributes: ['id', 'hash', 'filepath'], raw: true })
+      setPathContext()
+      const identity = pathFields(filepath)
+      const allBooks = await Manga.findAll({ attributes: ['id', 'hash', 'relativePath', 'libraryKey'], raw: true })
+      const deletedBooks = allBooks.filter(book => (book.libraryKey || runtime.libraryKey || 'default') === identity.libraryKey &&
+        book.relativePath === identity.relativePath)
       await removePath(filepath, { recursive: true, force: false })
-      await Manga.destroy({ where: { filepath } })
+      for (const book of deletedBooks) await Manga.destroy({ where: { id: book.id } })
       for (const book of deletedBooks) await removeBookFromCollections(book)
       books.invalidateTagCatalog()
       await onLibraryChanged({ reason: 'book-deleted' })
@@ -555,7 +574,11 @@ const createLibraryApplication = ({ runtime, Manga, getMetadata, getSetting, get
       const target = assertLibraryPath(path.join(root, ...folders, path.basename(source)))
       await fs.promises.mkdir(path.dirname(target), { recursive: true })
       await fs.promises.rename(source, target)
-      await Manga.update({ ...pathFields(target) }, { where: { filepath: source } })
+      const identity = pathFields(source)
+      const allBooks = await Manga.findAll({ attributes: ['id', 'relativePath', 'libraryKey'], raw: true })
+      const movedBooks = allBooks.filter(book => (book.libraryKey || runtime.libraryKey || 'default') === identity.libraryKey &&
+        book.relativePath === identity.relativePath)
+      for (const book of movedBooks) await Manga.update({ ...pathFields(target) }, { where: { id: book.id } })
       await onLibraryChanged({ reason: 'book-moved' })
       return target
     })

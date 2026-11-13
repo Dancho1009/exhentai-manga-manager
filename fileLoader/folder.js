@@ -3,7 +3,7 @@ const { globIterate, globSync } = require('glob')
 const { nanoid } = require('nanoid')
 const { readdir, stat } = require('fs/promises')
 const fs = require('fs')
-const { Op } = require("sequelize")
+const { Op } = require('sequelize')
 
 const dirSize = async dir => {
   const files = await readdir(dir, { withFileTypes: true })
@@ -82,7 +82,7 @@ const deleteImageFromFolder = async (filename, folderpath, options = {}) => {
 }
 
 
-const findSameFile = async (filepath, type, Manga) => {
+const findSameFile = async (filepath, type, Manga, { libraryKey = 'default' } = {}) => {
   let fileStat, bundleSize, mtime
   if (type === 'folder') {
     fileStat = await stat(filepath)
@@ -96,7 +96,8 @@ const findSameFile = async (filepath, type, Manga) => {
   const filename = path.basename(filepath)
   const { count, rows } = await Manga.findAndCountAll({
     where: {
-      filepath: { [Op.like]: `%${filename}` },
+      relativePath: { [Op.like]: `%${filename}` },
+      libraryKey,
       bundleSize: bundleSize,
       mtime: mtime.toJSON() // mtime is text type in the database
     },

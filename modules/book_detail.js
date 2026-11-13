@@ -198,7 +198,7 @@ const matchesBookSearch = (book, request = {}) => {
   return Object.values(book?.tags || {}).some(values => Array.isArray(values) && values.includes(rawTag))
 }
 
-const createBookDetailService = ({ Manga, getMetadata }) => {
+const createBookDetailService = ({ Manga, getMetadata } = {}) => {
   let tagCatalogCache = null
 
   const getEffectiveBooks = async () => {
@@ -218,7 +218,7 @@ const createBookDetailService = ({ Manga, getMetadata }) => {
   const getEffectiveBookById = async value => {
     const bookId = normalizeBookId(value)
     if (!bookId) return null
-    const mangaModel = await Manga.findByPk(bookId, { attributes: MANGA_READ_ATTRIBUTES })
+    const mangaModel = await Manga.findByPk(bookId, { attributes: MANGA_READ_ATTRIBUTES, raw: true })
     if (!mangaModel) return null
 
     const manga = mangaModel.toJSON ? mangaModel.toJSON() : { ...mangaModel }
