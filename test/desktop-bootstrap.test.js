@@ -70,6 +70,21 @@ test('legacy profile stays in place and reports a format upgrade without directo
   assert.equal(fs.existsSync(path.join(f.profileDir, 'runtime.json')), false)
 })
 
+test('explicit directory migration upgrades the source format before relocation', async t => {
+  const f = fixture(t), targetDir = path.join(f.root, 'new-data')
+  await createLegacyStore(f.profileDir, f.root)
+  const bootstrap = await resolveDesktopBootstrap({ ...f, argv: ['app.js', `--migrate-data-dir=${targetDir}`] })
+
+  assert.equal(bootstrap.migration.sourceDir, f.profileDir)
+  assert.equal(bootstrap.requiresFormatUpgrade, true)
+  const ready = await ensureDesktopStoreReady(bootstrap)
+
+  assert.equal(ready.requiresFormatUpgrade, false)
+  assert.equal(ready.migration.targetDir, targetDir)
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.profileDir, 'runtime.json'))), { dataDir: f.profileDir, formatVersion: CURRENT_FORMAT_VERSION })
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.profileDir, 'setting.json'))).library, { root: f.root, relative: 'library' })
+})
+
 test('automatic format upgrade keeps an unpointed legacy directory in place and writes its pointer', async t => {
   const f = fixture(t)
   fs.writeFileSync(path.join(f.profileDir, 'setting.json'), JSON.stringify({ library: path.join(f.root, 'library') }))
@@ -254,6 +269,7 @@ test('legacy portable root migrates business data into program data while leavin
   assert.equal(bootstrap.migration.sourceDir, f.rootDir)
   assert.equal(bootstrap.migration.targetDir, path.join(f.rootDir, 'data'))
   assert.equal(bootstrap.migration.portableLegacy, true)
+  await ensureDesktopStoreReady(bootstrap)
   const report = await migrateDesktopStore({ profileDir: f.profileDir, ...bootstrap.migration })
 
   assert.equal(report.dataDir, path.join(f.rootDir, 'data'))
@@ -340,7 +356,7 @@ test('automatic format upgrade has a dedicated progress window before the main w
 test('explicit migration relocates canonical data without rewriting the source database', async t => {
   const f = fixture(t), sourceDir = path.join(f.root, 'source'), targetDir = path.join(f.root, 'target')
   fs.mkdirSync(sourceDir)
-  fs.writeFileSync(path.join(sourceDir, 'setting.json'), JSON.stringify({ library: path.join(f.root, 'library') }))
+  fs.writeFileSync(path.join(sourceDir, 'setting.json'), JSON.stringify({ library: { root: '$data', relative: 'library' } }))
   const database = await open({ filename: path.join(sourceDir, 'database.sqlite'), driver: sqlite3.Database })
   await database.exec('CREATE TABLE Mangas (id TEXT PRIMARY KEY, filepath TEXT, relativePath TEXT, libraryKey TEXT, coverPath TEXT)')
   await database.run('INSERT INTO Mangas VALUES (?, ?, ?, ?, ?)', 'one', 'stale legacy display path', 'missing.cbz', 'default', null)
@@ -382,21 +398,6 @@ test('legacy program data remains in place until explicit migration is requested
   assert.equal(bootstrap.requiresFormatUpgrade, true)
   assert.equal(fs.existsSync(path.join(sourceDir, 'database.sqlite')), true)
   assert.equal(fs.existsSync(path.join(f.profileDir, 'runtime.json')), false)
-})
-
-test('failed desktop conversion leaves the exact pointer and old source intact', async t => {
-  const f = fixture(t), sourceDir = path.join(f.root, 'source'), targetDir = path.join(f.root, 'target')
-  fs.mkdirSync(sourceDir)
-  writeRuntimePointer(f.profileDir, sourceDir)
-  const pointer = fs.readFileSync(path.join(f.profileDir, 'runtime.json'), 'utf8')
-  fs.writeFileSync(path.join(sourceDir, 'setting.json'), '{"library":"/library"}')
-  const database = await open({ filename: path.join(sourceDir, 'database.sqlite'), driver: sqlite3.Database })
-  await database.exec('CREATE TABLE Mangas (id TEXT, filepath TEXT)')
-  await database.run('INSERT INTO Mangas VALUES (?, ?)', 'bad', '/outside/book.cbz')
-  await database.close()
-  await assert.rejects(migrateDesktopStore({ profileDir: f.profileDir, sourceDir, targetDir }), /outside/)
-  assert.equal(fs.readFileSync(path.join(f.profileDir, 'runtime.json'), 'utf8'), pointer)
-  assert.ok(fs.existsSync(path.join(sourceDir, 'database.sqlite')))
 })
 
 test('desktop migration exits through a clean relaunch after progress, and idle guards cover registry and coordinator', async t => {

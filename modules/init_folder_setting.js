@@ -5,6 +5,7 @@ const { getRootPath } = require('./utils.js')
 
 
 const { resolveDesktopDataDir } = require('./runtime/desktop_bootstrap.js')
+const { normalizeSettingPathRefs, resolveSettingPaths } = require('./runtime/path_refs.js')
 const bootstrap = resolveDesktopDataDir({ profileDir: app.getPath('userData'), rootDir: getRootPath() })
 if (bootstrap.migration) throw new Error('DESKTOP_DATA_MIGRATION_REQUIRED')
 const STORE_PATH = bootstrap.dataDir
@@ -37,7 +38,7 @@ const normalizeNhentaiSearchResultLimit = (value) => {
 const prepareSetting = () => {
   let setting
   try {
-    setting = JSON.parse(fs.readFileSync(path.join(STORE_PATH, 'setting.json'), { encoding: 'utf-8' }))
+    setting = resolveSettingPaths(JSON.parse(fs.readFileSync(path.join(STORE_PATH, 'setting.json'), { encoding: 'utf-8' })), STORE_PATH)
     let changed = false
     if (setting.imageExplorer === '"C:\\Windows\\explorer.exe"') {
       setting.imageExplorer = _mange_reader
@@ -63,7 +64,7 @@ const prepareSetting = () => {
       changed = true
     }
     if (changed) {
-      fs.writeFileSync(path.join(STORE_PATH, 'setting.json'), JSON.stringify(setting, null, '  '), { encoding: 'utf-8' })
+      fs.writeFileSync(path.join(STORE_PATH, 'setting.json'), JSON.stringify(normalizeSettingPathRefs(setting, STORE_PATH), null, '  '), { encoding: 'utf-8' })
     }
   } catch {
     setting = {
@@ -99,7 +100,7 @@ const prepareSetting = () => {
       nhentaiApiKey: '',
       nhentaiSearchResultLimit: 5,
     }
-    fs.writeFileSync(path.join(STORE_PATH, 'setting.json'), JSON.stringify(setting, null, '  '), { encoding: 'utf-8' })
+    fs.writeFileSync(path.join(STORE_PATH, 'setting.json'), JSON.stringify(normalizeSettingPathRefs(setting, STORE_PATH), null, '  '), { encoding: 'utf-8' })
   }
   return setting
 }

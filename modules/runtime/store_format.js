@@ -5,6 +5,7 @@ const sqlite3 = require('sqlite3')
 const { open } = require('sqlite')
 const { absolutePath, readJson } = require('./path_migration.js')
 const { relativeStorePath, resolveLibraryPath } = require('./app_runtime.js')
+const { PATH_FIELDS, isPathRef } = require('./path_refs.js')
 
 const STRUCTURED_FILES = relative => {
   const normalized = relative.replace(/\\/g, '/')
@@ -48,6 +49,8 @@ const inspectStoreFormat = async ({ storeDir, sourceStorePath, libraryRoots = {}
   const entries = await fs.promises.readdir(root, { withFileTypes: true }).catch(error => { if (error.code === 'ENOENT') return []; throw error })
   const counts = { mangaRows: 0, legacyPathRows: 0, legacyStructuredFiles: 0 }
   const reasons = []
+  const setting = await readJson(path.join(root, 'setting.json'), null)
+  if (setting && PATH_FIELDS.some(field => setting[field] !== undefined && setting[field] !== null && setting[field] !== '' && !isPathRef(setting[field]))) reasons.push('settings-legacy-paths')
   let inspectedStructuredFiles = 0
   const databasePath = path.join(root, 'database.sqlite')
   let hasDatabase = false

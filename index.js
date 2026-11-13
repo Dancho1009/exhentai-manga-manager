@@ -50,14 +50,14 @@ const initializeDesktop = async () => {
     const profileDir = app.getPath('userData')
     const rootDir = bootstrapRootPath()
     selectedBootstrap = resolveDesktopDataDir({ profileDir, rootDir })
-    if (!selectedBootstrap.migration && selectedBootstrap.formatVersion !== CURRENT_FORMAT_VERSION && selectedBootstrap.formatVersion <= CURRENT_FORMAT_VERSION) {
+    if (selectedBootstrap.formatVersion !== CURRENT_FORMAT_VERSION && selectedBootstrap.formatVersion <= CURRENT_FORMAT_VERSION) {
       await appReadyPromise
       const { createFormatUpgradeWindow } = require('./modules/runtime/desktop_migration.js')
       formatWindow = await createFormatUpgradeWindow(BrowserWindow)
       formatWindow.setProgressBar(2)
     }
     desktopBootstrap = await resolveDesktopBootstrap({ profileDir, rootDir, selectedBootstrap, onProgress: reportBootstrapProgress })
-    if (!desktopBootstrap.migration) await ensureDesktopStoreReady(desktopBootstrap, reportBootstrapProgress)
+    desktopBootstrap = await ensureDesktopStoreReady(desktopBootstrap, reportBootstrapProgress)
   } catch (error) {
     if (formatWindow && !formatWindow.isDestroyed()) {
       reportBootstrapProgress({ phase: 'failure', completed: 0, total: 0, bytesCompleted: 0, bytesTotal: 0, message: error.message })
@@ -72,6 +72,7 @@ const initializeDesktop = async () => {
     const { runDesktopMigration } = require('./modules/runtime/desktop_migration.js')
     rejectReadySetting(new Error('DESKTOP_DATA_MIGRATION_REQUIRED'))
     await appReadyPromise
+    await closeFormatWindow()
     await runDesktopMigration({ app, BrowserWindow, ipcMain, dialog, bootstrap: desktopBootstrap })
     return
   }
@@ -111,6 +112,7 @@ const { searchNhentai, getNhentaiGalleryPageCount } = require('./modules/nhentai
 const { searchJmComic, getJmComicInfo, setJmComicBrowserFetchers } = require('./modules/jmcomic.js')
 const { createAppService } = require('./modules/app_service.js')
 const { createAppRuntime } = require('./modules/runtime/app_runtime.js')
+const { normalizeSettingPathRefs } = require('./modules/runtime/path_refs.js')
 const { createLibraryApplication } = require('./modules/library_application.js')
 const { createMetadataApplication } = require('./modules/metadata_application.js')
 const { createAiApplication } = require('./modules/ai_application.js')
@@ -168,7 +170,7 @@ resolveReadySetting(setting)
 setting.ai = normalizeAiConfig(setting.ai)
 let settingsWriteQueue = Promise.resolve()
 const persistSetting = () => {
-  const operation = settingsWriteQueue.then(() => atomicWriteJson(path.join(STORE_PATH, 'setting.json'), setting))
+  const operation = settingsWriteQueue.then(() => atomicWriteJson(path.join(STORE_PATH, 'setting.json'), normalizeSettingPathRefs(setting, STORE_PATH)))
   settingsWriteQueue = operation.catch(() => {})
   return operation
 }

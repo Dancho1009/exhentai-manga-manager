@@ -4,6 +4,7 @@ const fs = require('fs')
 const os = require('os')
 const path = require('path')
 const { createServer } = require('../server/index.js')
+const { normalizeSettingPathRefs } = require('../modules/runtime/path_refs.js')
 
 test('Web bound source marker approvals execute locally and preserve actual files and database bindings', { timeout: 30000 }, async t => {
   const AdmZip = require('adm-zip')
@@ -395,7 +396,7 @@ test('web settings follows desktop path behavior without a container restart', a
   assert.equal(afterMetadata.status, 200)
   assert.equal((await afterMetadata.json()).data[0].title, 'New metadata')
   const persisted = JSON.parse(await fs.promises.readFile(path.join(dataRoot, 'setting.json'), 'utf8'))
-  assert.deepEqual(Object.fromEntries(Object.keys(selectedPaths).map(key => [key, persisted[key]])), selectedPaths)
+  assert.deepEqual(Object.fromEntries(Object.keys(selectedPaths).map(key => [key, persisted[key]])), normalizeSettingPathRefs(selectedPaths, dataRoot))
   const beforeScan = await instance.runtime.library.load({ scan: false })
   assert.equal(beforeScan.length, 1)
   const afterScan = await instance.runtime.library.load({ scan: true, mode: 'quick' })

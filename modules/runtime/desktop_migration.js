@@ -1,7 +1,5 @@
 const fs = require('node:fs')
 const path = require('node:path')
-const { inspectStoreFormat } = require('./store_format.js')
-const { upgradeStoreFormat } = require('./store_upgrade.js')
 const { relocateStore } = require('./store_relocation.js')
 const { assertEmptyTarget, requireSeparateDirectories } = require('./path_migration.js')
 const { writeRuntimePointer, normalRelaunchArgs } = require('./desktop_bootstrap.js')
@@ -22,11 +20,7 @@ const migrateDesktopStore = async ({ profileDir, sourceDir, targetDir, finalDir,
   sourceDir = path.resolve(sourceDir)
   targetDir = path.resolve(targetDir)
   if (finalDir) finalDir = path.resolve(finalDir)
-  const format = await inspectStoreFormat({ storeDir: sourceDir, sourceStorePath: sourceDir })
-  const report = format.status === 'upgrade-required'
-    ? await upgradeStoreFormat({ sourceDir, stagingDir: targetDir, sourceStorePath: sourceDir,
-      targetStorePath: finalDir || targetDir, portableLegacy, onProgress })
-    : await relocateStore({ sourceDir, targetDir, portableLegacy, onProgress })
+  const report = await relocateStore({ sourceDir, targetDir, portableLegacy, onProgress })
   let dataDir = targetDir, backupDir
   if (finalDir) {
     backupDir = `${sourceDir}-backup-${Date.now()}`

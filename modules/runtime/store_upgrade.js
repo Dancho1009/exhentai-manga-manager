@@ -7,6 +7,7 @@ const zlib = require('node:zlib')
 const sqlite3 = require('sqlite3')
 const { open } = require('sqlite')
 const { relativeLibraryPath, relativeStorePath, resolveLibraryPath, resolveStorePath, pathIdentityKey } = require('./app_runtime.js')
+const { normalizeSettingPathRefs, resolveSettingPaths, toPathRef } = require('./path_refs.js')
 const { serializeAuditPaths, hydrateAuditPaths } = require('../audit/path_serialization.js')
 const { AuditReportRepository } = require('../audit/report_repository.js')
 const {
@@ -54,7 +55,9 @@ const upgradeStoreFormat = async options => {
   try {
     requireSeparateDirectories(sourceDir, stagingDir, { portableLegacy: options.portableLegacy })
     await assertEmptyTarget(stagingDir)
-    const setting = await readJson(path.join(sourceDir, 'setting.json'), {})
+    const savedSetting = await readJson(path.join(sourceDir, 'setting.json'), {})
+    const settingRefs = normalizeSettingPathRefs(savedSetting, sourceStorePath)
+    const setting = resolveSettingPaths(settingRefs, sourceStorePath)
     const libraryRoots = options.libraryRoots || { [options.libraryKey || 'default']: setting.library }
     const defaultKey = options.libraryKey || Object.keys(libraryRoots)[0] || 'default'
     const library = libraryRoots[defaultKey]
@@ -307,16 +310,13 @@ const upgradeStoreFormat = async options => {
       const output = JSON.stringify(convertAudit(books))
       await fs.promises.writeFile(filename, name.endsWith('.br') ? await promisify(zlib.brotliCompress)(Buffer.from(output)) : output)
     }
-    if (setting.library || targetRoots[defaultKey]) setting.library = targetRoots[defaultKey]
-    if (options.metadataRoot) setting.metadataPath = options.metadataRoot
-    if (options.targetMetadataRoot) setting.metadataPath = options.targetMetadataRoot
-    else if (setting.metadataPath && absolutePath(setting.metadataPath)) {
-      const relative = relativeStorePath(setting.metadataPath, sourceStorePath)
-      if (relative !== null) setting.metadataPath = resolveStorePath(targetStorePath, relative)
-    }
-    if (targetQuarantineRoot) setting.defaultQuarantineRoot = targetQuarantineRoot
-    if (mode === 'web') setting.enabledLANBrowsing = false
-    await fs.promises.writeFile(path.join(stagingDir, 'setting.json'), JSON.stringify(setting, null, 2))
+    const outputSetting = { ...settingRefs }
+    if (setting.library || targetRoots[defaultKey]) outputSetting.library = toPathRef(targetRoots[defaultKey], targetStorePath)
+    if (options.metadataRoot) outputSetting.metadataPath = toPathRef(options.metadataRoot, targetStorePath)
+    else if (options.targetMetadataRoot) outputSetting.metadataPath = toPathRef(options.targetMetadataRoot, targetStorePath)
+    if (targetQuarantineRoot) outputSetting.defaultQuarantineRoot = toPathRef(targetQuarantineRoot, targetStorePath)
+    if (mode === 'web') outputSetting.enabledLANBrowsing = false
+    await fs.promises.writeFile(path.join(stagingDir, 'setting.json'), JSON.stringify(outputSetting, null, 2))
     progress('verify', 'Checking SQLite databases and canonical references')
     const stagedOutputFiles = await scanStore(stagingDir, mode, options.preserveCredentials, { includeMetadata: true })
     const sqliteFiles = stagedOutputFiles.filter(file => /\.sqlite$/i.test(file.relative))

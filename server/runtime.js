@@ -6,6 +6,7 @@ const { createEventBus } = require('../modules/event_bus.js')
 const fetch = require('node-fetch')
 const { HttpsProxyAgent } = require('https-proxy-agent')
 const { createAppRuntime, resolveStoragePath, discoverStorageRoots } = require('../modules/runtime/app_runtime.js')
+const { normalizeSettingPathRefs, resolveSettingPaths } = require('../modules/runtime/path_refs.js')
 const { createWebSafeStorage } = require('../modules/runtime/web_safe_storage.js')
 const { createAppService } = require('../modules/app_service.js')
 const { prepareMangaModel, prepareMetadataModel } = require('../modules/database.js')
@@ -53,7 +54,8 @@ const createWebRuntime = (options = {}) => {
     const storageRoot = activeStorageRoots[0]
     const settingPath = path.join(storePath, 'setting.json')
     const savedSetting = await readJson(settingPath, {})
-    const savedPath = (key, fallback) => savedSetting[key] === undefined ? fallback : savedSetting[key]
+    const resolvedSetting = resolveSettingPaths(savedSetting, storePath)
+    const savedPath = (key, fallback) => resolvedSetting[key] === undefined ? fallback : resolvedSetting[key]
     const libraryPath = await resolveStoragePath(savedPath('library', options.libraryDir || options.libraryPath || storageRoot), { storageRoots: activeStorageRoots })
     const metadataDefaultDirectory = options.metadataDirectory || (options.metadataPath
       ? path.dirname(options.metadataPath)
@@ -78,7 +80,7 @@ const createWebRuntime = (options = {}) => {
     setting.defaultQuarantineRoot = quarantinePath
     let collectionList = await readJson(path.join(storePath, 'collectionList.json'), [])
     let tagTranslation = await readJson(path.join(storePath, 'tag-translation.json'), {})
-    const persistSetting = () => atomicWriteJson(settingPath, setting)
+    const persistSetting = () => atomicWriteJson(settingPath, normalizeSettingPathRefs(setting, storePath))
     const persistCollections = async value => {
       collectionList = Array.isArray(value) ? value : []
       await atomicWriteJson(path.join(storePath, 'collectionList.json'), collectionList)

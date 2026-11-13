@@ -120,7 +120,7 @@ test('external metadata sqlite is excluded from application staging', async t =>
   const result = await upgradeStoreFormat({ sourceDir, stagingDir, sourceStorePath: sourceDir, targetStorePath: stagingDir, targetMetadataRoot: '/mounted/metadata' })
   assert.equal(result.completed, true)
   await assert.rejects(fs.access(path.join(stagingDir, 'metadata.sqlite')))
-  assert.equal(JSON.parse(await fs.readFile(path.join(stagingDir, 'setting.json'), 'utf8')).metadataPath, '/mounted/metadata')
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(stagingDir, 'setting.json'), 'utf8')).metadataPath, { root: '/mounted', relative: 'metadata' })
   await fs.access(metadataSource)
 })
 
@@ -140,4 +140,33 @@ test('application metadata sqlite stays in staging when no external metadata roo
   assert.equal(result.completed, true)
   const migrated = await open({ filename: path.join(stagingDir, 'metadata.sqlite'), driver: sqlite3.Database, mode: sqlite3.OPEN_READONLY })
   try { assert.deepEqual(await migrated.get('SELECT id FROM Metadata'), { id: 'local' }) } finally { await migrated.close() }
+})
+
+test('format upgrade converts legacy setting paths to data-root and external references', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'emm-store-upgrade-setting-'))
+  const sourceDir = path.join(root, 'source'), stagingDir = path.join(root, 'staging')
+  await fs.mkdir(path.join(sourceDir, 'Library'), { recursive: true })
+  await fs.mkdir(path.join(sourceDir, 'DedupeReview'), { recursive: true })
+  const database = await open({ filename: path.join(sourceDir, 'database.sqlite'), driver: sqlite3.Database })
+  await database.exec('CREATE TABLE Unrelated (payload TEXT)')
+  await database.close()
+  await fs.writeFile(path.join(sourceDir, 'setting.json'), JSON.stringify({
+    library: path.join(sourceDir, 'Library'),
+    metadataPath: path.join(root, 'Metadata'),
+    defaultQuarantineRoot: path.join(sourceDir, 'DedupeReview')
+  }))
+  t.after(() => fs.rm(root, { recursive: true, force: true }))
+
+  const result = await upgradeStoreFormat({ sourceDir, stagingDir, sourceStorePath: sourceDir, targetStorePath: stagingDir })
+  assert.equal(result.completed, true)
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(stagingDir, 'setting.json'), 'utf8')), {
+    library: { root: '$data', relative: 'Library' },
+    metadataPath: { root, relative: 'Metadata' },
+    defaultQuarantineRoot: { root: '$data', relative: 'DedupeReview' }
+  })
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(sourceDir, 'setting.json'), 'utf8')), {
+    library: path.join(sourceDir, 'Library'),
+    metadataPath: path.join(root, 'Metadata'),
+    defaultQuarantineRoot: path.join(sourceDir, 'DedupeReview')
+  })
 })

@@ -97,7 +97,7 @@ test('migration copies durable files and converts Windows book, store and pendin
   assert.equal(await fs.readFile(path.join(f.targetDir, 'business/Cache/keep.txt'), 'utf8'), 'durable')
   for (const excluded of ['Cache', 'Network', 'tmp', 'runtime.json', 'audit/audit-cache.sqlite']) await assert.rejects(fs.access(path.join(f.targetDir, excluded)))
   assert.equal(await fs.readFile(path.join(f.targetDir, 'ai-credentials.json'), 'utf8'), 'same-user-encrypted-data')
-  assert.equal(JSON.parse(await fs.readFile(path.join(f.targetDir, 'setting.json'), 'utf8')).metadataPath, f.targetDir)
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(f.targetDir, 'setting.json'), 'utf8')).metadataPath, { root: '$data', relative: '' })
   assert.ok(events.find(event => event.phase === 'copy' && event.bytesCompleted > 0))
   const streamed = events.filter(event => event.phase === 'copy' && event.message === path.join('business', 'large.bin'))
   assert.ok(streamed.length > 2)
@@ -136,7 +136,7 @@ test('canonical references survive two moves and Linux root changes without requ
   await upgradeStoreFixture({ sourceDir: f.targetDir, targetDir: third, targetLibraryRoots: { default: '/another-library' }, mode: 'web' })
   const db = await open({ filename: path.join(third, 'database.sqlite'), driver: sqlite3.Database })
   try { assert.equal((await db.get('SELECT * FROM Mangas')).relativePath, '作者/book.cbz') } finally { await db.close() }
-  assert.equal(JSON.parse(await fs.readFile(path.join(third, 'setting.json'), 'utf8')).library, '/another-library')
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(third, 'setting.json'), 'utf8')).library, { root: '/', relative: 'another-library' })
 })
 
 test('unclassifiable book fails with an actual path and source survives', async t => {
@@ -199,4 +199,28 @@ test('pure relocation preserves application metadata when no external metadata r
   assert.equal(result.completed, true)
   const relocated = await open({ filename: path.join(f.targetDir, 'metadata.sqlite'), driver: sqlite3.Database, mode: sqlite3.OPEN_READONLY })
   try { assert.deepEqual(await relocated.get('SELECT id FROM Metadata'), { id: 'local' }) } finally { await relocated.close() }
+})
+
+test('pure relocation copies resources rooted in the application data directory and preserves external references', async t => {
+  const f = await fixture(t)
+  const externalQuarantine = path.join(f.root, 'external-quarantine')
+  await fs.mkdir(path.join(externalQuarantine, 'current'), { recursive: true })
+  await fs.writeFile(path.join(externalQuarantine, 'current', 'outside.txt'), 'outside')
+  await f.write('setting.json', {
+    library: { root: '$data', relative: 'Library' },
+    metadataPath: { root: '$data', relative: 'Metadata' },
+    defaultQuarantineRoot: { root: externalQuarantine, relative: 'current' }
+  })
+  await f.write('Library/book.cbz', 'book')
+  await f.write('Metadata/metadata.sqlite', 'metadata')
+  const result = await relocateStore({ sourceDir: f.sourceDir, targetDir: f.targetDir })
+
+  assert.equal(result.completed, true)
+  for (const relative of ['Library/book.cbz', 'Metadata/metadata.sqlite']) {
+    await fs.access(path.join(f.targetDir, relative))
+  }
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(f.targetDir, 'setting.json'), 'utf8')).defaultQuarantineRoot, {
+    root: externalQuarantine, relative: 'current'
+  })
+  await assert.rejects(fs.access(path.join(f.targetDir, 'external-quarantine')))
 })

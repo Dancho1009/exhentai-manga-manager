@@ -33,6 +33,36 @@ test('canonical store format is directly runnable', async t => {
   assert.deepEqual(result.counts, { mangaRows: 1, legacyPathRows: 0, legacyStructuredFiles: 0 })
 })
 
+test('legacy setting paths require upgrade even when the database is canonical', async t => {
+  const fixture = await makeStore(t,
+    'CREATE TABLE Mangas (id TEXT PRIMARY KEY, filepath TEXT, relativePath TEXT, libraryKey TEXT, coverPath TEXT)',
+    [['INSERT INTO Mangas VALUES (?, ?, ?, ?, ?)', 'book-1', 'C:\\Library\\book.cbz', 'author/book.cbz', 'default', 'cover/book.webp']])
+  await fs.writeFile(path.join(fixture.storeDir, 'setting.json'), JSON.stringify({
+    library: 'C:\\Library',
+    metadataPath: '\\\\Dancho_NAS\\Metadata',
+    defaultQuarantineRoot: 'C:\\Quarantine'
+  }))
+  const result = await inspectStoreFormat({ storeDir: fixture.storeDir, sourceStorePath: fixture.storeDir, libraryRoots: { default: 'C:\\Library' } })
+
+  assert.equal(result.status, 'upgrade-required')
+  assert.ok(result.reasons.includes('settings-legacy-paths'))
+})
+
+test('canonical path references do not require a format upgrade', async t => {
+  const fixture = await makeStore(t,
+    'CREATE TABLE Mangas (id TEXT PRIMARY KEY, filepath TEXT, relativePath TEXT, libraryKey TEXT, coverPath TEXT)',
+    [['INSERT INTO Mangas VALUES (?, ?, ?, ?, ?)', 'book-1', 'C:\\Library\\book.cbz', 'author/book.cbz', 'default', 'cover/book.webp']])
+  await fs.writeFile(path.join(fixture.storeDir, 'setting.json'), JSON.stringify({
+    library: { root: '$data', relative: 'Library' },
+    metadataPath: { root: '\\\\Dancho_NAS', relative: 'Metadata' },
+    defaultQuarantineRoot: { root: '$data', relative: 'DedupeReview' }
+  }))
+  const result = await inspectStoreFormat({ storeDir: fixture.storeDir, sourceStorePath: fixture.storeDir, libraryRoots: { default: 'C:\\Library' } })
+
+  assert.equal(result.status, 'canonical')
+  assert.deepEqual(result.reasons, [])
+})
+
 test('legacy store format requires upgrade when canonical fields are absent', async t => {
   const fixture = await makeStore(t, 'CREATE TABLE Mangas (id TEXT PRIMARY KEY, filepath TEXT, coverPath TEXT)',
     [['INSERT INTO Mangas VALUES (?, ?, ?)', 'book-1', 'C:\\Library\\book.cbz', 'cover/book.webp']])

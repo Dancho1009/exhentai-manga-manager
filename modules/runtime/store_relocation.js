@@ -4,13 +4,14 @@ const { pipeline } = require('node:stream/promises')
 const { Transform } = require('node:stream')
 const { assertEmptyTarget, requireSeparateDirectories, scanStore, absolutePath, readJson } = require('./path_migration.js')
 const { relativeStorePath, resolveStorePath } = require('./app_runtime.js')
+const { resolveSettingPaths } = require('./path_refs.js')
 
 const relocateStore = async ({ sourceDir, targetDir, portableLegacy = false, onProgress }) => {
   sourceDir = path.resolve(sourceDir)
   targetDir = path.resolve(targetDir)
   requireSeparateDirectories(sourceDir, targetDir, { portableLegacy })
   await assertEmptyTarget(targetDir)
-  const setting = await readJson(path.join(sourceDir, 'setting.json'), {})
+  const setting = resolveSettingPaths(await readJson(path.join(sourceDir, 'setting.json'), {}), sourceDir)
   const metadataRoot = setting.metadataPath
     ? (absolutePath(setting.metadataPath) ? setting.metadataPath : resolveStorePath(sourceDir, setting.metadataPath))
     : sourceDir

@@ -4,7 +4,7 @@ const { inspectStoreFormat } = require('./store_format.js')
 const { upgradeStoreFormat } = require('./store_upgrade.js')
 const { scanStore } = require('./path_migration.js')
 
-const CURRENT_FORMAT_VERSION = 1
+const CURRENT_FORMAT_VERSION = 2
 
 const normalRelaunchArgs = argv => {
   const result = []
@@ -94,7 +94,6 @@ const resolveDesktopDataDir = ({ profileDir, rootDir, argv = process.argv.slice(
 const resolveDesktopBootstrap = async ({ profileDir, rootDir, argv = process.argv.slice(1), libraryRoots, quarantineRoot, onProgress, selectedBootstrap } = {}) => {
   const bootstrap = selectedBootstrap || resolveDesktopDataDir({ profileDir, rootDir, argv })
   if (bootstrap.formatVersion > CURRENT_FORMAT_VERSION) throw new Error(`DATA_FORMAT_TOO_NEW: ${bootstrap.formatVersion}`)
-  if (bootstrap.migration) return { ...bootstrap, format: null, formatStatus: null, requiresFormatUpgrade: false }
   if (bootstrap.formatVersion === CURRENT_FORMAT_VERSION) {
     return { ...bootstrap, format: { status: 'canonical', reasons: [], counts: null }, formatStatus: 'canonical', requiresFormatUpgrade: false, formatVersion: CURRENT_FORMAT_VERSION }
   }
@@ -164,7 +163,6 @@ const promoteFormatUpgrade = async (bootstrap, stagingDir, report = {}, { copyMo
 }
 
 const ensureDesktopStoreReady = async (bootstrap, onProgress) => {
-  if (bootstrap.migration) return bootstrap
   let format = bootstrap.format
   let formatStatus = bootstrap.formatStatus
   let formatVersion = bootstrap.formatVersion
