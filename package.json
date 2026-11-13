@@ -48,7 +48,8 @@
       "audit-preload.js",
       "ai-inspector-preload.js",
       "book-detail-preload.js",
-      "scripts/migrate-desktop-store.cjs"
+      "scripts/migrate-desktop-store.cjs",
+      "scripts/migrate-data.cjs"
     ],
     "extraResources": [
       {

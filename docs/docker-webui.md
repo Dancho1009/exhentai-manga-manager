@@ -96,11 +96,16 @@ WEB_AUTH_TOKEN="$WEB_AUTH_TOKEN" \
 node scripts/docker-smoke.cjs
 ```
 
-从旧版固定 `/library`、`/metadata` 和 `/quarantine` 的部署迁移时，先停止旧容器并备份 `/data`。迁移命令中的 `--library-to`、`--metadata-to` 和 `--quarantine-to` 应填写 Compose 中实际使用的容器目标路径。
+普通 Web 启动由镜像入口 `scripts/web-bootstrap.cjs` 先检查 `/data`。检测到旧格式时，入口在同一个 `/data` 挂载内完成格式升级，再启动 `server/index.js`；检测到规范格式时直接启动。容器更新后不需要手动执行转换命令，也不会因为格式升级改变宿主机挂载位置或改写书库、外部 `metadata.sqlite` 和隔离目录。
+
+`scripts/migrate-data.cjs` 仅用于旧容器已经停止后的显式部署迁移或桌面导出。它不是普通 Web 启动步骤。执行前备份源目录，并保证 `--to` 为空目录；`--library-to`、`--metadata-to` 和 `--quarantine-to` 填写 Compose 中实际使用的容器目标路径。
+
+从旧版固定 `/library`、`/metadata` 和 `/quarantine` 的部署迁移时，使用 `--mode web-store`：
 
 ```sh
 node scripts/migrate-data.cjs \
-  --from <desktop-data-dir> \
+  --mode web-store \
+  --from <old-host-data> \
   --to <export-data-dir> \
   --library-from <migration-host-visible-old-library-root> \
   --metadata-from <old metadata.sqlite> \
@@ -111,8 +116,8 @@ node scripts/migrate-data.cjs \
   --apply
 ```
 
+规范格式源目录只做纯文件迁移；旧格式源目录先生成规范数据，再提升到目标目录。命令输出会分别标记 `formatUpgrade` 和 `relocation` 阶段。迁移完成后，将导出的应用数据放入 Compose 的 `./data`，把书库宿主机目录映射到 Compose 中指定的容器目标路径，启动容器，在 WebUI 中检查三个目录并点击“扫描库”。
+
 `migrate-data.cjs` 运行在迁移机上，只能读取迁移机实际可访问的源目录和 SQLite 文件。旧容器中的 `/library`、`/metadata` 是容器路径，迁移前需要把对应宿主机目录或只读副本提供给迁移机，不能直接把容器内路径当作迁移机源路径。
 
 `--to` 是映射到 `/data` 的应用数据导出目录，`--metadata-output` 是映射到所选元数据目录的宿主机目录。两个参数分别对应两个 Compose 挂载，元数据文件不能只放进 `/data` 导出目录。
-
-迁移完成后，将导出的应用数据放入 Compose 的 `./data`，把书库宿主机目录映射到 Compose 中指定的容器目标路径，启动容器，在 WebUI 中检查三个目录并点击“扫描库”。设置文件只保存容器路径。
