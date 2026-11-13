@@ -233,28 +233,7 @@ Docker：    /library/EhViewer/book.zip
 
 ### 阶段 4：完善可选迁移和只读校验
 
-**文件：**
-- 修改：`scripts/migrate-data.cjs`
-- 修改：`scripts/migrate-library-paths.cjs`
-- 新建：`scripts/verify-shared-data.cjs`
-- 新建：`scripts/data-lock.cjs`
-- 修改：`test/migrate-data.test.js`
-- 新建：`test/verify-shared-data.test.js`
-
-**接口：**
-- `migrateData({ from, to, libraryFrom, libraryTo, metadataFrom, metadataOutput, dataTo, quarantineTo, libraryKey, apply }) -> migrationSummary`
-- `verifySharedData({ dataRoot, libraryRoot, metadataPath, expectedBookCount, accessMode }) -> verificationSummary`
-- `releaseStaleWriterLock({ dataRoot, expectedOwner }) -> result`
-
-- [ ] 新部署使用 `auto` 初始化自己的数据目录，不强制迁移。
-- [ ] 只有把现有桌面数据切换为共享数据时才运行迁移工具。
-- [ ] 迁移前使用 SQLite 备份方式生成主库和元数据库，不复制 `-wal`、`-shm`、journal 文件。
-- [ ] 复制集合、封面、审核记录和持久化 JSON；忽略临时目录、浏览器缓存和加密凭据。
-- [ ] 将旧版绝对路径转换为 `relativePath`、`libraryKey`、`coverRef`。
-- [ ] 发现文件缺失、路径越界、记录数量不一致或 SQLite 检查失败时，在写入目标前停止。
-- [ ] 只读校验检查数据库完整性、书籍数量、元数据数量、集合引用、封面存在性、数据身份和书库路径范围。
-- [ ] 提供写入者确认已经停止后的锁清理命令，锁清理必须要求明确的数据目录和锁所有者信息。
-- [ ] 运行 `node --test test/migrate-data.test.js test/verify-shared-data.test.js`。
+本阶段原拟增加命令行迁移、导出和共享数据校验工具，现已取消。桌面运行时目录迁移由应用内迁移窗口完成，Docker Web 应用数据目录移动由宿主机复制数据并修改 `/data` 映射完成。项目不保留 `migrate-data`、`migrate-library-paths` 或对应测试入口。
 
 ### 阶段 5：让 Docker 和桌面版按场景工作
 
@@ -308,32 +287,14 @@ DATA_ACCESS_MODE=auto
 
 ### 阶段 6：执行共享数据切换和回滚
 
-**文件：**
-- 使用：`scripts/migrate-data.cjs`
-- 使用：`scripts/verify-shared-data.cjs`
-- 使用：`scripts/data-lock.cjs`
-- 使用：`docs/shared-data-rollout.md`
+本阶段原拟通过命令行迁移工具执行共享数据切换，现已取消。Docker 部署只执行宿主机目录复制、Compose `/data` 映射修改和容器重建；桌面目录切换只通过应用设置界面执行。
+
+部署切换仍需：
 
 - [ ] 停止桌面版、WebUI 和后台扫描进程。
-- [ ] 在 `D:\APP\exhentai-manga-manager-source\emm备份\` 下创建带时间戳的备份，包含主库、元数据库、集合、设置、封面、审核记录和清单。
-- [ ] 先执行 dry-run，检查缺失文件、越界记录、数量和目标路径。
-- [ ] 将数据迁移到：
-
-  ```text
-  \\Dancho_NAS\home\备份\EhViewer\Data\database.sqlite
-  \\Dancho_NAS\home\备份\EhViewer\Data\cover\
-  \\Dancho_NAS\home\备份\EhViewer\Data\audit\
-  \\Dancho_NAS\home\备份\EhViewer\Library\
-  \\Dancho_NAS\home\备份\EhViewer\Metadata\metadata.sqlite
-  \\Dancho_NAS\home\备份\EhViewer\Quarantine\
-  ```
-
-- [ ] 启动任一程序前运行完整校验。
-- [ ] 桌面版 `runtime.json` 使用 Windows 本机或 UNC 路径；Docker `.env` 使用对应宿主机路径。
-- [ ] 先启动一个实例，确认它自动成为写入者，并检查书籍数量、封面、集合、阅读状态、审核记录和元数据。
-- [ ] 再启动另一个实例，确认它自动变为只读并能读取同一数据。
-- [ ] 关闭当前写入者，重新启动另一个版本，验证它可以成为新的写入者并保留全部数据。
-- [ ] 校验失败时停止所有实例，保留失败输出，恢复备份和旧运行时配置。
+- [ ] 复制旧应用数据目录到新的宿主机目录。
+- [ ] 修改 Compose 中的 `/data` 映射并重新创建容器。
+- [ ] 启动后由 `scripts/web-bootstrap.cjs` 自动检查并升级 `/data`。
 
 ## 六、验收标准
 

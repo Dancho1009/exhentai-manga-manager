@@ -130,25 +130,11 @@ libraryKey   = default
 
 ## 2. 导入导出迁移边界
 
-### 2.1 当前已有能力
+### 2.1 当前迁移边界
 
-桌面版设置中的导出/导入数据库实际只处理：
+应用不提供命令行数据导出工具。桌面版运行时目录迁移通过应用设置界面完成；Docker Web 应用数据迁移通过宿主机复制数据目录并修改 `/data` volume 映射完成。两种迁移都不自动移动外部书库、外部元数据库或外部隔离目录。
 
-- metadata.sqlite；
-- collectionList.json。
-
-它不是完整的 database.sqlite 备份。WebUI 也没有完整数据库导入导出界面。
-
-scripts/migrate-data.cjs 是离线迁移工具，当前会：
-
-- 读取源 database.sqlite；
-- 读取 metadata.sqlite；
-- 使用 SQLite 备份方式生成目标数据库；
-- 复制 JSON、封面、审核报告等文件；
-- 把 Windows 书库路径转换为 /library；
-- 把数据根路径转换为 /data；
-- 重写部分审核证据版本和 AI 缓存键；
-- 将目标设置写成 /library、/metadata、/quarantine。
+Docker 普通启动固定经过 `scripts/web-bootstrap.cjs`。旧格式由启动入口在 `/data` 内自动升级，规范格式直接启动。
 
 ### 2.2 迁移分类
 
@@ -302,7 +288,7 @@ git clean -ndX 的干运行清单确认了这些生成物，但该命令同时�
 server/
 src/runtime/
 modules/runtime/
-scripts/migrate-data.cjs
+scripts/web-bootstrap.cjs
 scripts/docker-smoke.cjs
 test/
 docs/

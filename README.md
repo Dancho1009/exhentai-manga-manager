@@ -95,7 +95,7 @@ services:
 
 多个宿主机根目录可以分别映射到任意容器路径，例如 `/mnt/EhViewer`、`/srv/Other`，设置文件只保存容器内路径。`/data` 仅用于 WebUI 自己的运行数据。
 
-旧版使用 `/library`、`/metadata` 和 `/quarantine` 时，先使用 `scripts/migrate-data.cjs` 迁移数据，再按 Compose 中实际的容器目标路径检查设置并在 WebUI 中执行一次书库扫描。迁移工具运行在迁移机上，`--library-from` 和 `--metadata-from` 必须指向迁移机实际可访问的旧书库目录和 `metadata.sqlite` 文件。旧容器内的 `/library`、`/metadata` 需要先通过宿主机目录或只读副本提供给迁移机。
+移动 Docker Web 应用数据时，先停止旧容器，将旧宿主机 `./data` 内容复制到新目录，再把新目录映射到 `/data` 并重新创建容器。书库、外部元数据库和隔离目录继续使用原挂载；容器启动时由 `scripts/web-bootstrap.cjs` 自动检查 `/data` 并在需要时升级格式。
 
 ## 运行日志与任务状态
 
