@@ -58,6 +58,7 @@
             @click="$emit('openSearchDialog')" :disabled="auditLocked"
           >{{$t('m.getMetadata')}}</el-button>
           <el-button type="primary" plain @click="triggerHiddenBook(bookDetail)" :disabled="auditLocked">{{bookDetail.hiddenBook ? $t('m.showManga') : $t('m.hideManga')}}</el-button>
+          <el-button type="info" plain @click="openDatabaseRecordDrawer">{{$t('m.databaseRecord')}}</el-button>
         </el-row>
         <el-row class="book-detail-function">
           <el-button type="danger" plain @click="deleteLocalBook(bookDetail)" :disabled="auditLocked">{{$t('m.deleteFile')}}</el-button>
@@ -192,12 +193,86 @@
         </el-scrollbar>
       </el-col>
     </el-row>
+    <el-drawer
+      v-model="databaseRecordDrawerVisible"
+      class="database-record-drawer"
+      size="560px"
+      append-to-body
+      destroy-on-close
+      @closed="resetDatabaseRecordDrawer"
+    >
+      <template #header>
+        <div class="database-record-header">
+          <div>
+            <strong>{{$t('m.databaseRecord')}}</strong>
+            <span>{{$t('m.readOnlyRecord')}}</span>
+          </div>
+        </div>
+      </template>
+      <el-descriptions :column="1" size="small" border class="database-record-summary">
+        <el-descriptions-item :label="$t('m.recordMangaId')">{{formatDatabaseRecordValue(databaseRecords?.manga?.id)}}</el-descriptions-item>
+        <el-descriptions-item :label="$t('m.recordMetadataKey')">{{formatDatabaseRecordValue(databaseRecords?.manga?.metadataKey)}}</el-descriptions-item>
+        <el-descriptions-item :label="$t('m.recordMetadataStatus')">{{databaseRecords?.metadata ? $t('m.metadataRecord') : $t('m.noMetadataRecord')}}</el-descriptions-item>
+      </el-descriptions>
+      <el-tabs v-model="databaseRecordTab" class="database-record-tabs" @tab-change="databaseRecordJsonExpanded = []">
+        <el-tab-pane :label="$t('m.localRecord')" name="manga">
+          <el-table
+            v-if="databaseRecords?.manga"
+            :data="databaseRecordEntries(databaseRecords.manga)"
+            size="small"
+            class="database-record-table"
+          >
+            <el-table-column prop="key" :label="$t('audit.field')" width="150">
+              <template #default="scope">
+                <span class="database-record-field-label">{{databaseRecordFieldLabel(scope.row.key)}}</span>
+                <code class="database-record-field-key">{{scope.row.key}}</code>
+              </template>
+            </el-table-column>
+            <el-table-column prop="value" :label="$t('m.recordValue')">
+              <template #default="scope">
+                <span class="database-record-value">{{formatDatabaseRecordValue(scope.row.value)}}</span>
+              </template>
+            </el-table-column>
+          </el-table>
+          <el-empty v-else-if="!databaseRecordLoading" :description="$t('m.noResults')" :image-size="64" />
+        </el-tab-pane>
+        <el-tab-pane :label="$t('m.metadataRecord')" name="metadata">
+          <el-table
+            v-if="databaseRecords?.metadata"
+            :data="databaseRecordEntries(databaseRecords.metadata)"
+            size="small"
+            class="database-record-table"
+          >
+            <el-table-column prop="key" :label="$t('audit.field')" width="150">
+              <template #default="scope">
+                <span class="database-record-field-label">{{databaseRecordFieldLabel(scope.row.key)}}</span>
+                <code class="database-record-field-key">{{scope.row.key}}</code>
+              </template>
+            </el-table-column>
+            <el-table-column prop="value" :label="$t('m.recordValue')">
+              <template #default="scope">
+                <span class="database-record-value">{{formatDatabaseRecordValue(scope.row.value)}}</span>
+              </template>
+            </el-table-column>
+          </el-table>
+          <el-empty v-else-if="!databaseRecordLoading" :description="$t('m.noMetadataRecord')" :image-size="64" />
+        </el-tab-pane>
+      </el-tabs>
+      <el-collapse v-if="databaseRecordCurrent" v-model="databaseRecordJsonExpanded" class="database-record-json-collapse">
+        <el-collapse-item :title="$t('m.rawJson')" name="raw">
+          <pre class="database-record-json">{{formatDatabaseRecordJson(databaseRecordCurrent)}}</pre>
+        </el-collapse-item>
+      </el-collapse>
+      <div v-if="databaseRecordLoading" class="database-record-loading">
+        {{$t('m.databaseRecord')}}...
+      </div>
+    </el-drawer>
   </el-dialog>
 </template>
 
 <script setup>
 import { runtimeApi } from '../runtime/index.js'
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessageBox } from 'element-plus'
 import { Refresh } from '@element-plus/icons-vue'
@@ -231,7 +306,7 @@ const {
   pasteTagClipboard,
 } = appStore
 
-const { t } = useI18n()
+const { t, te } = useI18n()
 
 const props = defineProps({
   standalone: {
@@ -253,12 +328,52 @@ const emit = defineEmits([
 ])
 
 const dialogVisibleBookDetail = ref(false)
+const databaseRecordDrawerVisible = ref(false)
+const databaseRecordLoading = ref(false)
+const databaseRecords = ref(null)
+const databaseRecordTab = ref('manga')
+const databaseRecordJsonExpanded = ref([])
+const databaseRecordCurrent = computed(() => databaseRecordTab.value === 'manga'
+  ? databaseRecords.value?.manga
+  : databaseRecords.value?.metadata)
 const ehSiteNames = ['ehentai', 'exhentai']
 const emptyEhSource = () => ({ url: null, preferredUrl: null, availability: null })
 const ehSources = ref({ current: emptyEhSource(), ehviewer: emptyEhSource() })
 const availabilityLoading = ref(false)
 const commentNotice = ref('')
 let availabilityRequestId = 0
+
+const databaseRecordEntries = record => record
+  ? Object.entries(record).map(([key, value]) => ({ key, value }))
+  : []
+const databaseRecordFieldLabel = field => te(`m.recordFields.${field}`)
+  ? t(`m.recordFields.${field}`)
+  : field
+const formatDatabaseRecordValue = value => value === null || value === undefined
+  ? 'NULL'
+  : typeof value === 'object' ? JSON.stringify(value) : String(value)
+const formatDatabaseRecordJson = record => JSON.stringify(record, null, 2)
+const resetDatabaseRecordDrawer = () => {
+  databaseRecordDrawerVisible.value = false
+  databaseRecordLoading.value = false
+  databaseRecords.value = null
+  databaseRecordTab.value = 'manga'
+  databaseRecordJsonExpanded.value = []
+}
+const openDatabaseRecordDrawer = async () => {
+  databaseRecordDrawerVisible.value = true
+  databaseRecordLoading.value = true
+  databaseRecords.value = null
+  databaseRecordTab.value = 'manga'
+  databaseRecordJsonExpanded.value = []
+  try {
+    databaseRecords.value = await runtimeApi.library.operation('get-book-records', [bookDetail.value.id])
+  } catch (error) {
+    printMessage('error', error?.message || String(error))
+  } finally {
+    databaseRecordLoading.value = false
+  }
+}
 
 const isEhentaiUrl = url => /(?:e-hentai\.org|exhentai\.org)\/g\/\d+\/[0-9a-z]+/i.test(String(url || ''))
 const showEhAvailability = () => isEhentaiUrl(bookDetail.value?.url) || Boolean(ehSources.value.ehviewer.url)
@@ -345,6 +460,7 @@ const refreshEhAvailability = async (book, force = false) => {
 }
 
 const openBookDetail = (book, addToHistory = true) => {
+  resetDatabaseRecordDrawer()
   bookDetail.value = book
   dialogVisibleBookDetail.value = true
   comments.value = []
@@ -766,6 +882,57 @@ defineExpose({
   cursor: pointer
 .tag-edit-buttons
   margin-top: 4px
+.database-record-drawer
+  .database-record-header
+    display: flex
+    align-items: flex-start
+    justify-content: space-between
+    gap: 12px
+    strong, span
+      display: block
+    strong
+      font-size: 16px
+      font-weight: 500
+    span
+      margin-top: 4px
+      color: var(--el-text-color-secondary)
+      font-size: 12px
+  .database-record-summary
+    margin-bottom: 14px
+  .database-record-tabs
+    .el-tabs__content
+      overflow: visible
+  .database-record-table
+    width: 100%
+    .cell
+      white-space: normal
+      overflow-wrap: anywhere
+  .database-record-value
+    white-space: pre-wrap
+    overflow-wrap: anywhere
+  .database-record-field-label
+    display: block
+    line-height: 1.35
+  .database-record-field-key
+    display: block
+    margin-top: 3px
+    color: var(--el-text-color-secondary)
+    font-size: 11px
+    line-height: 1.3
+    overflow-wrap: anywhere
+  .database-record-json-collapse
+    margin-top: 14px
+  .database-record-json
+    max-height: 320px
+    margin: 0
+    overflow: auto
+    white-space: pre-wrap
+    overflow-wrap: anywhere
+    font: 12px/1.55 ui-monospace, SFMono-Regular, Consolas, monospace
+  .database-record-loading
+    margin-top: 12px
+    color: var(--el-text-color-secondary)
+    font-size: 12px
 .book-comment-frame
   text-align: left
   height: calc(100vh - 100px)

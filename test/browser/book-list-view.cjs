@@ -18,7 +18,7 @@ module.exports = async ({ chromium, executablePath, baseUrl, screenshotDir }) =>
       loadOnStart: false, customOptions: '', imageExplorer: 'fixture-reader'
     }
     const books = Array.from({ length: 52 }, (_, index) => ({
-      id: `book-${index + 1}`, hash: `hash-${index + 1}`, filepath: `C:/fixture/book-${index + 1}.zip`,
+      id: `book-${index + 1}`, hash: `hash-${index + 1}`, metadataKey: index === 0 ? 'source-book-1' : null, filepath: `C:/fixture/book-${index + 1}.zip`,
       title: `Book ${index + 1}`, title_jpn: index === 0 ? '[Fixture] A very long title with a continuous word ' + 'LongTitle'.repeat(28) : `Fixture title ${index + 1}`,
       coverPath: index === 2 ? '/missing-fixture-cover.png' : index === 3 ? '' : '/icon.png',
       type: 'zip', status: index === 1 ? 'non-tag' : index === 2 ? 'tag-failed' : 'tagged', tags: { artist: ['fixture'] }, category: 'Non-H',
@@ -35,12 +35,23 @@ module.exports = async ({ chromium, executablePath, baseUrl, screenshotDir }) =>
       invoke: async (channel, ...args) => {
         window.fixtureCalls.push({ channel, args })
         if (channel === 'load-setting') return structuredClone(setting)
+        if (channel === 'runtime:get-data-directory') return { dataDir: 'C:/fixture-data' }
         if (channel === 'load-book-list') return structuredClone(books)
         if (channel === 'load-collection-list') return [{ id: 'collection-1', title: 'Fixture collection', list: ['hash-27', 'hash-28'] }]
         if (channel === 'get-folder-tree') return [
           { label: 'EhViewer', value: 'EhViewer', folderPath: 'EhViewer' },
           { label: 'EhViewer2', value: 'EhViewer2', folderPath: 'EhViewer2' }
         ]
+        if (channel === 'get-book-records') return {
+          manga: {
+            id: args[0], metadataKey: 'source-book-1', hash: 'fixture-local-hash',
+            filepath: 'C:/fixture/book-1.zip', status: 'tagged', readCount: 0
+          },
+          metadata: {
+            sourceKey: 'source-book-1', title: 'Fixture source title',
+            tags: { artist: ['fixture'] }, url: 'https://example.test/source-book-1'
+          }
+        }
         if (channel === 'get-locale') return 'zh-CN'
         if (channel === 'get-ehviewer-data') return null
         return null
@@ -163,6 +174,22 @@ module.exports = async ({ chromium, executablePath, baseUrl, screenshotDir }) =>
     await page.locator('.dialog-detail:visible').waitFor()
     assert.equal(await app(vm => vm.bookDetail.id), 'book-1')
     assert.equal(await preview.count(), 0)
+    await page.getByRole('button', { name: '数据库记录', exact: true }).click()
+    const databaseRecordDrawer = page.locator('.database-record-drawer:visible')
+    await databaseRecordDrawer.waitFor()
+    await databaseRecordDrawer.getByText('编号', { exact: true }).waitFor()
+    await databaseRecordDrawer.getByText('id', { exact: true }).waitFor()
+    await databaseRecordDrawer.getByText('metadataKey', { exact: true }).waitFor()
+    await databaseRecordDrawer.getByRole('tab', { name: '元数据记录', exact: true }).click()
+    await databaseRecordDrawer.getByText('来源标识', { exact: true }).waitFor()
+    await databaseRecordDrawer.getByText('sourceKey', { exact: true }).waitFor()
+    await databaseRecordDrawer.getByText('Fixture source title', { exact: true }).waitFor()
+    await databaseRecordDrawer.getByRole('tab', { name: '本地记录', exact: true }).click()
+    await databaseRecordDrawer.getByRole('button', { name: '原始 JSON', exact: true }).click()
+    await databaseRecordDrawer.locator('.database-record-json').getByText('fixture-local-hash', { exact: false }).waitFor()
+    await databaseRecordDrawer.locator('.el-drawer__close-btn').click()
+    await databaseRecordDrawer.waitFor({ state: 'hidden' })
+    await page.locator('.dialog-detail:visible').waitFor()
     await closeDetail()
     const selectedBeforeReading = await app(vm => vm.selectedHomeBookIds)
     await row('book-1').locator('.book-list-read-external').click()
