@@ -1,17 +1,12 @@
 const fs = require('fs')
 const path = require('path')
-const { atomicWriteJson, readJson, normalizePath, stableId, extractMetadataSourceIdentity } = require('./utils.js')
+const { atomicWriteJson, readJson, stableId, extractMetadataSourceIdentity } = require('./utils.js')
+const { resolveLibraryPath } = require('../runtime/app_runtime.js')
 const { MANUAL_SOURCE_ANOMALY_TYPES } = require('./manual_source_action.js')
 
 const IDENTITY_ANOMALY_TYPES = new Set(['filename-url-id-conflict', 'ehviewer-url-conflict', 'ehviewer-url-conflict-online'])
 const confirmationFile = storePath => path.join(storePath, 'source-confirmations.json')
-const legacyConfirmationKey = book => `${String(book.id)}:${normalizePath(book.filepath)}`
-const confirmationKey = book => {
-  const relativePath = String(book?.relativePath || '').trim().replace(/\\/g, '/')
-  return relativePath
-    ? `${String(book.id)}:${String(book.libraryKey || 'default').trim() || 'default'}:${relativePath}`
-    : legacyConfirmationKey(book)
-}
+const confirmationKey = book => `${String(book.id)}:${book.libraryKey || 'default'}:${book.relativePath}`
 const markerFingerprint = marker => stableId(
   marker?.status || 'absent', marker?.entryPath || null, marker?.candidateCount || 0,
   marker?.gid ? String(marker.gid) : null, marker?.token ? String(marker.token).toLowerCase() : null
@@ -21,7 +16,7 @@ const buildSourceConfirmation = ({ book, stat, ehviewer, executionId, confirmedA
   const identity = extractMetadataSourceIdentity(book.url)
   if (!identity || !Number.isFinite(stat?.size) || !Number.isFinite(stat?.mtimeMs)) return null
   return {
-    bookId: String(book.id), filepath: normalizePath(book.filepath), relativePath: book.relativePath || null,
+    bookId: String(book.id), relativePath: book.relativePath,
     libraryKey: book.libraryKey || 'default', hash: book.hash || null,
     size: stat.size, mtimeMs: stat.mtimeMs, identity,
     markerFingerprint: markerFingerprint(ehviewer), executionId, confirmedAt
@@ -30,9 +25,7 @@ const buildSourceConfirmation = ({ book, stat, ehviewer, executionId, confirmedA
 
 const matchesSourceConfirmation = (record, { book, stat, ehviewer }) => {
   const current = buildSourceConfirmation({ book, stat, ehviewer })
-  const sameLocation = record?.relativePath && current?.relativePath
-    ? String(record.libraryKey || 'default') === String(current.libraryKey || 'default') && record.relativePath === current.relativePath
-    : record?.filepath === current?.filepath
+  const sameLocation = record?.libraryKey === current?.libraryKey && record?.relativePath === current?.relativePath
   return Boolean(current && record && record.bookId === current.bookId && sameLocation &&
     record.hash === current.hash && record.size === current.size && Math.abs(record.mtimeMs - current.mtimeMs) <= 1 &&
     stableId(record.identity) === stableId(current.identity) && record.markerFingerprint === current.markerFingerprint)
@@ -42,8 +35,11 @@ const loadSourceConfirmations = async storePath => {
   try {
     const value = JSON.parse(await fs.promises.readFile(confirmationFile(storePath), 'utf8'))
     if (value.schemaVersion !== 1 || !Array.isArray(value.confirmations)) throw new Error('SOURCE_CONFIRMATION_STORE_INVALID')
-    return new Map(value.confirmations.map(record => [confirmationKey({ id: record.bookId, filepath: record.filepath,
-      relativePath: record.relativePath, libraryKey: record.libraryKey }), record]))
+    return new Map(value.confirmations.map(record => {
+      if (typeof record.relativePath !== 'string' || !record.libraryKey || record.filepath) throw new Error('SOURCE_CONFIRMATION_PATH_MIGRATION_REQUIRED')
+      resolveLibraryPath('/', record.relativePath)
+      return [confirmationKey({ id: record.bookId, relativePath: record.relativePath, libraryKey: record.libraryKey }), record]
+    }))
   } catch (error) {
     if (error.code === 'ENOENT') return new Map()
     throw error
@@ -53,7 +49,7 @@ const loadSourceConfirmations = async storePath => {
 const saveSourceConfirmations = async (storePath, records) => {
   if (!records.length) return
   const confirmations = await loadSourceConfirmations(storePath)
-  for (const record of records) confirmations.set(confirmationKey({ id: record.bookId, filepath: record.filepath }), record)
+  for (const record of records) confirmations.set(confirmationKey({ id: record.bookId, libraryKey: record.libraryKey, relativePath: record.relativePath }), record)
   await atomicWriteJson(confirmationFile(storePath), { schemaVersion: 1, confirmations: [...confirmations.values()] })
 }
 
@@ -91,7 +87,7 @@ const restoreSourceConfirmations = async ({ storePath, books, healthById, confir
       const anomaly = anomalies.get(String(entry.anomalyId))
       if (entry.type !== 'repair-url' || anomaly?.action || !MANUAL_SOURCE_ANOMALY_TYPES.has(anomaly?.type) ||
         entry.oldUrl !== entry.newUrl || entry.newUrl !== wrapped.effective.url ||
-        normalizePath(anomaly.filepath) !== normalizePath(wrapped.raw.filepath) || wrapped.actual.mtimeMs > Date.parse(entry.at)) continue
+        anomaly.libraryKey !== wrapped.raw.libraryKey || anomaly.relativePath !== wrapped.raw.relativePath || wrapped.actual.mtimeMs > Date.parse(entry.at)) continue
       const reportedMarker = anomaly.evidence?.ehviewer || report.anomalies.find(item =>
         String(item.bookId) === String(entry.bookId) && item.evidence?.ehviewer)?.evidence.ehviewer
       if (markerFingerprint(reportedMarker) !== markerFingerprint(health.ehviewer)) continue

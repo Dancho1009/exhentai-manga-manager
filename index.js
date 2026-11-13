@@ -117,7 +117,8 @@ const taskRegistry = createTaskRegistry()
 appLogger.info('runtime', 'start', '启动桌面运行时')
 const bookDetailService = createBookDetailService({ Manga, getMetadata: () => Metadata })
 const libraryTaskCoordinator = new LibraryTaskCoordinator()
-const auditWorkspaceManager = new AuditWorkspaceManager({ storePath: STORE_PATH, coordinator: libraryTaskCoordinator, logger: appLogger, taskRegistry })
+const auditWorkspaceManager = new AuditWorkspaceManager({ storePath: STORE_PATH, coordinator: libraryTaskCoordinator, logger: appLogger, taskRegistry,
+  getPathContext: () => ({ library: setting.library || desktopRuntime.paths.libraryPath, libraryKey: desktopRuntime.libraryKey, metadataPath: metadataSqliteFile, quarantineRoot: setting.defaultQuarantineRoot }) })
 const dedupeReviewService = new DedupeReviewService({ manager: auditWorkspaceManager,
   previewRoot: path.join(TEMP_PATH, 'dedupe-preview'), sevenZipPath: desktopRuntime.paths.sevenZipPath })
 const aiCredentials = new AiCredentialStore({ storePath: STORE_PATH, safeStorage })
@@ -141,7 +142,7 @@ const aiService = createAiService({ getConfig: () => setting.ai, getApiKey: () =
 })
 const aiReviewService = new AiReviewService({ storePath: STORE_PATH, coordinator: libraryTaskCoordinator,
   aiService, getConfig: () => normalizeAiConfig(setting.ai), traceStore: aiTraceStore, logger: aiLogger,
-  loadBooks: async () => { await databaseReady; return loadAiBooks({ databasePath: path.join(STORE_PATH, 'database.sqlite'), metadataPath: metadataSqliteFile }) },
+  loadBooks: async () => { await databaseReady; return loadAiBooks({ library: setting.library, storePath: STORE_PATH, libraryKey: desktopRuntime.libraryKey, databasePath: path.join(STORE_PATH, 'database.sqlite'), metadataPath: metadataSqliteFile }) },
   getDedupeReport: () => auditWorkspaceManager.getReport('dedupe')
 })
 const pageRecoveryManager = new PageRecoveryManager({

@@ -4,6 +4,7 @@ const path = require('path')
 const AdmZip = require('adm-zip')
 const { Worker } = require('worker_threads')
 const { prepareMangaModel, prepareMetadataModel } = require('../../modules/database.js')
+const { hydrateAuditPaths } = require('../../modules/audit/path_serialization.js')
 const { extractMetadataSourceKey } = require('../../modules/audit/utils.js')
 
 const marker = 'VERSION2\nFixture title\n123456\nabcdef1234\n'
@@ -33,7 +34,7 @@ const createFixture = async descriptors => {
     const stat = await fs.promises.stat(filepath)
     const book = { id: descriptor.id, title: descriptor.title || 'Fixture edition', hash: descriptor.hash === null ? null : descriptor.hash || 'sample-' + descriptor.id,
       coverPath: descriptor.coverPath || '',
-      filepath, type: descriptor.type || 'zip', bundleSize: stat.size, mtime: stat.mtime.toISOString(),
+      filepath, relativePath: path.relative(library, filepath).replace(/\\/g, '/'), libraryKey: 'default', type: descriptor.type || 'zip', bundleSize: stat.size, mtime: stat.mtime.toISOString(),
       url: descriptor.url === undefined ? 'https://exhentai.org/g/123456/abcdef1234/' : descriptor.url,
       status: 'tagged', tags: descriptor.tags || { artist: ['fixture-artist'], language: ['japanese'] },
       readCount: descriptor.readCount || 0, mark: Boolean(descriptor.mark), hiddenBook: Boolean(descriptor.hiddenBook) }
@@ -54,12 +55,12 @@ const scan = async (fixture, options = {}, jobId = 'scan-' + Date.now()) => {
   await fs.promises.mkdir(jobDir, { recursive: true })
   await new Promise((resolve, reject) => {
     const worker = new Worker(path.join(__dirname, '../../modules/audit/dedupe_worker.js'), { workerData: { jobId, jobDir,
-      options: { library: fixture.library, databasePath: fixture.databasePath, metadataPath: fixture.metadataPath, auditStorePath: fixture.auditStorePath, ...options } } })
+      options: { storePath: fixture.root, library: fixture.library, databasePath: fixture.databasePath, metadataPath: fixture.metadataPath, auditStorePath: fixture.auditStorePath, ...options } } })
     let result
     worker.on('message', message => { if (message.type === 'completed') result = message; if (message.type === 'failed') reject(new Error(message.error)) })
     worker.on('error', reject)
     worker.on('exit', code => code || !result ? reject(new Error('Dedupe fixture scan failed')) : resolve(result))
   })
-  return JSON.parse(await fs.promises.readFile(path.join(jobDir, 'report.json'), 'utf8'))
+  return hydrateAuditPaths(JSON.parse(await fs.promises.readFile(path.join(jobDir, 'report.json'), 'utf8')), { library: fixture.library, storePath: fixture.root })
 }
 module.exports = { archive, marker, createFixture, scan }

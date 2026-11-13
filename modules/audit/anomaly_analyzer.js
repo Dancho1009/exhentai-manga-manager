@@ -64,7 +64,7 @@ const analyzeEntityAnomalies = snapshot => {
     const actual = actualByPath.get(normalizePath(raw.filepath))
     if (!actual) {
       anomalies.push(makeAnomaly('database-file-missing', 'critical', {
-        bookId: raw.id, filepath: raw.filepath, reason: '数据库记录指向的文件不存在', evidence: { databasePath: raw.filepath }
+        bookId: raw.id, filepath: raw.filepath, reason: '数据库记录指向的文件不存在', evidence: { bookId: raw.id, relativePath: raw.relativePath, libraryKey: raw.libraryKey || 'default' }
       }))
       continue
     }

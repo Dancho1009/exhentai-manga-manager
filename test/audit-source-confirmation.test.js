@@ -14,7 +14,7 @@ const { checkRepairCandidate, describeAvailabilityFailure } = require('../module
 const url = 'https://exhentai.org/g/3379429/156e2a74f0/'
 const context = {
   executionId: 'execution',
-  book: { id: 'book', hash: 'hash', filepath: path.join(os.tmpdir(), '3371152-book.zip'), url },
+  book: { id: 'book', hash: 'hash', libraryKey: 'default', relativePath: '3371152-book.zip', filepath: path.join(os.tmpdir(), '3371152-book.zip'), url },
   stat: { size: 123, mtimeMs: 1000 },
   ehviewer: { status: 'absent' }
 }
@@ -24,11 +24,13 @@ const availability = (eh, ex) => ({
 
 test('source confirmations bind file and marker identity, not the EH domain', () => {
   const record = buildSourceConfirmation({ ...context, executionId: 'execution' })
+  assert.equal(record.filepath, undefined)
   assert.equal(matchesSourceConfirmation(record, context), true)
+  assert.equal(matchesSourceConfirmation(record, { ...context, book: { ...context.book, filepath: '/new-library/3371152-book.zip' } }), true)
   assert.equal(matchesSourceConfirmation(record, { ...context, book: { ...context.book, url: url.replace('exhentai', 'e-hentai') } }), true)
   for (const changed of [
     { book: { ...context.book, id: 'other' } },
-    { book: { ...context.book, filepath: context.book.filepath.replace('3371152', '3379429') } },
+    { book: { ...context.book, relativePath: '3379429-book.zip' } },
     { book: { ...context.book, hash: 'changed' } },
     { book: { ...context.book, url: 'https://exhentai.org/g/3379429/abcdef1234/' } },
     { book: { ...context.book, url: 'https://exhentai.org/g/3371152/156e2a74f0/' } },
@@ -47,6 +49,8 @@ test('source confirmations survive store reopening and inspection cache cleanup'
   await saveSourceConfirmations(root, [record])
   await clearAuditCacheDatabase(root)
   assert.deepEqual((await loadSourceConfirmations(root)).get(confirmationKey(context.book)), record)
+  await fs.promises.writeFile(path.join(root, 'source-confirmations.json'), JSON.stringify({ schemaVersion: 1, confirmations: [{ ...record, relativePath: undefined, filepath: context.book.filepath }] }))
+  await assert.rejects(loadSourceConfirmations(root), /SOURCE_CONFIRMATION_PATH_MIGRATION_REQUIRED/)
   await fs.promises.writeFile(path.join(root, 'source-confirmations.json'), '{broken')
   await assert.rejects(loadSourceConfirmations(root), SyntaxError)
 })
@@ -55,8 +59,8 @@ test('only verified manual execution logs restore legacy confirmations, excludin
   const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'audit-source-restore-'))
   t.after(() => fs.promises.rm(root, { recursive: true, force: true }))
   const report = { reportId: 'anomaly:report', anomalies: [
-    { id: 'success', type: 'filename-url-id-conflict', bookId: 'book', filepath: context.book.filepath, action: null },
-    { id: 'automatic', type: 'filename-url-id-conflict', bookId: 'automatic', filepath: context.book.filepath, action: { type: 'repair-url' } }
+    { id: 'success', type: 'filename-url-id-conflict', bookId: 'book', libraryKey: context.book.libraryKey, relativePath: context.book.relativePath, action: null },
+    { id: 'automatic', type: 'filename-url-id-conflict', bookId: 'automatic', libraryKey: context.book.libraryKey, relativePath: context.book.relativePath, action: { type: 'repair-url' } }
   ] }
   const state = { latestJobId: 'execution', status: 'completed', options: { reportId: report.reportId, sourceTaskType: 'anomaly' } }
   const prepared = { status: 'prepared', type: 'repair-url', anomalyId: 'success', bookId: 'book', oldUrl: url, newUrl: url, at: new Date(2000).toISOString() }

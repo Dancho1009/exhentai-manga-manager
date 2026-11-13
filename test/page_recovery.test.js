@@ -217,6 +217,9 @@ test('legacy completed recovery with remaining pages is restored as pending revi
     recoveryId,
     reportId: 'old-report',
     anomalyId: 'old-anomaly',
+    bookId: 'old-book',
+    libraryKey: 'default',
+    relativePath: 'book',
     status: 'completed',
     remainingMissingPages: [42],
     selectedPages: [12],
@@ -226,6 +229,9 @@ test('legacy completed recovery with remaining pages is restored as pending revi
     recoveryId,
     reportId: 'old-report',
     anomalyId: 'old-anomaly',
+    bookId: 'old-book',
+    libraryKey: 'default',
+    relativePath: 'book',
     status: 'completed',
     selectedPages: [12],
     candidateCount: 1
@@ -251,7 +257,7 @@ test('page recovery fetches only selected pages and writes a confirmed folder pa
   await fs.promises.writeFile(path.join(library, 'page-0003.webp'), imageBuffer)
   await fs.promises.writeFile(path.join(library, 'page-0004.webp'), imageBuffer)
   const sourceUrl = 'https://exhentai.org/g/1234567/abcdef1234/'
-  const book = { id: 'book-1', filepath: library, type: 'folder', url: sourceUrl }
+  const book = { id: 'book-1', filepath: library, libraryKey: 'default', relativePath: 'book', type: 'folder', url: sourceUrl }
   const initialHealth = await inspectBookHealth(book)
   const report = {
     reportId: 'report-1',
@@ -271,7 +277,7 @@ test('page recovery fetches only selected pages and writes a confirmed folder pa
   const manager = new PageRecoveryManager({
     storePath: root,
     Manga: { findByPk: async () => book },
-    getSetting: () => ({ requireGap: 0 }),
+    getSetting: () => ({ library: root, requireGap: 0 }),
     getGalleryPage: async () => ({
       status: 'available',
       html: '<a href="/s/one/1234567-1">1</a><a href="/s/two/1234567-2">2</a><a href="/s/three/1234567-3">3</a><a href="/s/four/1234567-4">4</a>'
@@ -342,7 +348,7 @@ test('page recovery can use an nHentai API manifest and CDN image source', async
   await fs.promises.writeFile(path.join(library, 'page-0003.webp'), imageBuffer)
   await fs.promises.writeFile(path.join(library, 'page-0004.webp'), imageBuffer)
   const sourceUrl = 'https://nhentai.net/g/611025/'
-  const book = { id: 'book-nhentai', filepath: library, type: 'folder', url: sourceUrl, title: 'nHentai 611025' }
+  const book = { id: 'book-nhentai', filepath: library, libraryKey: 'default', relativePath: 'book', type: 'folder', url: sourceUrl, title: 'nHentai 611025' }
   const health = await inspectBookHealth(book)
   const report = {
     reportId: 'report-nhentai',
@@ -360,7 +366,7 @@ test('page recovery can use an nHentai API manifest and CDN image source', async
   const manager = new PageRecoveryManager({
     storePath: root,
     Manga: { findByPk: async () => book },
-    getSetting: () => ({ nhentaiApiKey: 'test-key', requireGap: 0 }),
+    getSetting: () => ({ library: root, nhentaiApiKey: 'test-key', requireGap: 0 }),
     getNhentaiRecoveryManifest: async ({ id, url }) => {
       manifestRequests += 1
       assert.equal(id, '611025')
@@ -417,7 +423,7 @@ test('page recovery can use a JMComic manifest and decoded image source', async 
   await fs.promises.writeFile(path.join(library, 'page-0003.webp'), imageBuffer)
   await fs.promises.writeFile(path.join(library, 'page-0004.webp'), imageBuffer)
   const sourceUrl = 'https://18comic.vip/album/615436/'
-  const book = { id: 'book-jmcomic', filepath: library, type: 'folder', url: sourceUrl, title: 'JM615436' }
+  const book = { id: 'book-jmcomic', filepath: library, libraryKey: 'default', relativePath: 'book', type: 'folder', url: sourceUrl, title: 'JM615436' }
   const health = await inspectBookHealth(book)
   const report = {
     reportId: 'report-jmcomic',
@@ -435,7 +441,7 @@ test('page recovery can use a JMComic manifest and decoded image source', async 
   const manager = new PageRecoveryManager({
     storePath: root,
     Manga: { findByPk: async () => book },
-    getSetting: () => ({ requireGap: 0 }),
+    getSetting: () => ({ library: root, requireGap: 0 }),
     getJmComicRecoveryManifest: async ({ id, url }) => {
       manifestRequests += 1
       assert.equal(id, '615436')
@@ -495,7 +501,7 @@ test('page recovery persists failed fetch status for restart', async () => {
   await fs.promises.writeFile(path.join(library, 'page-0003.webp'), imageBuffer)
   await fs.promises.writeFile(path.join(library, 'page-0004.webp'), imageBuffer)
   const sourceUrl = 'https://exhentai.org/g/1234568/abcdef1235/'
-  const book = { id: 'book-failed', filepath: library, type: 'folder', url: sourceUrl }
+  const book = { id: 'book-failed', filepath: library, libraryKey: 'default', relativePath: 'book', type: 'folder', url: sourceUrl }
   const health = await inspectBookHealth(book)
   const report = {
     reportId: 'report-failed',
@@ -511,7 +517,7 @@ test('page recovery persists failed fetch status for restart', async () => {
   const manager = new PageRecoveryManager({
     storePath: root,
     Manga: { findByPk: async () => book },
-    getSetting: () => ({ requireGap: 0 }),
+    getSetting: () => ({ library: root, requireGap: 0 }),
     getGalleryPage: async () => ({
       status: 'available',
       html: '<a href="/s/one/1234568-1">1</a><a href="/s/two/1234568-2">2</a><a href="/s/three/1234568-3">3</a>'
@@ -548,7 +554,7 @@ test('page recovery keeps trailing pages pending after writing internal gaps', a
   await fs.promises.writeFile(path.join(library, 'page-0003.webp'), imageBuffer)
   await fs.promises.writeFile(path.join(library, 'page-0004.webp'), imageBuffer)
   const sourceUrl = 'https://exhentai.org/g/1234569/abcdef1236/'
-  const book = { id: 'book-trailing-pending', filepath: library, type: 'folder', url: sourceUrl }
+  const book = { id: 'book-trailing-pending', filepath: library, libraryKey: 'default', relativePath: 'book', type: 'folder', url: sourceUrl }
   const health = await inspectBookHealth(book)
   const report = {
     reportId: 'report-trailing-pending',
@@ -564,7 +570,7 @@ test('page recovery keeps trailing pages pending after writing internal gaps', a
   const manager = new PageRecoveryManager({
     storePath: root,
     Manga: { findByPk: async () => book },
-    getSetting: () => ({ requireGap: 0 }),
+    getSetting: () => ({ library: root, requireGap: 0 }),
     getGalleryPage: async () => ({
       status: 'available',
       html: '<p class="gpc">Showing 1 - 4 of 5 images</p><a href="/s/one/1234569-1">1</a><a href="/s/two/1234569-2">2</a><a href="/s/three/1234569-3">3</a><a href="/s/four/1234569-4">4</a>'
@@ -607,7 +613,7 @@ test('batch page recovery downloads inferred trailing pages into the review cach
   await fs.promises.writeFile(path.join(library, 'page-0003.webp'), imageBuffer)
   await fs.promises.writeFile(path.join(library, 'page-0004.webp'), imageBuffer)
   const sourceUrl = 'https://exhentai.org/g/1234570/abcdef1237/'
-  const book = { id: 'book-batch-trailing', filepath: library, type: 'folder', url: sourceUrl }
+  const book = { id: 'book-batch-trailing', filepath: library, libraryKey: 'default', relativePath: 'book', type: 'folder', url: sourceUrl }
   const health = await inspectBookHealth(book)
   const report = {
     reportId: 'report-batch-trailing',
@@ -624,7 +630,7 @@ test('batch page recovery downloads inferred trailing pages into the review cach
   const manager = new PageRecoveryManager({
     storePath: root,
     Manga: { findByPk: async () => book },
-    getSetting: () => ({ requireGap: 0 }),
+    getSetting: () => ({ library: root, requireGap: 0 }),
     getGalleryPage: async () => ({
       status: 'available',
       html: '<p class="gpc">Showing 1 - 5 of 5 images</p><a href="/s/one/1234570-1">1</a><a href="/s/two/1234570-2">2</a><a href="/s/three/1234570-3">3</a><a href="/s/four/1234570-4">4</a><a href="/s/five/1234570-5">5</a>'
@@ -668,7 +674,7 @@ test('page recovery links fetched consecutive pages as comparison neighbors', as
   await fs.promises.writeFile(path.join(library, 'page-0018.webp'), imageBuffer)
   await fs.promises.writeFile(path.join(library, 'page-0021.webp'), imageBuffer)
   await fs.promises.writeFile(path.join(library, 'page-0022.webp'), imageBuffer)
-  const book = { id: 'book-consecutive', filepath: library, type: 'folder' }
+  const book = { id: 'book-consecutive', filepath: library, libraryKey: 'default', relativePath: 'book', type: 'folder' }
   const health = await inspectBookHealth(book)
   const report = {
     reportId: 'report-consecutive',
@@ -684,7 +690,7 @@ test('page recovery links fetched consecutive pages as comparison neighbors', as
   const manager = new PageRecoveryManager({
     storePath: root,
     Manga: { findByPk: async () => book },
-    getSetting: () => ({}),
+    getSetting: () => ({ library: root }),
     getGalleryPage: async () => ({
       status: 'available',
       html: '<a href="/s/1/1234567-1">1</a><a href="/s/18/1234567-18">18</a><a href="/s/19/1234567-19">19</a><a href="/s/20/1234567-20">20</a><a href="/s/21/1234567-21">21</a><a href="/s/22/1234567-22">22</a>'
@@ -720,7 +726,7 @@ test('page recovery keeps confirmed internal gaps when a leading gap is not anch
   await fs.promises.writeFile(path.join(library, 'page-0002.webp'), imageBuffer)
   await fs.promises.writeFile(path.join(library, 'page-0004.webp'), imageBuffer)
   await fs.promises.writeFile(path.join(library, 'page-0005.webp'), imageBuffer)
-  const book = { id: 'book-leading-unconfirmed', filepath: library, type: 'folder' }
+  const book = { id: 'book-leading-unconfirmed', filepath: library, libraryKey: 'default', relativePath: 'book', type: 'folder' }
   const health = await inspectBookHealth(book)
   const report = {
     reportId: 'report-leading-unconfirmed',
@@ -736,7 +742,7 @@ test('page recovery keeps confirmed internal gaps when a leading gap is not anch
   const manager = new PageRecoveryManager({
     storePath: root,
     Manga: { findByPk: async () => book },
-    getSetting: () => ({}),
+    getSetting: () => ({ library: root }),
     getGalleryPage: async () => ({
       status: 'available',
       html: '<a href="/s/1/1234567-1">1</a><a href="/s/2/1234567-2">2</a><a href="/s/3/1234567-3">3</a><a href="/s/4/1234567-4">4</a><a href="/s/5/1234567-5">5</a><a href="/s/6/1234567-6">6</a>'
@@ -781,7 +787,7 @@ test('page recovery writes a selected page into a CBZ and keeps an original back
   archive.addFile('page-0003.webp', imageBuffer)
   archive.addFile('page-0004.webp', imageBuffer)
   archive.writeZip(archivePath)
-  const book = { id: 'book-cbz', filepath: archivePath, type: 'zip' }
+  const book = { id: 'book-cbz', filepath: archivePath, libraryKey: 'default', relativePath: path.basename(archivePath), type: 'zip' }
   const initialHealth = await inspectBookHealth(book)
   const report = {
     reportId: 'report-cbz',
@@ -797,7 +803,7 @@ test('page recovery writes a selected page into a CBZ and keeps an original back
   const manager = new PageRecoveryManager({
     storePath: root,
     Manga: { findByPk: async () => book },
-    getSetting: () => ({}),
+    getSetting: () => ({ library: root }),
     getGalleryPage: async () => ({ status: 'available', html: '<a href="/s/one/1">1</a><a href="/s/two/2">2</a><a href="/s/three/3">3</a><a href="/s/four/4">4</a>' }),
     requestText: async () => ({ body: '<img id="img" src="https://ehgt.org/page-2.png">' }),
     requestBinary: async () => ({ buffer: imageBuffer, httpStatus: 200, contentType: 'image/png' })
@@ -842,7 +848,7 @@ const createOffsetRecoveryFixture = async (t, { source = 'nhentai', localEnd = 2
     jmcomic: 'https://18comic.vip/album/567890/'
   }
   const sourceUrl = urls[source]
-  const book = { id: 'offset-book', filepath, type: archive ? 'zip' : 'folder', url: sourceUrl }
+  const book = { id: 'offset-book', filepath, libraryKey: 'default', relativePath: path.basename(filepath), type: archive ? 'zip' : 'folder', url: sourceUrl }
   const health = await inspectBookHealth(book)
   const report = {
     reportId: 'offset-report', stale: false,
@@ -864,7 +870,7 @@ const createOffsetRecoveryFixture = async (t, { source = 'nhentai', localEnd = 2
       .map(page => ({ pageNumber: page, imageUrl: `https://images.example/${page}.png` }))
   })
   const options = {
-    storePath: root, Manga: { findByPk: async () => book }, getSetting: () => ({}),
+    storePath: root, Manga: { findByPk: async () => book }, getSetting: () => ({ library: root }),
     getNhentaiRecoveryManifest: manifestFetcher, requestNhentaiImage: imageRequester,
     getJmComicRecoveryManifest: manifestFetcher, requestJmComicImage: imageRequester,
     getGalleryPage: async ({ url }) => {
@@ -882,6 +888,107 @@ const createOffsetRecoveryFixture = async (t, { source = 'nhentai', localEnd = 2
   const manager = new PageRecoveryManager(options)
   return { root, filepath, book, report, manager, options, galleryRequests, imageRequests, imageForPage, localBuffer }
 }
+
+test('page recovery persists logical book references and job-relative candidate paths', async t => {
+  const fixture = await createOffsetRecoveryFixture(t, { sourceEnd: 22 })
+  const session = (await fixture.manager.fetchSelectedPages({ report: fixture.report, anomalyId: 'offset-gap', pageNumbers: [19] })).session
+  const jobDir = fixture.manager.getJobDir(session.recoveryId)
+  const stored = JSON.parse(await fs.promises.readFile(path.join(jobDir, 'state.json'), 'utf8'))
+  const summary = JSON.parse(await fs.promises.readFile(path.join(jobDir, 'summary.json'), 'utf8'))
+  for (const value of [stored, summary]) {
+    assert.equal(value.bookId, fixture.book.id)
+    assert.equal(value.libraryKey, 'default')
+    assert.equal(value.relativePath, 'book')
+    assert.equal(Object.hasOwn(value, 'filepath'), false)
+  }
+  assert.equal(stored.candidates[0].downloadPath, 'downloads/page-000019.png')
+  assert.equal(stored.candidates[0].previewPath, 'previews/page-000019.png.jpg')
+  assert.equal(stored.candidates[0].targetPath, 'page-0019.png')
+  assert.equal(session.filepath, fixture.filepath)
+  assert.equal(session.candidates[0].downloadPath, path.join(jobDir, 'downloads', 'page-000019.png'))
+  const restarted = new PageRecoveryManager(fixture.options)
+  const restored = await restarted.getSession(session.recoveryId)
+  assert.equal(restored.candidates[0].previewPath, path.join(jobDir, 'previews', 'page-000019.png.jpg'))
+  assert.deepEqual(await fs.promises.readFile(restored.candidates[0].downloadPath), await fixture.imageForPage(19))
+})
+
+for (const archive of [false, true]) {
+  test(`page recovery resumes ${archive ? 'CBZ' : 'folder'} apply after moving store, jobs and library roots`, async t => {
+    const fixture = await createOffsetRecoveryFixture(t, { sourceEnd: 22, missing: [19, 20], archive })
+    const session = (await fixture.manager.fetchSelectedPages({ report: fixture.report, anomalyId: 'offset-gap', pageNumbers: [19] })).session
+    const movedStore = path.join(fixture.root, 'moved-store')
+    const movedLibrary = path.join(fixture.root, 'moved-library')
+    await fs.promises.mkdir(movedStore)
+    await fs.promises.mkdir(movedLibrary)
+    await fs.promises.rename(path.join(fixture.root, 'audit'), path.join(movedStore, 'audit'))
+    const movedBook = path.join(movedLibrary, fixture.book.relativePath)
+    await fs.promises.rename(fixture.filepath, movedBook)
+    const movedOptions = { ...fixture.options, storePath: movedStore, getSetting: () => ({ library: movedLibrary }) }
+    const restarted = new PageRecoveryManager(movedOptions)
+    const summaries = await restarted.listLatestSessionSummaries({ reportId: fixture.report.reportId, anomalyIds: ['offset-gap'] })
+    assert.deepEqual(summaries.map(item => item.recoveryId), [session.recoveryId])
+    const restored = await restarted.getLatestSession({ reportId: fixture.report.reportId, anomalyId: 'offset-gap', recoveryId: summaries[0].recoveryId })
+    assert.ok(restored)
+    assert.equal(restored.filepath, movedBook)
+    assert.equal(restored.candidates[0].downloadPath, path.join(restarted.getJobDir(session.recoveryId), 'downloads', 'page-000019.png'))
+    assert.equal(restored.candidates[0].previewDataUrl, session.candidates[0].previewDataUrl)
+    const partial = await restarted.apply({ report: fixture.report, recoveryId: session.recoveryId, candidateIds: [restored.candidates[0].id] })
+    assert.equal(partial.session.status, 'awaiting-confirmation')
+    assert.deepEqual(partial.session.remainingMissingPages, [20])
+    const afterPartial = new PageRecoveryManager(movedOptions)
+    const pending = await afterPartial.getLatestSession({ reportId: fixture.report.reportId, anomalyId: 'offset-gap' })
+    assert.deepEqual(pending.availablePages, [20])
+    if (archive) {
+      const stored = JSON.parse(await fs.promises.readFile(path.join(afterPartial.getJobDir(session.recoveryId), 'state.json'), 'utf8'))
+      assert.equal(stored.backupPath, 'backups/original.cbz')
+      assert.equal(pending.backupPath, path.join(afterPartial.getJobDir(session.recoveryId), 'backups', 'original.cbz'))
+      assert.equal(new AdmZip(pending.backupPath).getEntry('page-0019.png'), null)
+    }
+    const remaining = (await afterPartial.fetchSelectedPages({ report: fixture.report, anomalyId: 'offset-gap', pageNumbers: [20] })).session
+    const finalRestart = new PageRecoveryManager(movedOptions)
+    const completed = await finalRestart.apply({ report: fixture.report, recoveryId: remaining.recoveryId, candidateIds: remaining.candidates.map(item => item.id) })
+    assert.equal(completed.session.status, 'completed')
+    assert.equal(completed.health.imageSequence.gapCount, 0)
+    const readPage = name => archive ? new AdmZip(movedBook).getEntry(name).getData() : fs.promises.readFile(path.join(movedBook, name))
+    assert.deepEqual(await readPage('page-0019.png'), await fixture.imageForPage(19))
+    assert.deepEqual(await readPage('page-0020.png'), await fixture.imageForPage(20))
+    const finalState = JSON.parse(await fs.promises.readFile(path.join(finalRestart.getJobDir(remaining.recoveryId), 'state.json'), 'utf8'))
+    assert.equal(Object.hasOwn(finalState, 'filepath'), false)
+    assert.equal(finalState.candidates[0].downloadPath, 'downloads/page-000020.png')
+  })
+}
+
+test('page recovery rolls back copied folder pages when a later candidate is missing', async t => {
+  const fixture = await createOffsetRecoveryFixture(t, { sourceEnd: 22, missing: [19, 20] })
+  const session = (await fixture.manager.fetchSelectedPages({ report: fixture.report, anomalyId: 'offset-gap', pageNumbers: [19, 20] })).session
+  await fs.promises.rm(session.candidates[1].downloadPath)
+  const restarted = new PageRecoveryManager(fixture.options)
+  await assert.rejects(restarted.apply({ report: fixture.report, recoveryId: session.recoveryId, candidateIds: session.candidates.map(item => item.id) }), /ENOENT/)
+  assert.equal(fs.existsSync(path.join(fixture.filepath, 'page-0019.png')), false)
+  assert.equal(fs.existsSync(path.join(fixture.filepath, 'page-0020.png')), false)
+  assert.deepEqual(await fs.promises.readFile(path.join(fixture.filepath, 'page-0021.png')), fixture.localBuffer)
+  const stored = JSON.parse(await fs.promises.readFile(path.join(restarted.getJobDir(session.recoveryId), 'state.json'), 'utf8'))
+  assert.equal(stored.status, 'failed')
+  assert.equal(Object.hasOwn(stored, 'filepath'), false)
+  assert.equal(stored.candidates[0].downloadPath, 'downloads/page-000019.png')
+})
+
+test('page recovery restores the original CBZ when replacing the archive fails', async t => {
+  const fixture = await createOffsetRecoveryFixture(t, { sourceEnd: 22, archive: true })
+  const session = (await fixture.manager.fetchSelectedPages({ report: fixture.report, anomalyId: 'offset-gap', pageNumbers: [19] })).session
+  const original = await fs.promises.readFile(fixture.filepath)
+  const rename = fs.promises.rename.bind(fs.promises)
+  t.mock.method(fs.promises, 'rename', async (source, target) => {
+    if (target === fixture.filepath && source.includes('.tmp')) throw new Error('REPLACE_ARCHIVE_FAILED')
+    return rename(source, target)
+  })
+  await assert.rejects(fixture.manager.apply({ report: fixture.report, recoveryId: session.recoveryId, candidateIds: session.candidates.map(item => item.id) }), /REPLACE_ARCHIVE_FAILED/)
+  assert.deepEqual(await fs.promises.readFile(fixture.filepath), original)
+  const stored = JSON.parse(await fs.promises.readFile(path.join(fixture.manager.getJobDir(session.recoveryId), 'state.json'), 'utf8'))
+  assert.equal(stored.status, 'failed')
+  assert.equal(stored.backupPath, 'backups/original.cbz')
+  assert.equal(Object.hasOwn(stored, 'filepath'), false)
+})
 
 for (const source of ['ehentai', 'exhentai', 'nhentai', 'jmcomic']) {
   for (const offset of [-2, 0, 2]) {
@@ -1066,11 +1173,12 @@ test('negative offsets keep the mapped local tail pending until it is written ba
 test('legacy recovery sessions without source offsets restore as zero', async t => {
   const fixture = await createOffsetRecoveryFixture(t, { sourceEnd: 22 })
   const session = (await fixture.manager.fetchSelectedPages({ report: fixture.report, anomalyId: 'offset-gap', pageNumbers: [19] })).session
-  delete session.sourceOffset
-  delete session.online.sourceOffset
-  delete session.online.localPageCount
-  delete session.candidates[0].sourcePageNumber
-  await fs.promises.writeFile(path.join(fixture.manager.getJobDir(session.recoveryId), 'state.json'), JSON.stringify(session))
+  const persisted = JSON.parse(await fs.promises.readFile(path.join(fixture.manager.getJobDir(session.recoveryId), 'state.json'), 'utf8'))
+  delete persisted.sourceOffset
+  delete persisted.online.sourceOffset
+  delete persisted.online.localPageCount
+  delete persisted.candidates[0].sourcePageNumber
+  await fs.promises.writeFile(path.join(fixture.manager.getJobDir(session.recoveryId), 'state.json'), JSON.stringify(persisted))
   const restarted = new PageRecoveryManager(fixture.options)
   assert.equal((await restarted.getSession(session.recoveryId)).sourceOffset, 0)
   const restored = await restarted.getLatestSession({ reportId: fixture.report.reportId, anomalyId: 'offset-gap' })

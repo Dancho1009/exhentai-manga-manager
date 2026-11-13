@@ -25,8 +25,8 @@ const {
 } = require('./online_decision.js')
 const { inspectBookHealth } = require('./archive_inspector.js')
 const { getEhviewerRepairSupport, normalizeEhviewerIdentity } = require('./ehviewer_repair.js')
-const { atomicWriteJson, normalizePath, getMetadataSourceProvider, resolveBoundSource } = require('./utils.js')
-const { REPORT_SCHEMA_VERSION, getReportId } = require('./report_repository.js')
+const { normalizePath, getMetadataSourceProvider, resolveBoundSource } = require('./utils.js')
+const { AuditReportRepository, REPORT_SCHEMA_VERSION, getReportId } = require('./report_repository.js')
 const { createWorkerRuntime, mapWithConcurrency } = require('./worker_runtime.js')
 const { classifyAnomalies, getWorkflowSummary } = require('./action_policy.js')
 const { listPendingRecoverySummaries, getRecoveryMissingPages } = require('./page_recovery.js')
@@ -90,6 +90,8 @@ runtime.run(async ({ isCancelled, assertNotCancelled, progress, log }) => {
     log(`开始读取 Library: ${options.library}`)
     const snapshot = await buildSnapshot({
       library: options.library,
+      libraryKey: options.libraryKey || 'default',
+      storePath: options.storePath || path.dirname(options.databasePath),
       databasePath: options.databasePath,
       metadataPath: options.metadataPath,
       excludeFile: options.excludeFile,
@@ -347,7 +349,7 @@ runtime.run(async ({ isCancelled, assertNotCancelled, progress, log }) => {
     for (const pending of pendingRecoverySummaries) {
       let remainingMissingPages = [...new Set((pending.remainingMissingPages || []).map(Number).filter(Number.isSafeInteger))].sort((a, b) => a - b)
       if (!remainingMissingPages.length) continue
-      const wrapped = wrappedById.get(String(pending.bookId)) || wrappedBooks.find(item => normalizePath(item.raw.filepath) === normalizePath(pending.filepath))
+      const wrapped = wrappedById.get(String(pending.bookId))
       const health = wrapped ? healthById.get(String(wrapped.raw.id)) : null
       const actual = wrapped ? wrapped.actual : null
       if (!wrapped || !health || !actual) continue
@@ -723,7 +725,7 @@ runtime.run(async ({ isCancelled, assertNotCancelled, progress, log }) => {
       legacy: false,
       executable: true,
       createdAt: snapshot.createdAt,
-      source: { library: options.library, databasePath: options.databasePath, metadataPath: options.metadataPath },
+      source: { libraryKey: options.libraryKey || 'default' },
       options: {
         workflow: options.workflow === 'standard' ? 'standard' : 'legacy',
         forceLocal: Boolean(options.forceLocal),
@@ -749,7 +751,7 @@ runtime.run(async ({ isCancelled, assertNotCancelled, progress, log }) => {
       performance: performanceData
     }
     const reportPath = path.join(jobDir, 'report.json')
-    await atomicWriteJson(reportPath, report)
+    await new AuditReportRepository(options.storePath || path.dirname(options.databasePath), () => options).writeReport(reportPath, report)
     progress('finalizing-report', 1, 1, null)
     return { reportPath, summary: report.summary }
   } finally {

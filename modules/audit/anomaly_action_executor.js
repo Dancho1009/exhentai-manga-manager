@@ -161,6 +161,8 @@ const executeApprovedAnomalies = async ({
   rendererState,
   verifyRepairAction,
   sevenZipPath,
+  library,
+  libraryKey = 'default',
   setProgress = async () => {},
   appendLog = async () => {},
   isCancelled = () => false
@@ -172,7 +174,7 @@ const executeApprovedAnomalies = async ({
     .filter(item => item.action && approvedIds.has(String(item.id)))
   if (approvedAnomalies.length === 0) throw new Error('NO_APPROVED_ACTIONS')
 
-  const context = createExecutionContext({ executionDir, auditStorePath, executionId, isCancelled })
+  const context = createExecutionContext({ executionDir, auditStorePath, executionId, isCancelled, library, libraryKey })
   const { backupDir, writeActionLog, assertNotCancelled } = context
   const preparedRepairs = []
   const preparedFileRepairs = []
@@ -353,6 +355,7 @@ const executeApprovedAnomalies = async ({
           type: repair.action.type,
           anomalyId: repair.anomaly.id,
           bookId: repair.action.bookId ? String(repair.action.bookId) : null,
+          ...(repair.action.bookId ? { filepath: repair.action.filepath } : {}),
           repairKind: repair.action.repairKind || null,
           ...(repair.sourceConfirmation ? { sourceConfirmation: repair.sourceConfirmation } : {}),
           ...(repair.action.type === 'delete-orphan-metadata'

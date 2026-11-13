@@ -47,9 +47,9 @@ const sanitizeOptions = (taskType, options = {}) => {
 }
 
 class AuditWorkspaceManager extends EventEmitter {
-  constructor({ storePath, coordinator, logger, taskRegistry }) {
+  constructor({ storePath, coordinator, logger, taskRegistry, getPathContext }) {
     super()
-    this.repository = new AuditReportRepository(storePath)
+    this.repository = new AuditReportRepository(storePath, getPathContext)
     this.storePath = this.repository.storePath
     this.jobsPath = this.repository.jobsPath
     this.coordinator = coordinator

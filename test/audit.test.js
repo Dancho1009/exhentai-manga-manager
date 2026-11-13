@@ -18,14 +18,17 @@ const { EhentaiAvailabilityCache } = require('../modules/ehentai_availability_ca
 const { atomicWriteJson, normalizePath, metadataFingerprint, extractMetadataSourceKey } = require('../modules/audit/utils.js')
 const { analyzeEntityAnomalies } = require('../modules/audit/anomaly_analyzer.js')
 const { analyzeImageSequence, inspectBookContent, inspectEhviewerIdentity, inspectBookHealth } = require('../modules/audit/archive_inspector.js')
-const { executeApprovedActions } = require('../modules/audit/action_executor.js')
+const { executeApprovedActions: executeAuditActions } = require('../modules/audit/action_executor.js')
 const { normalizeAnomalyReview, normalizeDedupeReview, buildExecutionPreview, getAnomalyAction } = require('../modules/audit/review_validator.js')
 const { buildManualSourceAction, verifyNhentaiSourceAction } = require('../modules/audit/manual_source_action.js')
 const { classifyAnomalyAction, getBatchSafeActionIds, getWorkflowSummary } = require('../modules/audit/action_policy.js')
 const { listPendingRecoverySummaries } = require('../modules/audit/page_recovery.js')
 const { prepareMangaModel, prepareMetadataModel } = require('../modules/database.js')
+const { hydrateAuditPaths } = require('../modules/audit/path_serialization.js')
 const { getZipFilelist } = require('../fileLoader/zip.js')
 const { getFolderlist } = require('../fileLoader/folder.js')
+
+const executeApprovedActions = options => executeAuditActions({ library: path.join(path.dirname(options.databasePath || '.'), 'Library'), ...options })
 
 test('simplified anomaly workflow classifies safe, manual, and report-only actions', () => {
   const safe = {
@@ -101,6 +104,8 @@ const createDatabases = async (root, books) => {
     )
   `)
   for (const book of books) {
+    book.relativePath = path.relative(path.join(root, 'Library'), book.filepath).replace(/\\/g, '/')
+    book.libraryKey = 'default'
     const sourceKey = extractMetadataSourceKey(book.url) || `fixture:${book.hash}`
     await database.run(`
       INSERT INTO Mangas(id, metadataKey, title, coverPath, hash, filepath, type, pageCount, bundleSize, mtime,
@@ -116,6 +121,7 @@ const createDatabases = async (root, books) => {
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
     `, [sourceKey, book.hash, book.title, book.status || 'tagged', JSON.stringify(book.tags || {}), book.filecount, book.category || 'Doujinshi', book.url || ''])
   }
+  for (const book of books) await database.run('UPDATE Mangas SET relativePath = ?, libraryKey = ? WHERE id = ?', path.relative(path.join(root, 'Library'), book.filepath).replace(/\\/g, '/'), 'default', book.id)
   await database.close()
   await metadata.close()
   return { databasePath, metadataPath }
@@ -173,7 +179,7 @@ const writeWorkerReport = async ({ workerFilename, root, jobId, options, onMessa
   const jobDir = path.join(root, 'audit', 'jobs', workerFilename.startsWith('anomaly') ? 'anomaly' : 'dedupe', jobId)
   await fs.promises.mkdir(jobDir, { recursive: true })
   const completed = await runAuditWorker(workerFilename, { jobId, jobDir, options, onMessage })
-  return JSON.parse(await fs.promises.readFile(completed.reportPath, 'utf8'))
+  return hydrateAuditPaths(JSON.parse(await fs.promises.readFile(completed.reportPath, 'utf8')), { ...options, storePath: root })
 }
 
 test('anomaly worker proposes a local ehviewer marker for an existing ExHentai source without online verification', async t => {
@@ -896,7 +902,7 @@ test('task stage summaries reflect conditional checks, execution type, and stopp
 test('workspace manager serializes independent channel state and throttles progress', async t => {
   const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'manga-audit-workspace-state-'))
   t.after(() => fs.promises.rm(root, { recursive: true, force: true }))
-  const manager = new AuditWorkspaceManager({ storePath: root, coordinator: new LibraryTaskCoordinator() })
+  const manager = new AuditWorkspaceManager({ storePath: root, coordinator: new LibraryTaskCoordinator(), getPathContext: () => ({ library: root }) })
   await manager.initialize()
   await Promise.all(Array.from({ length: 30 }, (_, index) => manager.setChannelState('anomaly', { completed: index, phase: `phase-${index}` })))
   assert.equal(manager.getState().channels.anomaly.completed, 29)
@@ -994,7 +1000,7 @@ test('clearing inspection records resets reports, reviews, logs, and caches whil
 
   assert.equal(await fs.promises.stat(path.join(executionDir, 'action-audit.jsonl')).then(() => true), true)
   assert.equal(await fs.promises.stat(path.join(backupDir, 'database.sqlite')).then(() => true), true)
-  assert.equal(await fs.promises.stat(path.join(auditStorePath, 'migration-v3.json')).then(() => true), true)
+  assert.equal(fs.existsSync(path.join(auditStorePath, 'migration-v3.json')), false)
   assert.deepEqual((await fs.promises.readdir(path.join(auditStorePath, 'jobs'))).sort(), ['anomaly', 'dedupe'])
   const protectedAfter = await Promise.all(protectedPaths.map(filepath => fs.promises.readFile(filepath)))
   assert.deepEqual(protectedAfter, protectedBefore)
@@ -1131,6 +1137,7 @@ test('legacy combined reports migrate into separate non-executable reports witho
   })
   const repository = new AuditReportRepository(root)
   await repository.initialize()
+  await repository.migrateLegacyReports()
   const anomalyState = await repository.loadChannelState('anomaly')
   const dedupeState = await repository.loadChannelState('dedupe')
   const anomaly = await repository.getReport('anomaly', anomalyState)

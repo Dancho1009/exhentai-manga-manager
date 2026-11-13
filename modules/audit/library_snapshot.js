@@ -5,6 +5,7 @@ const { open } = require('sqlite')
 const { performance } = require('perf_hooks')
 const { mapWithConcurrency } = require('./worker_runtime.js')
 const { relativeLibraryPath } = require('../runtime/app_runtime.js')
+const { hydrateMangaPathFields } = require('../database.js')
 const { mergeEffectiveBook } = require('../book_detail.js')
 const {
   IMAGE_EXTENSIONS,
@@ -71,7 +72,7 @@ const walkLibrary = async (library, onProgress, isCancelled) => {
   return [...archives, ...imageFolders.values()]
 }
 
-const loadDatabaseSnapshot = async (databasePath, metadataPath) => {
+const loadDatabaseSnapshot = async (databasePath, metadataPath, pathContext = {}) => {
   const database = await openReadonly(databasePath)
   let metadata
   try {
@@ -83,7 +84,7 @@ const loadDatabaseSnapshot = async (databasePath, metadataPath) => {
     return {
       databaseIntegrity: Object.values(databaseIntegrity || {})[0],
       metadataIntegrity: Object.values(metadataIntegrity || {})[0],
-      books: books.map(book => ({ ...book })),
+      books: books.map(book => hydrateMangaPathFields({ ...book }, pathContext)),
       metadataRows: metadataRows.map(row => ({ ...row, tags: parseTags(row.tags) }))
     }
   } finally {
@@ -91,14 +92,14 @@ const loadDatabaseSnapshot = async (databasePath, metadataPath) => {
   }
 }
 
-const buildSnapshot = async ({ library, databasePath, metadataPath, excludeFile, onProgress, isCancelled, onTiming = () => {} }) => {
+const buildSnapshot = async ({ library, libraryKey = 'default', storePath, databasePath, metadataPath, excludeFile, onProgress, isCancelled, onTiming = () => {} }) => {
   const snapshotStarted = performance.now()
   const snapshotResults = await Promise.allSettled([
     walkLibrary(library, onProgress, isCancelled).then(result => {
       onTiming('libraryEnumerationMs', performance.now() - snapshotStarted)
       return result
     }),
-    loadDatabaseSnapshot(databasePath, metadataPath).then(result => {
+    loadDatabaseSnapshot(databasePath, metadataPath, { libraryRoot: library, storePath, libraryKey }).then(result => {
       onTiming('databaseReadMs', performance.now() - snapshotStarted)
       return result
     })
@@ -129,7 +130,7 @@ const buildSnapshot = async ({ library, databasePath, metadataPath, excludeFile,
         filepath: item.filepath
       })
     }
-    return { ...item, ...stat, relativePath: relativeLibraryPath(item.filepath, library), libraryKey: 'default' }
+    return { ...item, ...stat, relativePath: relativeLibraryPath(item.filepath, library), libraryKey }
   }, isCancelled)
   onTiming('fileStatsMs', performance.now() - statStarted)
 

@@ -1,3 +1,4 @@
+const { serializeAuditPaths } = require('./path_serialization.js')
 const fs = require('fs')
 const path = require('path')
 const { createHash } = require('crypto')
@@ -166,10 +167,10 @@ const restoreMetadataRows = async (Metadata, sourceKeys, rows) => {
   }
 }
 
-const createExecutionContext = ({ executionDir, auditStorePath, executionId, isCancelled }) => {
+const createExecutionContext = ({ executionDir, auditStorePath, executionId, isCancelled, library, libraryKey, quarantineRoot }) => {
   const backupDir = path.join(auditStorePath, 'backups', executionId)
   const actionLogPath = path.join(executionDir, 'action-audit.jsonl')
-  const writeActionLog = async entry => fs.promises.appendFile(actionLogPath, `${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`, 'utf8')
+  const writeActionLog = async entry => fs.promises.appendFile(actionLogPath, `${JSON.stringify(serializeAuditPaths({ at: new Date().toISOString(), ...entry }, { storePath: path.dirname(auditStorePath), library, libraryKey, quarantineRoot }))}\n`, 'utf8')
   const assertNotCancelled = () => {
     if (isCancelled?.()) throw new Error('AUDIT_CANCELLED')
   }

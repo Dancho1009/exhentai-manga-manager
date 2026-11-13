@@ -1,3 +1,4 @@
+const { serializeAuditPaths } = require('./path_serialization.js')
 const fs = require('fs')
 const path = require('path')
 const { workerData } = require('worker_threads')
@@ -10,7 +11,7 @@ const { collectDuplicateCandidates, buildDuplicateClassification } = require('./
 const { DEDUPE_REPORT_RULES_VERSION } = require('./dedupe_title.js')
 const { groupBy } = require('./dedupe_analyzer.js')
 const { atomicWriteJson, normalizePath, hashFile, stableId, metadataFingerprint } = require('./utils.js')
-const { REPORT_SCHEMA_VERSION, getReportId } = require('./report_repository.js')
+const { AuditReportRepository, REPORT_SCHEMA_VERSION, getReportId } = require('./report_repository.js')
 const { createWorkerRuntime, mapWithConcurrency } = require('./worker_runtime.js')
 
 const runtime = createWorkerRuntime()
@@ -127,7 +128,7 @@ runtime.run(async ({ isCancelled, assertNotCancelled, progress, log }) => {
         await verifyStat(wrapped)
       } else wrapped.inspection = { ...await inspect(), representativeBookId: String(wrapped.raw.id), verificationMethod: 'content' }
       const filename = stableId(String(wrapped.raw.id)) + '.json'
-      await atomicWriteJson(path.join(jobDir, 'evidence', filename), { bookId: String(wrapped.raw.id), filepath: wrapped.raw.filepath, inspection: wrapped.inspection, manifest: wrapped.manifest })
+      await atomicWriteJson(path.join(jobDir, 'evidence', filename), serializeAuditPaths({ bookId: String(wrapped.raw.id), filepath: wrapped.raw.filepath, inspection: wrapped.inspection, manifest: wrapped.manifest }, { ...options, storePath: options.storePath || path.dirname(options.databasePath) }))
       wrapped.evidenceRef = { jobId, filename }
     })
     const physicalByPath = new Map(physicalBooks.map(item => [normalizePath(item.raw.filepath), item]))
@@ -164,7 +165,7 @@ runtime.run(async ({ isCancelled, assertNotCancelled, progress, log }) => {
     const report = {
       schemaVersion: REPORT_SCHEMA_VERSION, dedupeVersion: 2, dedupeRulesVersion: DEDUPE_REPORT_RULES_VERSION, reportType: 'dedupe', reportId: getReportId('dedupe', jobId), jobId,
       legacy: false, executable: true, createdAt: snapshot.createdAt,
-      source: { library: options.library, databasePath: options.databasePath, metadataPath: options.metadataPath },
+      source: { libraryKey: options.libraryKey || 'default' },
       options: { scanMode, forceRecompute, forceContent: forceRecompute, scope: options.scope === 'library' ? 'library' : options.candidatePairs?.length ? 'candidates' : selectedIds ? 'groups' : 'library',
         aiRunId: options.aiRunId ? String(options.aiRunId) : null, aiSource: options.aiSource ? String(options.aiSource) : null,
         aiPartial: options.aiPartial === true, semanticPairCount: semanticPairs.length,
@@ -179,7 +180,7 @@ runtime.run(async ({ isCancelled, assertNotCancelled, progress, log }) => {
     }
     progress('finalizing-report', 0, 1)
     const reportPath = path.join(jobDir, 'report.json')
-    await atomicWriteJson(reportPath, report)
+    await new AuditReportRepository(options.storePath || path.dirname(options.databasePath), () => options).writeReport(reportPath, report)
     progress('finalizing-report', 1, 1)
     return { reportPath, summary: report.summary }
   } finally { if (cache) await cache.close() }

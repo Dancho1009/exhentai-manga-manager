@@ -1,7 +1,7 @@
 const path = require('path')
 const { randomUUID } = require('node:crypto')
 const { createAppRuntime } = require('./runtime/app_runtime.js')
-const { prepareMangaModel, prepareMetadataModel, ensureMangaPathFields } = require('./database.js')
+const { prepareMangaModel, prepareMetadataModel } = require('./database.js')
 const { createBookDetailService } = require('./book_detail.js')
 const { LibraryTaskCoordinator } = require('./audit/task_coordinator.js')
 const { AuditWorkspaceManager } = require('./audit/job_manager.js')
@@ -38,6 +38,7 @@ const createAppService = (options = {}) => {
   const runtime = options.runtime || createAppRuntime(options)
   const getSetting = options.getSetting || (() => options.setting || {})
   const Manga = options.Manga || prepareMangaModel(runtime.paths.databasePath)
+  Manga.setPathContext?.({ libraryRoot: getSetting().library || runtime.paths.libraryPath, storePath: runtime.paths.storePath, libraryKey: runtime.libraryKey })
   const initialMetadata = options.Metadata || (options.getMetadata ? null : prepareMetadataModel(runtime.paths.metadataPath))
   const getMetadata = options.getMetadata || (() => initialMetadata)
   const getMetadataPath = options.getMetadataPath || (() => runtime.paths.metadataPath)
@@ -53,7 +54,8 @@ const createAppService = (options = {}) => {
     storePath: runtime.paths.storePath,
     coordinator: libraryTaskCoordinator,
     logger: options.logger,
-    taskRegistry: options.taskRegistry
+    taskRegistry: options.taskRegistry,
+    getPathContext: () => ({ library: getSetting().library || runtime.paths.libraryPath, libraryKey: runtime.libraryKey, metadataPath: getMetadataPath(), quarantineRoot: getSetting().defaultQuarantineRoot || runtime.paths.quarantinePath })
   })
   const dedupeReviewService = options.dedupeReviewService || new DedupeReviewService({ manager: auditWorkspaceManager,
     previewRoot: path.join(runtime.paths.tempPath, 'dedupe-preview'), sevenZipPath: runtime.paths.sevenZipPath })
@@ -70,6 +72,7 @@ const createAppService = (options = {}) => {
     if (runtime.capabilities?.canMutateLibrary === false) throw Object.assign(new Error('LIBRARY_READ_ONLY'), { code: 'LIBRARY_READ_ONLY', status: 403 })
   }
   const getAuditWorkerOptions = () => ({ library: getSetting().library || runtime.paths.libraryPath,
+    libraryKey: runtime.libraryKey, storePath: runtime.paths.storePath,
     databasePath: runtime.paths.databasePath, metadataPath: getMetadataPath(), auditStorePath: runtime.paths.auditPath,
     excludeFile: getSetting().excludeFile, sevenZipPath: runtime.paths.sevenZipPath })
   const withEhentaiAvailabilityCache = async task => {
@@ -455,7 +458,8 @@ const createAppService = (options = {}) => {
         metadataPath: getMetadataPath(),
         collectionList,
         saveCollectionList: saveCollectionList,
-        library: setting.library,
+        library: setting.library || runtime.paths.libraryPath,
+        libraryKey: runtime.libraryKey,
         rendererState,
         setProgress: execution.setProgress,
         appendLog: execution.appendLog,
@@ -643,7 +647,6 @@ const createAppService = (options = {}) => {
       await getDatabaseReady()
       if (!options.Manga) {
         await Promise.all([Manga.sync(), getMetadata().sync()])
-        await ensureMangaPathFields(Manga, { libraryRoot: runtime.paths.libraryPath, libraryKey: runtime.libraryKey, toLocalPath: runtime.toLocalPath })
       }
       await auditWorkspaceManager.initialize()
     },

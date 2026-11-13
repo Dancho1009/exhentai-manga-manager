@@ -87,12 +87,12 @@ const groupBy = (items, keySelector) => {
 
 const analyzeBookRelations = wrappedBooks => {
   const groups = []
-  for (const [pathKey, items] of groupBy(wrappedBooks, item => normalizePath(item.raw.filepath))) {
+  for (const items of groupBy(wrappedBooks, item => normalizePath(item.raw.filepath)).values()) {
     if (items.length < 2) continue
     groups.push(createDuplicateGroup(
       'duplicate-database-path',
       items,
-      { normalizedPath: pathKey, bookIds: items.map(item => item.raw.id) },
+      { libraryKey: items[0].raw.libraryKey || 'default', relativePath: items[0].raw.relativePath, bookIds: items.map(item => item.raw.id) },
       false,
       '多个 Manga 记录指向同一路径，需要人工确认数据库记录',
       false

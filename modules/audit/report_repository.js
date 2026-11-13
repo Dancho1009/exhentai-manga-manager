@@ -1,6 +1,7 @@
 const fs = require('fs')
 const path = require('path')
 const { atomicWriteJson, readJson } = require('./utils.js')
+const { serializeAuditPaths, hydrateAuditPaths } = require('./path_serialization.js')
 const { DEDUPE_REPORT_RULES_VERSION } = require('./dedupe_title.js')
 
 const REPORT_SCHEMA_VERSION = 4
@@ -125,7 +126,8 @@ const toLegacyDedupeReport = (report, jobId) => ({
 })
 
 class AuditReportRepository {
-  constructor(storePath) {
+  constructor(storePath, getPathContext = () => ({})) {
+    this.getPathContext = () => ({ ...getPathContext(), storePath })
     this.storePath = path.join(storePath, 'audit')
     this.channelsPath = path.join(this.storePath, 'channels')
     this.jobsPath = path.join(this.storePath, 'jobs')
@@ -141,7 +143,10 @@ class AuditReportRepository {
       fs.promises.mkdir(path.join(this.jobsPath, 'dedupe'), { recursive: true }),
       fs.promises.mkdir(this.executionsPath, { recursive: true })
     ])
-    await this.migrateLegacyReports()
+  }
+
+  async writeReport(reportPath, report) {
+    await atomicWriteJson(reportPath, serializeAuditPaths(report, this.getPathContext()))
   }
 
   getChannelStatePath(taskType) {
@@ -179,7 +184,7 @@ class AuditReportRepository {
 
   async loadChannelState(taskType) {
     const fallback = createIdleState(normalizeTaskType(taskType))
-    return { ...fallback, ...(await readJson(this.getChannelStatePath(taskType), fallback)) }
+    return { ...fallback, ...hydrateAuditPaths(await readJson(this.getChannelStatePath(taskType), fallback), this.getPathContext()) }
   }
 
   async saveChannelState(taskType, state) {
@@ -190,7 +195,7 @@ class AuditReportRepository {
       taskType,
       updatedAt: new Date().toISOString()
     }
-    await atomicWriteJson(this.getChannelStatePath(taskType), value)
+    await atomicWriteJson(this.getChannelStatePath(taskType), serializeAuditPaths(value, this.getPathContext()))
     return value
   }
 
@@ -222,8 +227,11 @@ class AuditReportRepository {
     const value = cached?.path === reportPath && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size
       ? cached.value
       : await readJson(reportPath)
-    if (value !== cached?.value) this.reportCache.set(taskType, { path: reportPath, mtimeMs: stat.mtimeMs, size: stat.size, value })
-    const visibleReport = applyResolvedAnomalies(value, state)
+    const context = this.getPathContext()
+    const contextKey = JSON.stringify([context.storePath, context.library, context.libraryKey, context.quarantineRoot])
+    const hydrated = value === cached?.value && contextKey === cached.contextKey ? cached.hydrated : hydrateAuditPaths(value, context)
+    this.reportCache.set(taskType, { path: reportPath, mtimeMs: stat.mtimeMs, size: stat.size, value, contextKey, hydrated })
+    const visibleReport = applyResolvedAnomalies(hydrated, state)
     if (visibleReport?.reportType === 'dedupe' && visibleReport.schemaVersion < 4) return { ...visibleReport, legacy: true, executable: false }
     if (visibleReport?.reportType === 'dedupe' && visibleReport.dedupeVersion >= 2 && visibleReport.dedupeRulesVersion !== DEDUPE_REPORT_RULES_VERSION) {
       return { ...visibleReport, outdatedRules: true, executable: false }
@@ -240,7 +248,7 @@ class AuditReportRepository {
       ? { schemaVersion: REVIEW_SCHEMA_VERSION, taskType, reportId: state.latestReportId, actionIds: [], manualActions: {} }
       : { schemaVersion: REVIEW_SCHEMA_VERSION, taskType, reportId: state.latestReportId, selections: {}, decisions: {}, quarantineRoot: '' }
     const reviewPath = path.join(this.getJobDir(taskType, state.latestCompletedJobId), 'review.json')
-    let review = await readJson(reviewPath)
+    let review = hydrateAuditPaths(await readJson(reviewPath), this.getPathContext())
     if (!review) {
       review = fallback
       if (taskType === 'dedupe') {
@@ -276,7 +284,7 @@ class AuditReportRepository {
       const report = await this.getReport(taskType, state)
       require('./review_validator.js').normalizeDedupeReview(report, value)
     }
-    await atomicWriteJson(path.join(this.getJobDir(taskType, state.latestCompletedJobId), 'review.json'), value)
+    await atomicWriteJson(path.join(this.getJobDir(taskType, state.latestCompletedJobId), 'review.json'), serializeAuditPaths(value, this.getPathContext()))
     if (taskType === 'dedupe') {
       const report = await this.getReport(taskType, state)
       await require('./dedupe_review_repository.js').saveDedupeDecisions(this.storePath, value.decisions, (report?.groups || []).map(group => group.id))
@@ -287,7 +295,7 @@ class AuditReportRepository {
   async getDedupeEvidence(item) {
     const reference = item?.evidenceRef
     if (!reference || !/^[a-f0-9]{40}\.json$/.test(reference.filename) || !/^[\w-][\w.-]*$/.test(reference.jobId)) return null
-    return await readJson(path.join(this.getJobDir('dedupe', reference.jobId), 'evidence', reference.filename))
+    return hydrateAuditPaths(await readJson(path.join(this.getJobDir('dedupe', reference.jobId), 'evidence', reference.filename)), this.getPathContext())
   }
 
   async appendJobLog(taskType, jobId, entry) {
@@ -311,7 +319,10 @@ class AuditReportRepository {
 
   async getExecutionActionLog(jobId) {
     if (!jobId) return []
-    const content = await fs.promises.readFile(path.join(this.getJobDir('execution', jobId), 'action-audit.jsonl'), 'utf8').catch(() => '')
+    const executionDir = this.getJobDir('execution', jobId)
+    const executionState = await readJson(path.join(executionDir, 'dedupe-state.json'))
+    const context = { ...this.getPathContext(), quarantineRoot: executionState?.review?.quarantineRoot || this.getPathContext().quarantineRoot }
+    const content = await fs.promises.readFile(path.join(executionDir, 'action-audit.jsonl'), 'utf8').catch(() => '')
     return content.split(/\r?\n/).filter(Boolean).flatMap(line => {
       try {
         const entry = JSON.parse(line)
@@ -319,7 +330,7 @@ class AuditReportRepository {
       } catch {
         return []
       }
-    })
+    }).map(entry => hydrateAuditPaths(entry, context))
   }
 
   async migrateLegacyReports() {
@@ -354,7 +365,7 @@ class AuditReportRepository {
     const reportPath = path.join(jobDir, 'report.json')
     const report = converter(legacy.report, jobId)
     await atomicWriteJson(reportPath, report)
-    const state = await this.loadChannelState(taskType)
+    const state = await readJson(this.getChannelStatePath(taskType), createIdleState(taskType))
     if (!state.latestReportPath) {
       await this.saveChannelState(taskType, {
         ...state,

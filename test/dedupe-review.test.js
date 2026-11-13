@@ -28,7 +28,7 @@ const fixtureFor = async (t, descriptors) => { const fixture = await createFixtu
 const decisionFor = (group, mapping, manual = false) => ({ disposition: 'duplicate', evidenceRevision: group.evidenceRevision,
   keepIds: group.items.filter(item => !mapping[item.id]).map(item => item.id), quarantineToKeep: mapping,
   reason: manual ? 'Compared all differences and retained the selected edition' : '', confirmedConflictCodes: manual ? ['manual-differences'] : [] })
-const evidenceFor = async (fixture, item) => await new AuditReportRepository(fixture.root).getDedupeEvidence(item)
+const evidenceFor = async (fixture, item) => await new AuditReportRepository(fixture.root, () => ({ library: fixture.library })).getDedupeEvidence(item)
 const waitForDedupe = manager => new Promise((resolve, reject) => {
   const listener = state => {
     if (state.activeTask || !['completed', 'failed'].includes(state.channels.dedupe.status)) return
@@ -200,7 +200,7 @@ test('pair reviews may share a keeper, but one book cannot be quarantined twice 
     evidenceRevision: group.evidenceRevision, keepIds: [id] })
   const review = { reportId: report.reportId, decisions: { [ab.id]: keep(ab, 'a'), [ac.id]: keep(ac, 'a') } }
   assert.doesNotThrow(() => normalizeDedupeReview(report, review))
-  const repository = new AuditReportRepository(fixture.root)
+  const repository = new AuditReportRepository(fixture.root, () => ({ library: fixture.library }))
   const state = { latestCompletedJobId: report.jobId, latestReportId: report.reportId,
     latestReportPath: path.join(fixture.auditStorePath, 'jobs', 'dedupe', report.jobId, 'report.json') }
   await repository.saveReview('dedupe', state, review)
@@ -239,7 +239,7 @@ test('old grouping reports require a full rebuild while retaining existing AI ca
   const reportPath = path.join(fixture.root, 'old-dedupe-report.json')
   await fs.promises.writeFile(reportPath, JSON.stringify({ schemaVersion: 4, dedupeVersion: 2,
     dedupeRulesVersion: 5, reportType: 'dedupe', reportId: 'dedupe:old', groups: [] }))
-  const previous = await new AuditReportRepository(fixture.root).getReport('dedupe', { latestReportPath: reportPath })
+  const previous = await new AuditReportRepository(fixture.root, () => ({ library: fixture.library })).getReport('dedupe', { latestReportPath: reportPath })
   assert.equal(previous.outdatedRules, true)
   assert.equal(previous.executable, false)
   previous.aiCandidatePairs = { semantic: [{ leftId: 'a', rightId: 'b' }], coverage: [] }
@@ -264,7 +264,7 @@ test('manual containment choice previews unique content and quarantines without 
   const review = { reportId: report.reportId, decisions: { [group.id]: decisionFor(group, { long: 'short' }, true) },
     quarantineRoot: path.join(fixture.root, 'Quarantine') }
   const preview = buildExecutionPreview({ taskType: 'dedupe', report, review, library: fixture.library })
-  const service = new DedupeReviewService({ manager: { getReport: async () => report, repository: new AuditReportRepository(fixture.root) } })
+  const service = new DedupeReviewService({ manager: { getReport: async () => report, repository: new AuditReportRepository(fixture.root, () => ({ library: fixture.library })) } })
   await service.enrichExecutionPreview(preview)
   assert.equal(preview.files[0].mode, 'move')
   assert.equal(preview.files[0].matchedPages, 2)
@@ -323,7 +323,7 @@ test('registered nested books allow parent review and use a split-folder executi
   const entries = { '01.jpg': 'one', '02.jpg': 'two', 'nested/01.jpg': 'child', '.ehviewer': marker }
   const fixture = await fixtureFor(t, [{ id: 'a', type: 'folder', entries }, { id: 'b', type: 'folder', entries }])
   const before = await scan(fixture)
-  await fixture.Manga.create({ id: 'child', hash: null, filepath: path.join(fixture.library, 'a', 'nested'), type: 'folder', title: 'Child', url: '', tags: {} })
+  await fixture.Manga.create({ id: 'child', hash: null, libraryKey: 'default', relativePath: 'a/nested', filepath: path.join(fixture.library, 'a', 'nested'), type: 'folder', title: 'Child', url: '', tags: {} })
   const after = await scan(fixture)
   const group = after.groups.find(group => group.items.some(item => item.id === 'a'))
   assert.ok(group.items.find(item => item.id === 'a').nestedBookIds.includes('child'))
@@ -404,7 +404,7 @@ test('a manual decision on a daily weak candidate gets on-demand page comparison
   assert.ok(group.items.every(item => !item.contentProof))
   const review = { reportId: report.reportId, decisions: { [group.id]: decisionFor(group, { b: 'a' }, true) },
     quarantineRoot: path.join(fixture.root, 'Quarantine') }
-  const service = new DedupeReviewService({ manager: { getReport: async () => report, repository: new AuditReportRepository(fixture.root) } })
+  const service = new DedupeReviewService({ manager: { getReport: async () => report, repository: new AuditReportRepository(fixture.root, () => ({ library: fixture.library })) } })
   const preview = buildExecutionPreview({ taskType: 'dedupe', report, review, library: fixture.library })
   await service.enrichExecutionPreview(preview)
   assert.equal(preview.files[0].matchedPages, 0)
@@ -427,7 +427,7 @@ test('same pages with changed sidecars or one unknown source cannot become stric
   assert.equal(group.kind, 'content-review')
   assert.equal(group.eligible, false)
   assert.equal(group.items.find(item => item.id === 'b').sourceEvidence.status, 'missing')
-  const repository = new AuditReportRepository(fixture.root)
+  const repository = new AuditReportRepository(fixture.root, () => ({ library: fixture.library }))
   const details = await Promise.all(group.items.map(item => repository.getDedupeEvidence(item)))
   assert.ok(compareBookEvidence(details[0].inspection, details[1].inspection).ancillary.some(entry => entry.status !== 'same' && entry.path === 'note.txt'))
 })
@@ -573,11 +573,11 @@ test('checkbox review saves one keeper and two removals without a target or mand
   const normalized = normalizeDedupeReview(report, review)
   assert.deepEqual(normalized.decisions[group.id].quarantineIds.sort(), ['b', 'c'])
   assert.deepEqual(normalized.decisions[group.id].quarantineToKeep, { b: 'a' })
-  const repository = new AuditReportRepository(fixture.root)
+  const repository = new AuditReportRepository(fixture.root, () => ({ library: fixture.library }))
   const state = { latestCompletedJobId: report.jobId, latestReportId: report.reportId,
     latestReportPath: path.join(fixture.auditStorePath, 'jobs', 'dedupe', report.jobId, 'report.json') }
   await repository.saveReview('dedupe', state, normalized)
-  assert.deepEqual((await new AuditReportRepository(fixture.root).getReview('dedupe', state)).decisions[group.id].keepIds, ['a'])
+  assert.deepEqual((await new AuditReportRepository(fixture.root, () => ({ library: fixture.library })).getReview('dedupe', state)).decisions[group.id].keepIds, ['a'])
   const preview = buildExecutionPreview({ taskType: 'dedupe', report, review, library: fixture.library })
   assert.equal(preview.files.length, 2)
   assert.equal(preview.manualReviewGroupCount, 1)
@@ -627,13 +627,13 @@ test('checkbox review with several keepers leaves an unrelated removal without a
 test('negative decisions survive reopening, reset when evidence changes, and remain undone on subsequent scans', async t => {
   const fixture = await fixtureFor(t, [{ id: 'a' }, { id: 'b', comment: 'repack' }])
   const report = await scan(fixture, {}, 'history-first')
-  const repository = new AuditReportRepository(fixture.root)
+  const repository = new AuditReportRepository(fixture.root, () => ({ library: fixture.library }))
   const state = { latestCompletedJobId: report.jobId, latestReportId: report.reportId, latestReportPath: path.join(fixture.auditStorePath, 'jobs', 'dedupe', report.jobId, 'report.json') }
   const group = report.groups[0]
   await repository.saveReview('dedupe', state, { decisions: { [group.id]: { disposition: 'not-duplicate', evidenceRevision: group.evidenceRevision, reason: 'Keep both' } } })
   const next = await scan(fixture, {}, 'history-second')
   const nextState = { latestCompletedJobId: next.jobId, latestReportId: next.reportId, latestReportPath: path.join(fixture.auditStorePath, 'jobs', 'dedupe', next.jobId, 'report.json') }
-  assert.equal((await new AuditReportRepository(fixture.root).getReview('dedupe', nextState)).decisions[group.id].disposition, 'not-duplicate')
+  assert.equal((await new AuditReportRepository(fixture.root, () => ({ library: fixture.library })).getReview('dedupe', nextState)).decisions[group.id].disposition, 'not-duplicate')
   await repository.saveReview('dedupe', nextState, { decisions: {} })
   const final = await scan(fixture, {}, 'history-third')
   assert.deepEqual((await repository.getReview('dedupe', { latestCompletedJobId: final.jobId, latestReportId: final.reportId, latestReportPath: path.join(fixture.auditStorePath, 'jobs', 'dedupe', final.jobId, 'report.json') })).decisions, {})
@@ -646,7 +646,7 @@ test('scoped group verification keeps other groups and their lazy evidence refer
   const fixture = await fixtureFor(t, [{ id: 'a', title: 'A', tags: {} }, { id: 'b', title: 'B', tags: {} },
     { id: 'c', title: 'C', tags: {}, url: 'https://exhentai.org/g/654321/abcdef1234/', entries: { '01.jpg': 'other1', '02.jpg': 'other2', '.ehviewer': marker.replace('123456', '654321') } },
     { id: 'd', title: 'D', tags: {}, url: 'https://exhentai.org/g/654321/abcdef1234/', entries: { '01.jpg': 'other1', '02.jpg': 'other2', '.ehviewer': marker.replace('123456', '654321') } }])
-  const manager = new AuditWorkspaceManager({ storePath: fixture.root, coordinator: new LibraryTaskCoordinator() })
+  const manager = new AuditWorkspaceManager({ storePath: fixture.root, coordinator: new LibraryTaskCoordinator(), getPathContext: () => ({ library: fixture.library }) })
   await manager.initialize()
   await manager.startDedupe({ ...fixture, Manga: undefined, Metadata: undefined, cleanup: undefined, scanMode: 'full' })
   await waitForDedupe(manager)
@@ -690,7 +690,7 @@ test('lazy page previews extract selected neighbors, verify bytes, isolate owner
   const entries = { '.ehviewer': marker, 'note.txt': 'notes', ...Object.fromEntries(Array.from({ length: 9 }, (_, index) => [String(index + 1).padStart(2, '0') + '.png', image])) }
   const fixture = await fixtureFor(t, [{ id: 'a', entries }, { id: 'b', entries }])
   const report = await scan(fixture)
-  const manager = { getReport: async () => report, repository: new AuditReportRepository(fixture.root) }
+  const manager = { getReport: async () => report, repository: new AuditReportRepository(fixture.root, () => ({ library: fixture.library })) }
   const service = new DedupeReviewService({ manager, previewRoot: path.join(fixture.root, 'preview') })
   const request = { reportId: report.reportId, groupId: report.groups[0].id, leftId: 'a', rightId: 'b', leftIndex: 4, rightIndex: 4 }
   const [first, other] = await Promise.all([service.preview(1, request), service.preview(2, request)])
@@ -752,7 +752,7 @@ test('new mapped approvals execute quarantine, merge user state and preserve bef
   const state = JSON.parse(await fs.promises.readFile(result.statePath, 'utf8'))
   assert.equal(state.before.mangas.length, 2)
   assert.equal(state.after.mangas.length, 1)
-  const service = new DedupeReviewService({ manager: { repository: new AuditReportRepository(fixture.root) } })
+  const service = new DedupeReviewService({ manager: { repository: new AuditReportRepository(fixture.root, () => ({ library: fixture.library })) } })
   const history = await service.getHistory()
   assert.equal(history.length, 1)
   assert.equal(history[0].files[0].keepId, 'a')

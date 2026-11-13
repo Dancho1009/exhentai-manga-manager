@@ -5,8 +5,8 @@ const { summarizeBook } = require('./dedupe_analyzer.js')
 const { stableId } = require('./utils.js')
 
 // Semantic discovery only reads database metadata; it does not walk NAS archives.
-const loadAiBooks = async ({ databasePath, metadataPath }) => {
-  const snapshot = await loadDatabaseSnapshot(databasePath, metadataPath)
+const loadAiBooks = async ({ library, libraryRoot = library, storePath, libraryKey = 'default', databasePath, metadataPath }) => {
+  const snapshot = await loadDatabaseSnapshot(databasePath, metadataPath, { libraryRoot, storePath, libraryKey })
   if (snapshot.databaseIntegrity !== 'ok' || snapshot.metadataIntegrity !== 'ok') throw new Error('AI_DATABASE_INVALID')
   const metadata = new Map(snapshot.metadataRows.map(row => [row.sourceKey, row]))
   return snapshot.books.map(raw => {

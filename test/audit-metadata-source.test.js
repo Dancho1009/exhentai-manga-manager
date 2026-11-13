@@ -43,6 +43,8 @@ const createFolderBook = async (fixture, { id, metadataKey, title, legacyTitle }
     hash: 'shared-content-hash',
     metadataKey,
     filepath,
+    relativePath: id,
+    libraryKey: 'default',
     type: 'folder',
     bundleSize: stat.size,
     mtime: stat.mtime.toISOString(),
@@ -109,6 +111,30 @@ test('AI snapshot resolves source metadata by metadataKey without hash peers', a
     'manga-a': 'AI Source A',
     'manga-b': 'AI Source B'
   })
+})
+
+test('audit and AI snapshots resolve canonical library paths instead of the physical filepath column', async t => {
+  const fixture = await makeFixture(t)
+  const filepath = path.join(fixture.library, 'manga-a')
+  await fs.promises.mkdir(filepath)
+  await fs.promises.writeFile(path.join(filepath, '001.jpg'), 'manga-a')
+  const stat = await fs.promises.stat(filepath)
+  await fixture.Manga.create({
+    id: 'manga-a', metadataKey: 'exhentai:100:a', hash: 'shared-content-hash',
+    filepath: path.join(fixture.root, 'old-library', 'manga-a'), relativePath: 'manga-a', libraryKey: 'fixture',
+    type: 'folder', bundleSize: stat.size, mtime: stat.mtime.toISOString(), status: 'tagged',
+    url: 'https://exhentai.org/g/100/a/'
+  })
+  await fixture.Metadata.create({ sourceKey: 'exhentai:100:a', title: 'Canonical source', url: 'https://exhentai.org/g/100/a/' })
+
+  const snapshot = await buildSnapshot({
+    library: fixture.library, libraryKey: 'fixture', databasePath: fixture.databasePath, metadataPath: fixture.metadataPath,
+    onProgress: () => {}, isCancelled: () => false
+  })
+  assert.equal(snapshot.books[0].raw.filepath, filepath)
+
+  const books = await loadAiBooks({ library: fixture.library, libraryKey: 'fixture', databasePath: fixture.databasePath, metadataPath: fixture.metadataPath })
+  assert.equal(books[0].filepath, filepath)
 })
 
 test('anomaly analysis matches Metadata by sourceKey and reports source-key orphans', () => {
@@ -195,6 +221,7 @@ test('anomaly source refresh restores a newly created source row after Manga com
   }
   await assert.rejects(executeApprovedActions({
     taskType: 'anomaly',
+    library: fixture.library,
     anomalyReport: {
       reportId: 'anomaly:source-refresh-failure',
       executable: true,

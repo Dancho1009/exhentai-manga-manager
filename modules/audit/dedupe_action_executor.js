@@ -1,3 +1,4 @@
+const { serializeAuditPaths } = require('./path_serialization.js')
 const fs = require('fs')
 const path = require('path')
 const { Op } = require('sequelize')
@@ -30,6 +31,7 @@ const executeApprovedDuplicates = async ({
   collectionList,
   saveCollectionList,
   library,
+  libraryKey = 'default',
   quarantineRoot: fallbackQuarantineRoot,
   rendererState,
   setProgress = async () => {},
@@ -43,11 +45,12 @@ const executeApprovedDuplicates = async ({
   const duplicateActions = getDedupeActions(dedupeReport, review)
   const totalActions = duplicateActions.reduce((sum, action) => sum + action.quarantineItems.length, 0)
   if (totalActions === 0) throw new Error('NO_APPROVED_ACTIONS')
-  const currentPaths = await Manga.findAll({ attributes: ['id', 'filepath'], raw: true })
+  const currentPaths = await Manga.findAll({ attributes: ['id', 'filepath', 'relativePath', 'libraryKey'], raw: true })
   const planned = planDedupeOperations(duplicateActions, currentPaths)
 
-  const context = createExecutionContext({ executionDir, auditStorePath, executionId, isCancelled })
+  const context = createExecutionContext({ executionDir, auditStorePath, executionId, isCancelled, library, libraryKey, quarantineRoot })
   const { backupDir, writeActionLog, assertNotCancelled } = context
+  const pathContext = { storePath: path.dirname(auditStorePath), library, libraryKey, quarantineRoot }
   const movedFiles = []
   const idMap = {}
   const droppedIds = new Set()
@@ -100,7 +103,7 @@ const executeApprovedDuplicates = async ({
     const beforeState = { mangas: await Manga.findAll({ where: { id: { [Op.in]: participantIds } }, raw: true }), metadata: originalMetadataRows,
       collections: collectionList, rendererState }
     const statePath = path.join(executionDir, 'dedupe-state.json')
-    await atomicWriteJson(statePath, { executionId, reportId: dedupeReport.reportId, review, before: beforeState })
+    await atomicWriteJson(statePath, serializeAuditPaths({ executionId, reportId: dedupeReport.reportId, review, before: beforeState }, pathContext))
 
     completed = 0
     for (const row of planned) {
@@ -115,14 +118,14 @@ const executeApprovedDuplicates = async ({
           reason: review.decisions[group.id]?.reason || '', source: item.filepath, target, bookId: item.id, keepId: keep?.id || null })
         if (mode === 'move') {
           await moveAndVerify(item.filepath, target)
-          movedFiles.push({ source: item.filepath, target })
+          movedFiles.push({ bookId: String(item.id), source: item.filepath, target })
           await writeActionLog({ status: 'file-verified', type: 'quarantine', mode, groupId: group.id, source: item.filepath, target, bookId: item.id, keepId: keep?.id || null })
         } else if (mode === 'split-folder') {
           const owned = await collectOwnedEntries(fs, item.filepath, row.nestedPaths)
           for (const source of owned) {
             const entryTarget = path.join(target, path.relative(item.filepath, source))
             await moveAndVerify(source, entryTarget)
-            movedFiles.push({ source, target: entryTarget })
+            movedFiles.push({ bookId: String(item.id), source, target: entryTarget })
             await writeActionLog({ status: 'file-verified', type: 'quarantine', mode, groupId: group.id, source, target: entryTarget, bookId: item.id, keepId: keep?.id || null })
           }
         }
@@ -227,9 +230,9 @@ const executeApprovedDuplicates = async ({
       await writeActionLog({ status: 'record-verified', type: 'quarantine', mode: row.mode, groupId: row.groupId,
         source: row.item.filepath, bookId: row.item.id, keepId: row.keep?.id || null }).catch(() => {})
     }
-    await atomicWriteJson(statePath, { executionId, reportId: dedupeReport.reportId, review, before: beforeState,
+    await atomicWriteJson(statePath, serializeAuditPaths({ executionId, reportId: dedupeReport.reportId, review, before: beforeState,
       after: { mangas: await Manga.findAll({ where: { id: { [Op.in]: participantIds } }, raw: true }), metadata: await snapshotMetadataRows(Metadata, affectedSourceKeys),
-        collections: nextCollections, rendererState: nextRendererState }, movedFiles }).catch(async error => {
+        collections: nextCollections, rendererState: nextRendererState }, movedFiles }, pathContext)).catch(async error => {
       await writeActionLog({ status: 'recovery-required', target: statePath, error: error.message }).catch(() => {})
     })
     await setProgress({ phase: 'writing-metadata', completed: totalActions, total: totalActions, phaseCompleted: totalActions, phaseTotal: totalActions, currentItem: null })

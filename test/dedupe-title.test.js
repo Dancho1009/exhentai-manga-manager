@@ -174,7 +174,7 @@ test('daily worker verifies same-issue editions without artist overlap and exclu
 
 test('old candidate reports are read-only and cannot be used as scoped verification bases', async t => {
   const fixture = await createFixture([{ id: 'a' }, { id: 'b' }]); t.after(fixture.cleanup)
-  const repository = new AuditReportRepository(fixture.root)
+  const repository = new AuditReportRepository(fixture.root, () => ({ library: fixture.library }))
   await repository.initialize()
   const report = await scan(fixture, {}, 'rules-current')
   const reportPath = path.join(fixture.auditStorePath, 'jobs', 'dedupe', report.jobId, 'report.json')
@@ -183,8 +183,8 @@ test('old candidate reports are read-only and cannot be used as scoped verificat
   const oldRevision = require('../modules/audit/utils.js').stableId(report.groups[0].items.map(item => [item.id, item.filepath, item.archiveSha256, item.contentProof, item.folderFingerprint, item.size, item.mtimeMs, item.sourceEvidence.fingerprint, item.metadataFingerprint, item.nestedBookIds.slice().sort()]))
   assert.notEqual(oldRevision, report.groups[0].evidenceRevision)
   const oldReport = { ...report }; delete oldReport.dedupeRulesVersion
-  await fs.promises.writeFile(reportPath, JSON.stringify(oldReport))
-  const outdated = await new AuditReportRepository(fixture.root).getReport('dedupe', state)
+  await repository.writeReport(reportPath, oldReport)
+  const outdated = await new AuditReportRepository(fixture.root, () => ({ library: fixture.library })).getReport('dedupe', state)
   assert.equal(outdated.outdatedRules, true)
   assert.equal(outdated.executable, false)
   const decision = { disposition: 'duplicate', evidenceRevision: report.groups[0].evidenceRevision,

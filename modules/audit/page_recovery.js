@@ -17,6 +17,7 @@ const { inspectBookHealth, extractImageSequenceNumber } = require('./archive_ins
 const { getBookFileSnapshot } = require('./ehviewer_repair.js')
 const { extractNhentaiId, getNhentaiRecoveryManifest, fetchNhentaiImage } = require('../nhentai.js')
 const { extractJmComicId, getJmComicRecoveryManifest, fetchJmComicImage } = require('../jmcomic.js')
+const { relativeStorePath, resolveStorePath, resolveLibraryPath } = require('../runtime/app_runtime.js')
 
 const isJmComicUrl = value => /(?:18comic|jmcomic|jm365|jm[-.]?comic)/i.test(String(value || ''))
 
@@ -377,7 +378,8 @@ const createSessionSummary = session => ({
   reportId: session.reportId,
   anomalyId: String(session.anomalyId || ''),
   bookId: String(session.bookId || ''),
-  filepath: session.filepath,
+  libraryKey: session.libraryKey,
+  relativePath: session.relativePath,
   bookType: session.bookType,
   source: session.source || null,
   sourceOffset: normalizeSourceOffset(session.sourceOffset),
@@ -405,7 +407,7 @@ const getSessionSummaryPath = jobDir => path.join(jobDir, 'summary.json')
 const getRecoveryRecordKey = summary => {
   const bookId = String(summary?.bookId || '').trim()
   if (bookId) return `book:${bookId}`
-  return `path:${normalizeEntryPath(summary?.filepath || '')}`
+  return `library:${summary.libraryKey}:${summary.relativePath}`
 }
 
 const listRecoveryRecords = async storePath => {
@@ -539,24 +541,60 @@ class PageRecoveryManager {
     return path.join(this.storePath, 'audit', 'page-recovery', 'jobs', recoveryId)
   }
 
+  resolveRecoveryBook(book) {
+    if (!book.libraryKey || !book.relativePath) throw new Error('PAGE_RECOVERY_BOOK_REFERENCE_INVALID')
+    return { ...book, filepath: resolveLibraryPath(this.getSetting().library, book.relativePath) }
+  }
+
+  toPersistedSession(session) {
+    const stored = toSerializableSession(session)
+    const jobDir = this.getJobDir(stored.recoveryId)
+    delete stored.filepath
+    for (const candidate of stored.candidates || []) {
+      for (const field of ['downloadPath', 'previewPath']) {
+        const relative = relativeStorePath(candidate[field], jobDir)
+        if (relative === null) throw new Error('PAGE_RECOVERY_JOB_PATH_INVALID')
+        candidate[field] = relative
+      }
+    }
+    if (stored.backupPath) {
+      const relative = relativeStorePath(stored.backupPath, jobDir)
+      if (relative === null) throw new Error('PAGE_RECOVERY_JOB_PATH_INVALID')
+      stored.backupPath = relative
+    }
+    return stored
+  }
+
+  toRuntimeSession(stored) {
+    const session = toSerializableSession(stored)
+    if (!session.bookId || !session.libraryKey) throw new Error('PAGE_RECOVERY_BOOK_REFERENCE_INVALID')
+    session.filepath = resolveLibraryPath(this.getSetting().library, session.relativePath)
+    const jobDir = this.getJobDir(session.recoveryId)
+    for (const candidate of session.candidates || []) {
+      candidate.downloadPath = resolveStorePath(jobDir, candidate.downloadPath)
+      candidate.previewPath = resolveStorePath(jobDir, candidate.previewPath)
+    }
+    if (session.backupPath) session.backupPath = resolveStorePath(jobDir, session.backupPath)
+    return session
+  }
+
   async saveSession(session) {
-    const serializable = toSerializableSession(session)
+    const serializable = this.toPersistedSession(session)
     const jobDir = this.getJobDir(serializable.recoveryId)
     await writeJson(path.join(jobDir, 'state.json'), serializable)
     await writeJson(getSessionSummaryPath(jobDir), createSessionSummary(serializable)).catch(() => {})
     this.sessions.set(serializable.recoveryId, serializable)
-    return serializable
+    return this.toRuntimeSession(serializable)
   }
 
   async getSession(recoveryId) {
     const normalized = String(recoveryId || '').trim()
     if (!normalized) throw new Error('PAGE_RECOVERY_ID_MISSING')
-    if (this.sessions.has(normalized)) return this.sessions.get(normalized)
+    if (this.sessions.has(normalized)) return this.toRuntimeSession(this.sessions.get(normalized))
     const stored = await readJson(path.join(this.getJobDir(normalized), 'state.json')).catch(() => null)
     if (!stored) throw new Error('PAGE_RECOVERY_SESSION_MISSING')
-    const session = toSerializableSession(stored)
-    this.sessions.set(normalized, session)
-    return session
+    this.sessions.set(normalized, stored)
+    return this.toRuntimeSession(stored)
   }
 
   async getLatestSession({ reportId, anomalyId, recoveryId } = {}) {
@@ -579,9 +617,10 @@ class PageRecoveryManager {
     const latestRecord = candidates.sort((left, right) => right.mtimeMs - left.mtimeMs)[0]
     const stored = latestRecord?.session || (latestRecord ? await readJson(latestRecord.statePath).catch(() => null) : null)
     if (!stored) return null
-    const latest = toSerializableSession(stored)
-    const book = await this.Manga.findByPk(latest.bookId, { raw: true }).catch(() => null)
-    if (!book || book.filepath !== latest.filepath) return null
+    const latest = this.toRuntimeSession(stored)
+    const bookReference = await this.Manga.findByPk(latest.bookId, { raw: true }).catch(() => null)
+    if (!bookReference || bookReference.libraryKey !== latest.libraryKey || bookReference.relativePath !== latest.relativePath) return null
+    const book = this.resolveRecoveryBook(bookReference)
     const currentSnapshot = await getBookFileSnapshot(book).catch(() => null)
     const legacyRemaining = latest.status === 'completed' ? normalizePageNumbers(latest.remainingMissingPages) : []
     const legacyPending = legacyRemaining.length > 0
@@ -649,7 +688,7 @@ class PageRecoveryManager {
       previousRemaining !== JSON.stringify(latest.remainingMissingPages || []) ||
       previousCandidateCount !== (Array.isArray(latest.candidates) ? latest.candidates.length : 0)
     if (changed) await this.saveSession(latest)
-    this.sessions.set(latest.recoveryId, latest)
+    this.sessions.set(latest.recoveryId, this.toPersistedSession(latest))
     return toSerializableSession(latest)
   }
 
@@ -726,8 +765,9 @@ class PageRecoveryManager {
     if (!report?.reportId || (report.stale && !isContinuablePageRecoveryReport(report))) throw new Error('PAGE_RECOVERY_REPORT_INVALID')
     const anomaly = (report.anomalies || []).find(item => String(item.id) === String(anomalyId))
     if (!anomaly || anomaly.type !== 'archive-image-sequence-gap' || !anomaly.bookId) throw new Error('PAGE_RECOVERY_ANOMALY_INVALID')
-    const book = await this.Manga.findByPk(anomaly.bookId, { raw: true })
-    if (!book?.filepath) throw new Error('PAGE_RECOVERY_BOOK_MISSING')
+    const bookReference = await this.Manga.findByPk(anomaly.bookId, { raw: true })
+    if (!bookReference) throw new Error('PAGE_RECOVERY_BOOK_MISSING')
+    const book = this.resolveRecoveryBook(bookReference)
     if (!['folder', 'zip'].includes(book.type)) throw new Error('PAGE_RECOVERY_FORMAT_UNSUPPORTED')
     const sourceInfo = this.resolveSource(anomaly, source, book, { sourceUrl, nhentaiId, jmcomicId })
     const identity = sourceInfo.type === 'ehentai' ? extractGalleryIdentity(sourceInfo.url) : null
@@ -790,6 +830,8 @@ class PageRecoveryManager {
       reportId: report.reportId,
       anomalyId: String(anomalyId),
       bookId: String(anomaly.bookId),
+      libraryKey: book.libraryKey,
+      relativePath: book.relativePath,
       filepath: book.filepath,
       bookType: book.type,
       sourceOffset,
@@ -1032,8 +1074,9 @@ class PageRecoveryManager {
     const selected = new Set((Array.isArray(candidateIds) ? candidateIds : []).map(String))
     const candidates = session.candidates.filter(item => selected.has(String(item.id)) && item.status === 'downloaded')
     if (candidates.length === 0) throw new Error('PAGE_RECOVERY_CANDIDATE_SELECTION_EMPTY')
-    const book = await this.Manga.findByPk(session.bookId, { raw: true })
-    if (!book || book.filepath !== session.filepath) throw new Error('PAGE_RECOVERY_BOOK_CHANGED')
+    const bookReference = await this.Manga.findByPk(session.bookId, { raw: true })
+    if (!bookReference || bookReference.libraryKey !== session.libraryKey || bookReference.relativePath !== session.relativePath) throw new Error('PAGE_RECOVERY_BOOK_CHANGED')
+    const book = this.resolveRecoveryBook(bookReference)
     const currentSnapshot = await getBookFileSnapshot(book)
     if (Number(currentSnapshot.bundleSize) !== Number(session.snapshot.bundleSize) || Number(currentSnapshot.mtimeMs) !== Number(session.snapshot.mtimeMs)) {
       throw new Error('PAGE_RECOVERY_STALE_FILE')
@@ -1089,6 +1132,7 @@ class PageRecoveryManager {
         backupPath = path.join(jobDir, 'backups', `original${archiveExtension || '.zip'}`)
         await fs.promises.mkdir(path.dirname(backupPath), { recursive: true })
         await fs.promises.copyFile(session.filepath, backupPath)
+        session.backupPath = backupPath
         rollbackPath = path.join(archiveDirectory, `.page-recovery-${nanoid(8)}.rollback${archiveExtension}`)
         await fs.promises.rename(session.filepath, rollbackPath)
         try {

@@ -1,5 +1,6 @@
 const path = require('path')
 const { extractMetadataSourceIdentity, isSameMetadataSource, normalizePath } = require('./utils.js')
+const { relativeLibraryPath } = require('../runtime/app_runtime.js')
 const { MANUAL_SOURCE_ANOMALY_TYPES } = require('./manual_source_action.js')
 const { getBatchSafeActionIds } = require('./action_policy.js')
 const { isEligiblePair, findEquivalentKeeperId, planDedupeOperations } = require('./dedupe_execution_plan.js')
@@ -290,7 +291,7 @@ const buildExecutionPreview = ({ taskType, report, review, library, collectionLi
         groupId, bookId: item.id, keepId: keep?.id || null, keepTitle: keep?.title || null, keepPath: keep?.filepath || null,
         referenceId: reference?.id || null, referenceTitle: reference?.title || null,
         title: item.title, source: item.filepath, mode, equivalent, physicalOwnerId: physicalOwnerId || null, nestedPaths,
-        relativeTarget: path.relative(library, item.filepath),
+        relativeTarget: relativeLibraryPath(item.filepath, library),
         target: ['record-only', 'shared-move'].includes(mode) ? null : path.join(quarantineRoot, '{executionId}', path.relative(library, item.filepath)),
         size: item.transferBytes ?? item.size, kind: group.kind,
         reason: normalizedReview.decisions[groupId]?.reason || '', uncoveredEntries: item.uncoveredEntries || [],
