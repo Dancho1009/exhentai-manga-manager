@@ -411,6 +411,35 @@ test('web settings follows desktop path behavior without a container restart', a
   assert.equal((await invalid.json()).error.code, 'INVALID_STORAGE_PATH')
 })
 
+test('web runtime reads canonical Manga paths without rewriting the physical filepath cache', async t => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'emm-web-canonical-start-'))
+  const library = path.join(root, 'Library')
+  const stale = path.join(root, 'old-library', 'book.cbz')
+  const current = path.join(library, 'book.cbz')
+  await fs.promises.mkdir(library, { recursive: true })
+  await fs.promises.writeFile(path.join(root, 'setting.json'), JSON.stringify({ library }))
+  const { prepareMangaModel, prepareMetadataModel } = require('../modules/database.js')
+  const seedManga = prepareMangaModel(path.join(root, 'database.sqlite'))
+  await seedManga.sync()
+  await seedManga.create({ id: 'canonical-start', filepath: stale, relativePath: 'book.cbz', libraryKey: 'default', type: 'zip', status: 'non-tag' })
+  await seedManga.sequelize.close()
+  const seedMetadata = prepareMetadataModel(path.join(root, 'metadata.sqlite'))
+  await seedMetadata.sync()
+  await seedMetadata.sequelize.close()
+
+  const instance = createServer({ storePath: root, libraryPath: library, staticRoot: path.join(root, 'missing-dist') })
+  await instance.runtime.ready
+  t.after(async () => {
+    await instance.close()
+    await fs.promises.rm(root, { recursive: true, force: true })
+  })
+
+  const books = await instance.runtime.library.load({ scan: false })
+  assert.equal(books.find(book => book.id === 'canonical-start').filepath, current)
+  const [row] = await instance.runtime.Manga.sequelize.query('SELECT filepath, relativePath, libraryKey FROM Mangas WHERE id = \'canonical-start\'')
+  assert.deepEqual(row[0], { filepath: stale, relativePath: 'book.cbz', libraryKey: 'default' })
+})
+
 test('web auth supports a browser cookie session in addition to API bearer auth', async t => {
   const storePath = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'emm-web-auth-'))
   const instance = createServer({ storePath, authToken: 'cookie-password', staticRoot: path.join(storePath, 'missing-dist') })
@@ -498,6 +527,34 @@ test('books endpoint returns the complete library without a search filter', asyn
   assert.deepEqual((await filtered.json()).data.map(book => book.id).sort(), ['left', 'right'])
 })
 
+test('web API resolves store-relative Manga covers before creating asset URLs', async t => {
+  const storePath = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'emm-web-relative-cover-'))
+  const library = path.join(storePath, 'Library')
+  await fs.promises.mkdir(library, { recursive: true })
+  const cover = path.join(storePath, 'cover', 'canonical.png')
+  await fs.promises.mkdir(path.dirname(cover), { recursive: true })
+  await fs.promises.copyFile(path.join(__dirname, '..', 'public', 'icon.png'), cover)
+  const instance = createServer({ storePath, libraryPath: library, staticRoot: path.join(storePath, 'missing-dist') })
+  await instance.runtime.ready
+  await instance.runtime.Manga.create({ id: 'canonical-cover', title: 'Canonical cover', filepath: path.join(storePath, 'old-library', 'stale.cbz'),
+    relativePath: 'nested/book.cbz', libraryKey: instance.runtime.platform.libraryKey, coverPath: 'cover/canonical.png', type: 'folder', status: 'non-tag' })
+  const server = await new Promise(resolve => {
+    const listener = instance.app.listen(0, '127.0.0.1', () => resolve(listener))
+  })
+  t.after(async () => {
+    await instance.close()
+    await new Promise(resolve => server.close(resolve))
+    await fs.promises.rm(storePath, { recursive: true, force: true })
+  })
+  const base = `http://127.0.0.1:${server.address().port}/api/v1`
+  const books = await fetch(`${base}/books`)
+  assert.equal(books.status, 200)
+  const book = (await books.json()).data.find(item => item.id === 'canonical-cover')
+  assert.match(book.coverPath, /^\/api\/v1\/assets\//)
+  assert.equal((await fetch(`http://127.0.0.1:${server.address().port}${book.coverPath}`)).status, 200)
+  assert.equal((await fetch(`${base}/books/canonical-cover/cover`)).status, 200)
+})
+
 test('web reader exposes extracted images through authenticated asset URLs', async t => {
   const { createFixture } = require('./fixtures/dedupe-fixture.cjs')
   const image = fs.readFileSync(path.join(__dirname, '..', 'public', 'icon.png'))
@@ -513,6 +570,7 @@ test('web reader exposes extracted images through authenticated asset URLs', asy
     await fixture.cleanup()
   })
   const base = `http://127.0.0.1:${server.address().port}/api/v1`
+  assert.equal(instance.runtime.platform.paths.libraryPath, fixture.library)
   const opened = await fetch(`${base}/library/reader`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ bookId: 'reader' })
   })

@@ -6,6 +6,14 @@ const path = require('node:path')
 const { createServer } = require('../server/index.js')
 const { runSmoke } = require('../scripts/docker-smoke.cjs')
 
+test('Docker starts through the Web format bootstrap and keeps the data mounts', async () => {
+  const dockerfile = await fs.readFile(path.join(__dirname, '..', 'Dockerfile'), 'utf8')
+  const compose = await fs.readFile(path.join(__dirname, '..', 'docker-compose.yml'), 'utf8')
+  assert.match(dockerfile, /CMD \["node", "scripts\/web-bootstrap\.cjs"\]/)
+  assert.match(compose, /- "\.\/data:\/data"/)
+  assert.match(compose, /\/volume3\/homes\/Dancho\/备份\/EhViewer:\/volume3\/homes\/Dancho\/备份\/EhViewer/)
+})
+
 test('Docker smoke probe verifies health, authenticated HTTP, and initial SSE state', async t => {
   const storePath = await fs.mkdtemp(path.join(os.tmpdir(), 'emm-docker-smoke-'))
   const instance = createServer({ storePath, authToken: 'smoke-password', staticRoot: path.join(storePath, 'missing-dist') })

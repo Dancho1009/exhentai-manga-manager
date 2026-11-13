@@ -4,7 +4,7 @@ const crypto = require('node:crypto')
 const { fileURLToPath } = require('node:url')
 const express = require('express')
 const { createWebRuntime } = require('./runtime.js')
-const { resolveStoragePath } = require('../modules/runtime/app_runtime.js')
+const { resolveStoragePath, resolveStorePath } = require('../modules/runtime/app_runtime.js')
 const { success, failure } = require('../modules/api_contract.js')
 const { createLanraragiRouter } = require('./lanraragi.js')
 
@@ -140,7 +140,11 @@ const createServer = (options = {}) => {
   // Assets receive an HTTP URL only after being returned by an application operation.
   const assetUrl = filename => {
     if (!filename || !/\.(?:jpe?g|png|gif|webp|avif|bmp)$/i.test(filename)) return null
-    const absolute = path.resolve(filename)
+    let absolute
+    if (path.isAbsolute(filename)) absolute = path.resolve(filename)
+    else {
+      try { absolute = resolveStorePath(runtime.storePath, filename) } catch { return null }
+    }
     if (![runtime.storePath, runtime.libraryPath].some(root => {
       const relative = path.relative(root, absolute)
       return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
@@ -202,6 +206,7 @@ const createServer = (options = {}) => {
       runtime.setting.ai = currentAi
       runtime.libraryPath = configuredPaths.library
       runtime.quarantinePath = configuredPaths.defaultQuarantineRoot
+      runtime.Manga.setPathContext?.({ libraryRoot: configuredPaths.library, storePath: runtime.storePath, libraryKey: runtime.platform.libraryKey })
       await runtime.persistSetting()
     })
     runtime.events.emit('setting:changed', runtime.setting)

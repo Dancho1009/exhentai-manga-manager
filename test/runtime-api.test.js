@@ -5,6 +5,15 @@ const path = require('node:path')
 
 const loadModule = async file => import(`data:text/javascript;base64,${Buffer.from(await fs.readFile(path.join(__dirname, '..', 'src', 'runtime', file))).toString('base64')}`)
 
+test('desktop data directory methods use the named runtime surface', async () => {
+  const { createDesktopRuntime } = await loadModule('desktop.js')
+  const calls = []
+  const api = createDesktopRuntime({ getDataDirectory: async () => ({ dataDir: 'D:\\EMM\\data' }), migrateDataDirectory: async target => { calls.push(target); return { restarting: true } } })
+  assert.deepEqual(await api.getDataDirectory(), { dataDir: 'D:\\EMM\\data' })
+  assert.deepEqual(await api.migrateDataDirectory('E:\\EMM-data'), { restarting: true })
+  assert.deepEqual(calls, ['E:\\EMM-data'])
+})
+
 test('web login re-prompts after a wrong password while requests and SSE share the same session', async () => {
   const { createWebRuntime } = await loadModule('web.js')
   const prompts = [], requests = [], sources = []

@@ -30,4 +30,4 @@ VOLUME ["/data"]
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
   CMD ["node", "scripts/healthcheck.cjs"]
-CMD ["node", "server/index.js"]
+CMD ["node", "scripts/web-bootstrap.cjs"]

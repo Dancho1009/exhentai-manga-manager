@@ -8,7 +8,7 @@ const { HttpsProxyAgent } = require('https-proxy-agent')
 const { createAppRuntime, resolveStoragePath, discoverStorageRoots } = require('../modules/runtime/app_runtime.js')
 const { createWebSafeStorage } = require('../modules/runtime/web_safe_storage.js')
 const { createAppService } = require('../modules/app_service.js')
-const { prepareMangaModel, prepareMetadataModel, ensureMangaPathFields } = require('../modules/database.js')
+const { prepareMangaModel, prepareMetadataModel } = require('../modules/database.js')
 const { LibraryTaskCoordinator } = require('../modules/audit/task_coordinator.js')
 const { AuditWorkspaceManager } = require('../modules/audit/job_manager.js')
 const { DedupeReviewService } = require('../modules/audit/dedupe_review_service.js')
@@ -54,7 +54,7 @@ const createWebRuntime = (options = {}) => {
     const settingPath = path.join(storePath, 'setting.json')
     const savedSetting = await readJson(settingPath, {})
     const savedPath = (key, fallback) => savedSetting[key] === undefined ? fallback : savedSetting[key]
-    const libraryPath = await resolveStoragePath(savedPath('library', storageRoot), { storageRoots: activeStorageRoots })
+    const libraryPath = await resolveStoragePath(savedPath('library', options.libraryDir || options.libraryPath || storageRoot), { storageRoots: activeStorageRoots })
     const metadataDefaultDirectory = options.metadataDirectory || (options.metadataPath
       ? path.dirname(options.metadataPath)
       : options.storePath ? storePath : storageRoot)
@@ -94,9 +94,10 @@ const createWebRuntime = (options = {}) => {
     const Manga = prepareMangaModel(databasePath)
     let Metadata = prepareMetadataModel(metadataSqliteFile)
     await Promise.all([Manga.sync(), Metadata.sync()])
-    await ensureMangaPathFields(Manga, { libraryRoot: libraryPath, libraryKey: platform.libraryKey, toLocalPath: platform.toLocalPath })
+    Manga.setPathContext?.({ libraryRoot: libraryPath, storePath, libraryKey: platform.libraryKey })
     const coordinator = new LibraryTaskCoordinator()
-    const manager = new AuditWorkspaceManager({ storePath, coordinator, logger: appLogger, taskRegistry })
+    const manager = new AuditWorkspaceManager({ storePath, coordinator, logger: appLogger, taskRegistry,
+      getPathContext: () => ({ library: setting.library || libraryPath, libraryKey: platform.libraryKey, metadataPath: metadataSqliteFile, quarantineRoot: setting.defaultQuarantineRoot || platform.paths.quarantinePath }) })
     const dedupe = new DedupeReviewService({ manager, previewRoot: path.join(tempPath, 'dedupe-preview'), sevenZipPath })
     const books = createBookDetailService({ Manga, getMetadata: () => Metadata })
     const recovery = new PageRecoveryManager({ storePath, Manga, getSetting: () => setting, sevenZipPath })
@@ -110,7 +111,7 @@ const createWebRuntime = (options = {}) => {
     const aiService = createAiService({ getConfig: () => setting.ai, getApiKey: () => credentials.get(),
       getOAuthCredential: (provider, request) => oauth.getCredential(provider, request), fetchImpl, traceStore: traces, logger: aiLogger })
     const aiReview = new AiReviewService({ storePath, coordinator, aiService, getConfig: () => setting.ai,
-      loadBooks: () => loadAiBooks({ databasePath, metadataPath: metadataSqliteFile }), getDedupeReport: () => manager.getReport('dedupe'), traceStore: traces, logger: aiLogger })
+      loadBooks: () => loadAiBooks({ library: setting.library, storePath, libraryKey: platform.libraryKey, databasePath, metadataPath: metadataSqliteFile }), getDedupeReport: () => manager.getReport('dedupe'), traceStore: traces, logger: aiLogger })
     const service = createAppService({ runtime: platform, setting, collectionList, Manga, getMetadata: () => Metadata,
       getMetadataPath: () => metadataSqliteFile,
       libraryTaskCoordinator: coordinator, auditWorkspaceManager: manager, dedupeReviewService: dedupe,
