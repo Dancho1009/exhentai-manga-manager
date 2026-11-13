@@ -118,6 +118,28 @@ test('shared library save persists stable path identity and rejects paths outsid
   await assert.rejects(app.saveBook({ id: 'book-1', filepath: '/outside/book.cbz' }), error => error.message === 'LIBRARY_PATH_OUTSIDE_LIBRARY')
 })
 
+test('shared library operation reads raw Manga and Metadata records without mutation coordination', async () => {
+  const calls = []
+  const manga = { id: 'book-1', metadataKey: 'exhentai:1:token', hash: 'hash-1', title: 'Local title' }
+  const metadata = { sourceKey: 'exhentai:1:token', title: 'Source title' }
+  const Manga = { findByPk: async (id, options) => { calls.push(['manga', id, options]); return manga } }
+  const Metadata = { findByPk: async (key, options) => { calls.push(['metadata', key, options]); return metadata } }
+  const coordinator = {
+    runMutation: async () => { throw new Error('MUTATION_COORDINATOR_MUST_NOT_RUN') },
+    getState: () => ({})
+  }
+  const app = createLibraryApplication({
+    runtime: { libraryKey: 'fixture', paths: { libraryPath: '/library', storePath: '/data', tempPath: '/tmp', coverPath: '/data/cover', viewerPath: '/data/viewer', sevenZipPath: '/usr/bin/7zz' }, capabilities: { canMutateLibrary: true } },
+    Manga, getMetadata: () => Metadata, getSetting: () => ({ library: '/library' }), coordinator
+  })
+
+  assert.deepEqual(await app.operation('get-book-records', ['book-1']), { manga, metadata })
+  assert.deepEqual(calls, [
+    ['manga', 'book-1', { raw: true }],
+    ['metadata', 'exhentai:1:token', { raw: true }]
+  ])
+})
+
 test('shared library save stores an absolute cover as a store-relative path', async t => {
   const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'emm-canonical-save-'))
   t.after(() => fs.promises.rm(root, { recursive: true, force: true }))

@@ -371,6 +371,14 @@ test('web settings follows desktop path behavior without a container restart', a
   const before = await fetch(`${base}/books`)
   assert.equal(before.status, 200)
   assert.equal((await before.json()).data[0].title, 'Old metadata')
+  const recordsBefore = await fetch(`${base}/library/operation/get-book-records`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ args: ['persisted-book'] })
+  })
+  assert.equal(recordsBefore.status, 200)
+  assert.deepEqual((await recordsBefore.json()).data, {
+    manga: await instance.runtime.Manga.findByPk('persisted-book', { raw: true }),
+    metadata: await instance.runtime.Metadata.findByPk('persisted-source', { raw: true })
+  })
   const update = await fetch(`${base}/settings`, {
     method: 'PUT',
     headers: { 'content-type': 'application/json' },
@@ -395,6 +403,11 @@ test('web settings follows desktop path behavior without a container restart', a
   const afterMetadata = await fetch(`${base}/books`)
   assert.equal(afterMetadata.status, 200)
   assert.equal((await afterMetadata.json()).data[0].title, 'New metadata')
+  const recordsAfter = await fetch(`${base}/library/operation/get-book-records`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ args: ['persisted-book'] })
+  })
+  assert.equal(recordsAfter.status, 200)
+  assert.equal((await recordsAfter.json()).data.metadata.title, 'New metadata')
   const persisted = JSON.parse(await fs.promises.readFile(path.join(dataRoot, 'setting.json'), 'utf8'))
   assert.deepEqual(Object.fromEntries(Object.keys(selectedPaths).map(key => [key, persisted[key]])), normalizeSettingPathRefs(selectedPaths, dataRoot))
   const beforeScan = await instance.runtime.library.load({ scan: false })

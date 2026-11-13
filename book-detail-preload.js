@@ -5,6 +5,7 @@ const invokeChannels = new Set([
   'book-detail:get-context',
   'book-detail:get-book',
   'book-detail:get-tag-catalog',
+  'get-book-records',
   'book-detail:search-books',
   'book-detail:navigate',
   'book-detail:close-window',

@@ -54,6 +54,7 @@ const libraryChannels = {
   'get-ex-webpage': 'get-ex-webpage',
   'post-data-ex': 'post-data-ex',
   'get-folder-tree': 'get-folder-tree',
+  'get-book-records': 'get-book-records',
   'delete-local-book': 'delete-local-book',
   'move-local-book': 'move-local-book',
   'use-new-cover': 'use-new-cover',

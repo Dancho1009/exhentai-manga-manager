@@ -228,6 +228,19 @@ const createBookDetailService = ({ Manga, getMetadata } = {}) => {
     return mergeEffectiveBook({ manga, metadata })
   }
 
+  const getBookRecordsById = async value => {
+    const bookId = normalizeBookId(value)
+    if (!bookId) return null
+
+    const manga = await Manga.findByPk(bookId, { raw: true })
+    if (!manga) return null
+
+    const metadata = manga.metadataKey
+      ? await getMetadata().findByPk(manga.metadataKey, { raw: true })
+      : null
+    return { manga, metadata }
+  }
+
   const getTagCatalog = async ({ force = false } = {}) => {
     if (tagCatalogCache && !force) return tagCatalogCache
     const catalog = new Map()
@@ -249,7 +262,7 @@ const createBookDetailService = ({ Manga, getMetadata } = {}) => {
     return books.filter(book => matchesBookSearch(book, request))
   }
 
-  return { getEffectiveBookById, getEffectiveBooks, getTagCatalog, searchEffectiveBooks, invalidateTagCatalog }
+  return { getEffectiveBookById, getEffectiveBooks, getBookRecordsById, getTagCatalog, searchEffectiveBooks, invalidateTagCatalog }
 }
 
 module.exports = {

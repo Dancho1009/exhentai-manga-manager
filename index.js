@@ -1692,6 +1692,11 @@ ipcMain.handle('book-detail:get-tag-catalog', async () => {
   return await desktopLibrary.getTagCatalog()
 })
 
+ipcMain.handle('get-book-records', async (_event, bookId) => {
+  await databaseReady
+  return desktopLibrary.operation('get-book-records', [bookId])
+})
+
 ipcMain.handle('book-detail:search-books', async (event, request = {}) => {
   await databaseReady
   return await desktopLibrary.searchBooks(request)

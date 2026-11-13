@@ -114,6 +114,67 @@ test('reads effective source fields through metadataKey and keeps Manga-local fi
   assert.equal(result.coverPath, manga.coverPath)
 })
 
+test('reads complete Manga and Metadata rows through metadataKey without hash lookup', async () => {
+  const manga = {
+    id: 'book-1', metadataKey: 'source-1', hash: 'local-hash', title: 'legacy title',
+    tags: '{"legacy":["local"]}', filepath: 'Library/book-1.cbz'
+  }
+  const metadata = {
+    sourceKey: 'source-1', title: 'source title', hash: 'metadata-hash',
+    tags: '{"artist":["source"]}', url: 'https://example.test/source-1'
+  }
+  const mangaCalls = []
+  const metadataCalls = []
+  const Manga = {
+    findByPk: async (id, options) => { mangaCalls.push([id, options]); return manga },
+    findAll: async () => []
+  }
+  const Metadata = {
+    findByPk: async (key, options) => { metadataCalls.push([key, options]); return metadata },
+    findAll: async () => []
+  }
+  const service = createBookDetailService({ Manga, getMetadata: () => Metadata })
+
+  assert.deepEqual(await service.getBookRecordsById('book-1'), { manga, metadata })
+  assert.deepEqual(mangaCalls, [['book-1', { raw: true }]])
+  assert.deepEqual(metadataCalls, [['source-1', { raw: true }]])
+})
+
+test('returns only the local row when metadataKey or Manga is missing', async () => {
+  const manga = { id: 'book-1', metadataKey: null, hash: 'local-hash' }
+  let metadataCalls = 0
+  const Manga = {
+    findByPk: async id => id === 'book-1' ? manga : null,
+    findAll: async () => []
+  }
+  const Metadata = {
+    findByPk: async () => { metadataCalls += 1; return null },
+    findAll: async () => []
+  }
+  const service = createBookDetailService({ Manga, getMetadata: () => Metadata })
+
+  assert.deepEqual(await service.getBookRecordsById('book-1'), { manga, metadata: null })
+  assert.equal(metadataCalls, 0)
+  assert.equal(await service.getBookRecordsById('missing'), null)
+})
+
+test('returns null metadata when metadataKey has no matching Metadata row', async () => {
+  const manga = { id: 'book-2', metadataKey: 'missing-source', hash: 'local-hash' }
+  const metadataCalls = []
+  const Manga = {
+    findByPk: async () => manga,
+    findAll: async () => []
+  }
+  const Metadata = {
+    findByPk: async key => { metadataCalls.push(key); return null },
+    findAll: async () => []
+  }
+  const service = createBookDetailService({ Manga, getMetadata: () => Metadata })
+
+  assert.deepEqual(await service.getBookRecordsById('book-2'), { manga, metadata: null })
+  assert.deepEqual(metadataCalls, ['missing-source'])
+})
+
 test('clears source fields when metadataKey or Metadata is missing without legacy fallback', () => {
   const manga = {
     id: '7', hash: 'same-content', metadataKey: null, filepath: 'book.zip', coverPath: 'cover.webp',

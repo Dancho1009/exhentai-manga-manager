@@ -14,6 +14,16 @@ test('desktop data directory methods use the named runtime surface', async () =>
   assert.deepEqual(calls, ['E:\\EMM-data'])
 })
 
+test('desktop library operation exposes raw book record lookup through its allowlist', async () => {
+  const { createDesktopRuntime } = await loadModule('desktop.js')
+  const calls = []
+  const api = createDesktopRuntime({
+    ipcRenderer: { invoke: async (channel, ...args) => { calls.push({ channel, args }); return { manga: { id: 'book-1' }, metadata: null } } }
+  })
+  assert.deepEqual(await api.library.operation('get-book-records', ['book-1']), { manga: { id: 'book-1' }, metadata: null })
+  assert.deepEqual(calls, [{ channel: 'get-book-records', args: ['book-1'] }])
+})
+
 test('web login re-prompts after a wrong password while requests and SSE share the same session', async () => {
   const { createWebRuntime } = await loadModule('web.js')
   const prompts = [], requests = [], sources = []
@@ -113,6 +123,20 @@ test('web runtime reads actual API values and sends review edits through PUT', a
   assert.equal(requests[1].method, 'PUT')
   assert.deepEqual(JSON.parse(requests[1].body), review)
   assert.equal(requests[1].credentials, 'same-origin')
+})
+
+test('web library operation posts the raw book record lookup contract', async () => {
+  const { createWebRuntime } = await loadModule('web.js')
+  const requests = []
+  const result = { manga: { id: 'book-1' }, metadata: { sourceKey: 'source-1' } }
+  const api = createWebRuntime({ fetchImpl: async (url, options) => {
+    requests.push({ url, ...options })
+    return { ok: true, status: 200, json: async () => result }
+  } })
+  assert.deepEqual(await api.library.operation('get-book-records', ['book-1']), result)
+  assert.equal(requests[0].url, '/api/v1/library/operation/get-book-records')
+  assert.equal(requests[0].method, 'POST')
+  assert.deepEqual(JSON.parse(requests[0].body), { args: ['book-1'] })
 })
 
 test('web runtime sends the quarantine root through the existing settings API', async () => {
@@ -494,7 +518,8 @@ test('renderer bridge uses the explicit app API when the generic IPC bridge is a
   const { ipcRenderer } = createRendererBridge({ runtime: { runtime: 'desktop' }, browser: { appApi } })
   assert.deepEqual(await ipcRenderer.invoke('load-setting'), { language: 'zh-CN' })
   assert.equal(await ipcRenderer.invoke('load-tag-translation'), true)
-  assert.deepEqual(calls, [['load-tag-translation', []]])
+  assert.equal(await ipcRenderer.invoke('get-book-records', 'book-1'), true)
+  assert.deepEqual(calls, [['load-tag-translation', []], ['get-book-records', ['book-1']]])
   assert.equal(ipcRenderer.sendSync('get-path-sep'), '\\')
   await assert.rejects(ipcRenderer.invoke('unsupported-channel'), /Unsupported desktop renderer action/)
 })

@@ -512,6 +512,7 @@ const createLibraryApplication = ({ runtime, Manga, getMetadata, getSetting, get
   }
   const operation = async (name, args = []) => {
     if (name === 'get-folder-tree') return getFolderTree(args[0])
+    if (name === 'get-book-records') return books.getBookRecordsById(args[0])
     if (name === 'delete-image') return coordinator.runMutation('delete-image', () => {
       assertWritable()
       return deleteImageFromBook(args[0], assertLibraryPath(args[1]), args[2], { sevenZipPath: paths.sevenZipPath })

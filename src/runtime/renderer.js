@@ -6,6 +6,7 @@ const libraryOperations = new Set([
   'get-ehviewer-data', 'nhentai-search', 'nhentai-metadata', 'nhentai-comments',
   'ehentai:get-availability', 'ehentai:get-metadata', 'ehentai:get-page',
   'get-ex-webpage', 'post-data-ex', 'get-folder-tree', 'delete-local-book',
+  'get-book-records',
   'move-local-book', 'use-new-cover', 'delete-image', 'update-tag-translation', 'load-tag-translation'
 ])
 
