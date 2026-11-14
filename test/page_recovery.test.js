@@ -778,7 +778,7 @@ test('page recovery keeps confirmed internal gaps when a leading gap is not anch
   }
 })
 
-test('page recovery writes a selected page into a CBZ and keeps an original backup', async () => {
+test('page recovery writes a selected page into a CBZ and releases completed task files', async () => {
   const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'page-recovery-cbz-'))
   const archivePath = path.join(root, `${'x'.repeat(150)}.cbz`)
   const imageBuffer = await sharp({ create: { width: 18, height: 28, channels: 3, background: '#663399' } }).png().toBuffer()
@@ -818,7 +818,9 @@ test('page recovery writes a selected page into a CBZ and keeps an original back
     const result = await manager.apply({ report, recoveryId: session.recoveryId, candidateIds: [session.candidates[0].id] })
     assert.equal(result.health.imageSequence.gapCount, 0)
     assert.equal(new AdmZip(archivePath).getEntry('page-0002.png')?.getData().length, imageBuffer.length)
-    assert.equal(await fs.promises.readdir(path.join(root, 'audit', 'page-recovery', 'jobs', session.recoveryId, 'backups')).then(files => files.includes('original.cbz')), true)
+    assert.equal(fs.existsSync(path.join(manager.getJobDir(session.recoveryId), 'backups')), false)
+    assert.equal(fs.existsSync(session.candidates[0].downloadPath), false)
+    assert.equal(fs.existsSync(session.candidates[0].previewPath), false)
   } finally {
     await fs.promises.rm(root, { recursive: true, force: true })
   }
@@ -912,6 +914,28 @@ test('page recovery persists logical book references and job-relative candidate 
   assert.deepEqual(await fs.promises.readFile(restored.candidates[0].downloadPath), await fixture.imageForPage(19))
 })
 
+test('page recovery does not persist preview data URLs in state', async t => {
+  const fixture = await createOffsetRecoveryFixture(t, { sourceEnd: 22 })
+  const session = (await fixture.manager.fetchSelectedPages({ report: fixture.report, anomalyId: 'offset-gap', pageNumbers: [19] })).session
+  const stored = JSON.parse(await fs.promises.readFile(path.join(fixture.manager.getJobDir(session.recoveryId), 'state.json'), 'utf8'))
+  assert.doesNotMatch(JSON.stringify(stored), /data:image\/jpeg;base64,/)
+  const restarted = new PageRecoveryManager(fixture.options)
+  const restored = await restarted.getSession(session.recoveryId)
+  assert.match(restored.candidates[0].previewDataUrl, /^data:image\/jpeg;base64,/)
+  assert.match(restored.candidates[0].localContext.previous.previewDataUrl, /^data:image\/jpeg;base64,/)
+})
+
+test('page recovery restores fetched neighboring previews after restart without storing base64', async t => {
+  const fixture = await createOffsetRecoveryFixture(t, { missing: [19, 20] })
+  const session = (await fixture.manager.fetchSelectedPages({ report: fixture.report, anomalyId: 'offset-gap', pageNumbers: [19, 20] })).session
+  const restarted = new PageRecoveryManager(fixture.options)
+  const restored = await restarted.getSession(session.recoveryId)
+  assert.equal(restored.candidates[0].localContext.next.status, 'fetched')
+  assert.equal(restored.candidates[0].localContext.next.previewDataUrl, restored.candidates[1].previewDataUrl)
+  const state = await fs.promises.readFile(path.join(restarted.getJobDir(session.recoveryId), 'state.json'), 'utf8')
+  assert.doesNotMatch(state, /data:image\/jpeg;base64,/)
+})
+
 for (const archive of [false, true]) {
   test(`page recovery resumes ${archive ? 'CBZ' : 'folder'} apply after moving store, jobs and library roots`, async t => {
     const fixture = await createOffsetRecoveryFixture(t, { sourceEnd: 22, missing: [19, 20], archive })
@@ -954,7 +978,7 @@ for (const archive of [false, true]) {
     assert.deepEqual(await readPage('page-0020.png'), await fixture.imageForPage(20))
     const finalState = JSON.parse(await fs.promises.readFile(path.join(finalRestart.getJobDir(remaining.recoveryId), 'state.json'), 'utf8'))
     assert.equal(Object.hasOwn(finalState, 'filepath'), false)
-    assert.equal(finalState.candidates[0].downloadPath, 'downloads/page-000020.png')
+    assert.deepEqual(finalState.candidates, [])
   })
 }
 
@@ -1033,7 +1057,7 @@ for (const source of ['ehentai', 'exhentai', 'nhentai', 'jmcomic']) {
       assert.deepEqual(await readPage('page-0021.png'), fixture.localBuffer)
       if (fixture.book.type === 'zip') {
         assert.equal(new AdmZip(filepath).getEntry('notes.txt').getData().toString(), 'preserve local attachment')
-        assert.equal(fs.existsSync(path.join(restarted.getJobDir(session.recoveryId), 'backups', 'original.cbz')), true)
+        assert.equal(fs.existsSync(path.join(restarted.getJobDir(session.recoveryId), 'backups', 'original.cbz')), false)
       }
     })
   }

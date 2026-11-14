@@ -551,6 +551,10 @@ class PageRecoveryManager {
     const jobDir = this.getJobDir(stored.recoveryId)
     delete stored.filepath
     for (const candidate of stored.candidates || []) {
+      delete candidate.previewDataUrl
+      for (const neighbor of [candidate.localContext?.previous, candidate.localContext?.next]) {
+        if (neighbor) delete neighbor.previewDataUrl
+      }
       for (const field of ['downloadPath', 'previewPath']) {
         const relative = relativeStorePath(candidate[field], jobDir)
         if (relative === null) throw new Error('PAGE_RECOVERY_JOB_PATH_INVALID')
@@ -563,6 +567,34 @@ class PageRecoveryManager {
       stored.backupPath = relative
     }
     return stored
+  }
+
+  async hydratePreviewData(session) {
+    const readPreview = async filepath => {
+      if (!filepath) return null
+      try {
+        return `data:image/jpeg;base64,${(await fs.promises.readFile(filepath)).toString('base64')}`
+      } catch (error) {
+        if (error.code === 'ENOENT') return null
+        throw error
+      }
+    }
+    const candidates = session.candidates || []
+    const localPaths = [...new Set(candidates.flatMap(candidate => [candidate.localContext?.previous, candidate.localContext?.next])
+      .filter(neighbor => neighbor?.path && neighbor.status !== 'fetched').map(neighbor => neighbor.path))]
+    const localPreviews = localPaths.length
+      ? await readLocalPagePreviews({ type: session.bookType, filepath: session.filepath }, localPaths)
+      : new Map()
+    await Promise.all(candidates.map(async candidate => {
+      candidate.previewDataUrl = await readPreview(candidate.previewPath)
+      for (const neighbor of [candidate.localContext?.previous, candidate.localContext?.next]) {
+        if (!neighbor?.path || neighbor.status === 'fetched') continue
+        neighbor.previewDataUrl = localPreviews.get(neighbor.path) || null
+        if (neighbor.previewDataUrl) neighbor.status = 'available'
+      }
+    }))
+    linkFetchedNeighborPages(candidates)
+    return session
   }
 
   toRuntimeSession(stored) {
@@ -584,17 +616,17 @@ class PageRecoveryManager {
     await writeJson(path.join(jobDir, 'state.json'), serializable)
     await writeJson(getSessionSummaryPath(jobDir), createSessionSummary(serializable)).catch(() => {})
     this.sessions.set(serializable.recoveryId, serializable)
-    return this.toRuntimeSession(serializable)
+    return session
   }
 
   async getSession(recoveryId) {
     const normalized = String(recoveryId || '').trim()
     if (!normalized) throw new Error('PAGE_RECOVERY_ID_MISSING')
-    if (this.sessions.has(normalized)) return this.toRuntimeSession(this.sessions.get(normalized))
+    if (this.sessions.has(normalized)) return this.hydratePreviewData(this.toRuntimeSession(this.sessions.get(normalized)))
     const stored = await readJson(path.join(this.getJobDir(normalized), 'state.json')).catch(() => null)
     if (!stored) throw new Error('PAGE_RECOVERY_SESSION_MISSING')
     this.sessions.set(normalized, stored)
-    return this.toRuntimeSession(stored)
+    return this.hydratePreviewData(this.toRuntimeSession(stored))
   }
 
   async getLatestSession({ reportId, anomalyId, recoveryId } = {}) {
@@ -617,7 +649,7 @@ class PageRecoveryManager {
     const latestRecord = candidates.sort((left, right) => right.mtimeMs - left.mtimeMs)[0]
     const stored = latestRecord?.session || (latestRecord ? await readJson(latestRecord.statePath).catch(() => null) : null)
     if (!stored) return null
-    const latest = this.toRuntimeSession(stored)
+    const latest = await this.hydratePreviewData(this.toRuntimeSession(stored))
     const bookReference = await this.Manga.findByPk(latest.bookId, { raw: true }).catch(() => null)
     if (!bookReference || bookReference.libraryKey !== latest.libraryKey || bookReference.relativePath !== latest.relativePath) return null
     const book = this.resolveRecoveryBook(bookReference)
@@ -1106,6 +1138,7 @@ class PageRecoveryManager {
     let preparedPath = null
     let backupPath = null
     let rollbackPath = null
+    let verified
     const jobDir = this.getJobDir(session.recoveryId)
     try {
       if (session.bookType === 'folder') {
@@ -1145,7 +1178,7 @@ class PageRecoveryManager {
         preparedPath = null
       }
 
-      const verified = await inspectBookHealth({ filepath: session.filepath, type: session.bookType }, { sevenZipPath: this.sevenZipPath })
+      verified = await inspectBookHealth({ filepath: session.filepath, type: session.bookType }, { sevenZipPath: this.sevenZipPath })
       const remainingOptions = getRecoveryPageOptions(buildRecoveryHealth(verified, localPageCount))
       const remainingMissing = remainingOptions.availablePages
       for (const candidate of candidates) {
@@ -1168,7 +1201,7 @@ class PageRecoveryManager {
         session.mappingConfidence = 'unknown'
         session.batchWriteBackSupported = false
         session.batchWriteBackReason = PAGE_RECOVERY_REMAINING_PAGES
-        session.candidates = []
+        session.candidates = session.candidates.filter(candidate => candidate.status !== 'applied')
       }
       session.snapshot = await getBookFileSnapshot({ filepath: session.filepath, type: session.bookType })
       session.appliedAt = Date.now()
@@ -1178,7 +1211,6 @@ class PageRecoveryManager {
         await fs.promises.rm(rollbackPath, { force: true })
         rollbackPath = null
       }
-      return { session, health: verified }
     } catch (error) {
       if (session.bookType === 'folder') {
         await Promise.all(appliedPaths.map(filepath => fs.promises.rm(filepath, { force: true }).catch(() => {})))
@@ -1193,6 +1225,15 @@ class PageRecoveryManager {
       await this.saveSession(session)
       throw error
     }
+    await Promise.all(candidates.flatMap(candidate => [candidate.downloadPath, candidate.previewPath])
+      .map(filepath => fs.promises.rm(filepath, { force: true })))
+    session.candidates = session.candidates.filter(candidate => candidate.status !== 'applied')
+    if (session.status === 'completed') {
+      await fs.promises.rm(path.join(jobDir, 'backups'), { recursive: true, force: true })
+      delete session.backupPath
+    }
+    await this.saveSession(session)
+    return { session, health: verified }
   }
 
   async cancel(recoveryId) {
