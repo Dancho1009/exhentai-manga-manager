@@ -28,6 +28,7 @@ temp
 *.njsproj
 *.sln
 *.sw?
+docs/.superpowers
 
 .vscode
 devtools
