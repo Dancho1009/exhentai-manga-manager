@@ -32,13 +32,14 @@ const backupDatabaseFamily = async (source, backupDir) => {
   }
 }
 
-const backupExecutionState = async ({ backupDir, databasePath, metadataPath, rendererState }) => {
+const backupExecutionState = async ({ backupDir, databasePath, metadataPath, rendererState, changes }) => {
+  if (!changes.database && !changes.metadata && !changes.collectionList && !changes.rendererState) return
   await fs.promises.mkdir(backupDir, { recursive: true })
   await Promise.all([
-    backupDatabaseFamily(databasePath, backupDir),
-    backupDatabaseFamily(metadataPath, backupDir),
-    copyIfExists(path.join(path.dirname(databasePath), 'collectionList.json'), path.join(backupDir, 'collectionList.json')),
-    atomicWriteJson(path.join(backupDir, 'renderer-state.json'), rendererState || {})
+    changes.database ? backupDatabaseFamily(databasePath, backupDir) : null,
+    changes.metadata ? backupDatabaseFamily(metadataPath, backupDir) : null,
+    changes.collectionList ? copyIfExists(path.join(path.dirname(databasePath), 'collectionList.json'), path.join(backupDir, 'collectionList.json')) : null,
+    changes.rendererState ? atomicWriteJson(path.join(backupDir, 'renderer-state.json'), rendererState || {}) : null
   ])
 }
 

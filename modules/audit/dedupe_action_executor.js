@@ -1,6 +1,7 @@
 const { serializeAuditPaths } = require('./path_serialization.js')
 const fs = require('fs')
 const path = require('path')
+const { isDeepStrictEqual } = require('util')
 const { Op } = require('sequelize')
 const { normalizeDedupeReview, assertQuarantineRoot, getDedupeActions } = require('./review_validator.js')
 const { verifyDedupeItem } = require('./dedupe_verification.js')
@@ -62,6 +63,7 @@ const executeApprovedDuplicates = async ({
   let nextCollections = JSON.parse(JSON.stringify(collectionList || []))
   let databaseCommitted = false
   let metadataCommitted = false
+  let metadataWriteAttempted = false
   let collectionWriteAttempted = false
   const verifiedIds = new Set()
   const verify = async item => {
@@ -98,7 +100,7 @@ const executeApprovedDuplicates = async ({
 
     assertNotCancelled()
     await setProgress({ phase: 'preparing-execution', completed: 0, total: totalActions, phaseCompleted: 0, phaseTotal: totalActions, currentItem: null })
-    await backupExecutionState({ backupDir, databasePath, metadataPath, rendererState })
+    await backupExecutionState({ backupDir, databasePath, changes: { database: true } })
     const originalMetadataRows = await snapshotMetadataRows(Metadata, affectedSourceKeys)
     const beforeState = { mangas: await Manga.findAll({ where: { id: { [Op.in]: participantIds } }, raw: true }), metadata: originalMetadataRows,
       collections: collectionList, rendererState }
@@ -140,6 +142,11 @@ const executeApprovedDuplicates = async ({
         await setProgress({ phase: 'quarantining-files', completed, total: totalActions, phaseCompleted: completed, phaseTotal: totalActions, currentItem })
     }
 
+    const nextRendererState = mergeRendererState(rendererState, idMap, droppedIds)
+    if (!isDeepStrictEqual(nextRendererState, rendererState || {})) {
+      await backupExecutionState({ backupDir, rendererState, changes: { rendererState: true } })
+    }
+
     const mangaTransaction = await Manga.sequelize.transaction()
     const metadataTransaction = await Metadata.sequelize.transaction()
     try {
@@ -164,6 +171,10 @@ const executeApprovedDuplicates = async ({
         for (const sourceKey of new Set(removedBooks.map(book => book.metadataKey).filter(Boolean))) {
           const referenceCount = await Manga.count({ where: { metadataKey: sourceKey }, transaction: mangaTransaction })
           if (referenceCount === 0) {
+            if (!metadataWriteAttempted) {
+              await backupExecutionState({ backupDir, metadataPath, changes: { metadata: true } })
+              metadataWriteAttempted = true
+            }
             await Metadata.destroy({ where: { sourceKey }, transaction: metadataTransaction })
           }
         }
@@ -185,8 +196,11 @@ const executeApprovedDuplicates = async ({
           return [value]
         }))] }))
 
-      collectionWriteAttempted = true
-      await saveCollectionList(nextCollections)
+      if (!isDeepStrictEqual(nextCollections, collectionList || [])) {
+        await backupExecutionState({ backupDir, databasePath, changes: { collectionList: true } })
+        collectionWriteAttempted = true
+        await saveCollectionList(nextCollections)
+      }
       await metadataTransaction.commit()
       metadataCommitted = true
       await mangaTransaction.commit()
@@ -204,7 +218,7 @@ const executeApprovedDuplicates = async ({
         }
         collectionWriteAttempted = false
       }
-      if (metadataCommitted && !databaseCommitted) {
+      if (metadataWriteAttempted && metadataCommitted && !databaseCommitted) {
         try {
           await restoreMetadataRows(Metadata, affectedSourceKeys, originalMetadataRows)
           metadataCommitted = false
@@ -224,7 +238,6 @@ const executeApprovedDuplicates = async ({
       throw error
     }
 
-    const nextRendererState = mergeRendererState(rendererState, idMap, droppedIds)
     const recordOnlyCount = planned.filter(row => ['record-only', 'shared-move'].includes(row.mode)).length
     for (const row of planned.filter(row => ['record-only', 'shared-move'].includes(row.mode))) {
       await writeActionLog({ status: 'record-verified', type: 'quarantine', mode: row.mode, groupId: row.groupId,

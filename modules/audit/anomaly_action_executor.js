@@ -251,7 +251,7 @@ const executeApprovedAnomalies = async ({
               book: { ...book, url: prepared.newUrl || action.newUrl }, ...sourceSnapshots.get(book.id), executionId
             })
           }
-          if (book.metadataKey && !isSourceFileAction(action)) affectedSourceKeys.add(book.metadataKey)
+          if (book.metadataKey && action.type === 'repair-url') affectedSourceKeys.add(book.metadataKey)
           preparedRepairs.push({ anomaly, action, book, prepared, sourceConfirmation })
         }
       } catch (error) {
@@ -296,7 +296,11 @@ const executeApprovedAnomalies = async ({
     }
 
     await setProgress({ phase: 'preparing-execution', completed: 0, total: preparedRepairs.length, phaseCompleted: 0, phaseTotal: preparedRepairs.length, currentItem: null })
-    await backupExecutionState({ backupDir, databasePath, metadataPath, rendererState })
+    const changes = {
+      database: preparedRepairs.some(item => item.action.type !== 'delete-orphan-metadata'),
+      metadata: preparedRepairs.some(item => ['repair-url', 'delete-orphan-metadata'].includes(item.action.type))
+    }
+    await backupExecutionState({ backupDir, databasePath, metadataPath, rendererState, changes })
     const originalMetadataRows = await snapshotMetadataRows(Metadata, affectedSourceKeys)
 
     for (const repair of preparedRepairs.filter(item => isSourceFileAction(item.action))) {
@@ -382,7 +386,7 @@ const executeApprovedAnomalies = async ({
     } catch (error) {
       if (!metadataTransaction.finished) await metadataTransaction.rollback().catch(() => {})
       if (!mangaTransaction.finished) await mangaTransaction.rollback().catch(() => {})
-      if (metadataCommitted && !databaseCommitted) {
+      if (changes.metadata && metadataCommitted && !databaseCommitted) {
         try {
           await restoreMetadataRows(Metadata, affectedSourceKeys, originalMetadataRows)
           metadataCommitted = false
