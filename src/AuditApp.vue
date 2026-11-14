@@ -681,6 +681,7 @@ onBeforeUnmount(() => {
 .task-estimate-line strong { color: var(--el-text-color-regular); font-variant-numeric: tabular-nums; }
 .task-band :deep(.el-alert) { margin-top: 8px; }
 .audit-tabs { flex: 1 1 auto; min-height: 0; padding: 0 18px; }
+.audit-tabs :deep(.el-tabs__item[aria-controls="pane-ai-series"]) { display: none; }
 .ai-task-band { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 8px 18px; background: var(--el-fill-color-light); font-size: 13px; }
 .audit-tabs :deep(.el-tabs__content) { height: calc(100% - 56px); min-height: 0; overflow: hidden; }
 .audit-tabs :deep(.el-tab-pane) { height: 100%; min-height: 0; }
