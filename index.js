@@ -147,6 +147,7 @@ const {
 } = require('./modules/init_folder_setting.js')
 const { findSameFile } = require('./fileLoader/folder.js')
 const { removeLibraryPath } = require('./modules/file_deletion.js')
+const { createRuntimeDataCleanup } = require('./modules/runtime/data_cleanup.js')
 
 const normalizeConcurrency = (value) => {
   const number = Number.parseInt(value, 10)
@@ -230,6 +231,9 @@ const pageRecoveryManager = new PageRecoveryManager({
   getSetting: () => setting,
   sevenZipPath: desktopRuntime.paths.sevenZipPath
 })
+const runtimeDataCleanup = createRuntimeDataCleanup({ storePath: STORE_PATH, getSetting: () => setting, saveSetting: persistSetting,
+  Manga, manager: auditWorkspaceManager, recovery: pageRecoveryManager, traces: aiTraceStore, appLogger,
+  coordinator: libraryTaskCoordinator, taskRegistry })
 const desktopMetadata = createMetadataApplication({ getSetting: () => setting, storePath: STORE_PATH, logger: appLogger, taskRegistry })
 const sendAuditState = state => {
   auditMessenger?.send('audit:state', state)
@@ -2006,7 +2010,9 @@ ipcMain.handle('save-setting', async (event, receiveSetting) => {
       openAtLogin: receiveSetting.startOnLogin
     })
   }
+  const currentRuntimeData = setting.runtimeData
   setting = receiveSetting
+  setting.runtimeData = currentRuntimeData
   Manga.setPathContext?.({ libraryRoot: setting.library, storePath: STORE_PATH, libraryKey: desktopRuntime.libraryKey })
   bookDetailWindowRegistry.broadcast('book-detail:setting-changed', setting)
   bookDetailWindowRegistry.forEachWindow(win => win.setBackgroundColor(getThemeBackgroundColor(setting.theme)))
@@ -2227,6 +2233,11 @@ ipcMain.handle('audit:get-report', async (event, taskType) => await appService.g
 ipcMain.handle('audit:get-review', async (event, taskType) => await appService.getReview(taskType))
 ipcMain.handle('runtime:get-state', async () => taskRegistry.snapshot())
 ipcMain.handle('runtime:get-logs', async (event, limit, filter) => await appLogger.getRecent(limit, filter))
+ipcMain.handle('runtime:data-summary', async () => runtimeDataCleanup.getSummary())
+ipcMain.handle('runtime:data-policy', async () => runtimeDataCleanup.getPolicy())
+ipcMain.handle('runtime:data-save-policy', async (_event, policy) => runtimeDataCleanup.savePolicy(policy))
+ipcMain.handle('runtime:data-clean-category', async (_event, category, force) => runtimeDataCleanup.cleanCategory(category, force === true))
+ipcMain.handle('runtime:data-force-clear', async () => runtimeDataCleanup.forceClear())
 ipcMain.handle('runtime:cancel-task', async (_event, operationId) => taskRegistry.requestCancel(operationId))
 ipcMain.handle('audit:get-book-preview', async (event, bookId) => {
   return await appService.getBookPreview(bookId)

@@ -155,6 +155,13 @@ export const createWebRuntime = ({
     getReview: taskType => request(`/audit/reviews/${encodeURIComponent(taskType)}`),
     getRuntimeState: () => request('/runtime/state'),
     getRuntimeLogs: (limit = 400, filter = {}) => getQuery('/runtime/logs', { limit, module: filter.module, level: filter.level }),
+    runtimeData: {
+      getSummary: () => request('/runtime/data/summary'),
+      getPolicy: () => request('/runtime/data/policy'),
+      savePolicy: policy => request('/runtime/data/policy', 'PUT', policy),
+      cleanCategory: (category, force = false) => post('/runtime/data/clean', { category, force }),
+      forceClear: () => post('/runtime/data/force-clear')
+    },
     cancelRuntimeTask: operationId => request(`/runtime/tasks/${encodeURIComponent(operationId)}/cancel`, 'POST'),
     getBookPreview: bookId => request(`/audit/books/${encodeURIComponent(bookId)}/preview`),
     buildManualSourceAction: value => post('/audit/manual-source-action', value),

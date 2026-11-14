@@ -128,6 +128,31 @@ test('Web bound source marker approvals execute locally and preserve actual file
   assert.deepEqual(await instance.runtime.Metadata.findAll({ raw: true, order: [['sourceKey', 'ASC']] }), metadataBefore)
 })
 
+test('runtime data policy survives a later general settings save', async t => {
+  const storePath = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'emm-runtime-policy-settings-'))
+  const instance = createServer({ storePath, staticRoot: path.join(storePath, 'missing-dist') })
+  const server = await new Promise(resolve => {
+    const listener = instance.app.listen(0, '127.0.0.1', () => resolve(listener))
+  })
+  t.after(async () => {
+    await instance.close()
+    await new Promise(resolve => server.close(resolve))
+    await fs.promises.rm(storePath, { recursive: true, force: true })
+  })
+  await instance.runtime.ready
+  const base = `http://127.0.0.1:${server.address().port}/api/v1`
+  const read = async route => (await (await fetch(base + route)).json()).data
+  const oldSettings = await read('/settings')
+  const policy = await read('/runtime/data/policy')
+  policy.aiTraceDays = 1
+  oldSettings.runtimeData = { ...policy, aiTraceDays: 3 }
+  const saved = await fetch(`${base}/runtime/data/policy`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(policy) })
+  assert.equal(saved.status, 200)
+  const general = await fetch(`${base}/settings`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(oldSettings) })
+  assert.equal(general.status, 200)
+  assert.equal((await read('/runtime/data/policy')).aiTraceDays, 1)
+})
+
 test('web API exposes runtime and audit state without Electron', async t => {
   const storePath = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'emm-web-'))
   const { app, runtime, close } = createServer({ storePath, staticRoot: path.join(storePath, 'missing-dist') })

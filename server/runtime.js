@@ -28,6 +28,7 @@ const { atomicWriteJson } = require('../modules/audit/utils.js')
 const { createAppLogger } = require('../modules/app_logger.js')
 const { createTaskRegistry } = require('../modules/task_registry.js')
 const { createAiLogger } = require('../modules/ai_logger.js')
+const { createRuntimeDataCleanup } = require('../modules/runtime/data_cleanup.js')
 
 const readJson = async (filename, fallback) => {
   const text = await fs.readFile(filename, 'utf8').catch(error => {
@@ -130,6 +131,8 @@ const createWebRuntime = (options = {}) => {
       metadata, coordinator, books, logger: appLogger, taskRegistry,
       onBookChanged: value => events.emit('book:changed', value),
       onLibraryChanged: value => events.emit('library:changed', value || {}) })
+    const runtimeData = createRuntimeDataCleanup({ storePath, getSetting: () => setting, saveSetting: persistSetting,
+      Manga, manager, recovery, traces, appLogger, coordinator, taskRegistry })
     const importSqlite = async ({ sqlitePath, bookList }) => {
       const files = await runtime.listMetadataFiles()
       const source = files.files.find(file => file.path === sqlitePath)
@@ -222,7 +225,7 @@ const createWebRuntime = (options = {}) => {
     })
     await Promise.all([manager.initialize(), aiReview.initialize(), traces.ready])
     appLogger.info('runtime', 'ready', 'Web 运行时已就绪')
-    Object.assign(runtime, { platform, service, manager, coordinator, books, library, metadata, ai, aiReview, oauth, traces, appLogger, taskRegistry, setting, tagTranslation,
+    Object.assign(runtime, { platform, service, manager, coordinator, books, library, metadata, ai, aiReview, oauth, traces, appLogger, taskRegistry, runtimeData, setting, tagTranslation,
       persistSetting, persistCollections, Manga, Metadata, recovery, storePath, storageRoot, storageRoots: activeStorageRoots,
       libraryPath, metadataDirectory, databasePath, metadataPath: metadataSqliteFile, quarantinePath, initialized: true })
     runtime.switchMetadataDirectory = async directory => {

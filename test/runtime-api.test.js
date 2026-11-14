@@ -125,6 +125,26 @@ test('web runtime reads actual API values and sends review edits through PUT', a
   assert.equal(requests[1].credentials, 'same-origin')
 })
 
+test('runtime data adapter maps summary, policy, category cleanup and force clear', async () => {
+  const { createWebRuntime } = await loadModule('web.js')
+  const requests = []
+  const api = createWebRuntime({ fetchImpl: async (url, options) => {
+    requests.push({ url, ...options })
+    return { ok: true, status: 200, json: async () => ({ totalBytes: 10, reclaimableBytes: 2, categories: [] }) }
+  } })
+  await api.runtimeData.getSummary()
+  await api.runtimeData.getPolicy()
+  await api.runtimeData.savePolicy({ aiTraceDays: 3 })
+  await api.runtimeData.cleanCategory('aiTrace', true)
+  await api.runtimeData.forceClear()
+  assert.deepEqual(requests.map(request => [request.url, request.method || 'GET']), [
+    ['/api/v1/runtime/data/summary', 'GET'], ['/api/v1/runtime/data/policy', 'GET'],
+    ['/api/v1/runtime/data/policy', 'PUT'], ['/api/v1/runtime/data/clean', 'POST'], ['/api/v1/runtime/data/force-clear', 'POST']
+  ])
+  assert.deepEqual(JSON.parse(requests[2].body), { aiTraceDays: 3 })
+  assert.deepEqual(JSON.parse(requests[3].body), { category: 'aiTrace', force: true })
+})
+
 test('web library operation posts the raw book record lookup contract', async () => {
   const { createWebRuntime } = await loadModule('web.js')
   const requests = []

@@ -151,6 +151,13 @@ export const createDesktopRuntime = (source = globalThis.window?.appApi || globa
     ...audit,
     getRuntimeState: typeof api.getRuntimeState === 'function' ? api.getRuntimeState.bind(api) : createIpcMethod(ipc, 'getRuntimeState', 'runtime:get-state'),
     getRuntimeLogs: typeof api.getRuntimeLogs === 'function' ? api.getRuntimeLogs.bind(api) : createIpcMethod(ipc, 'getRuntimeLogs', 'runtime:get-logs'),
+    runtimeData: {
+      getSummary: createSourceMethod(api, ipc, 'getRuntimeDataSummary', 'runtime:data-summary'),
+      getPolicy: createSourceMethod(api, ipc, 'getRuntimeDataPolicy', 'runtime:data-policy'),
+      savePolicy: createSourceMethod(api, ipc, 'saveRuntimeDataPolicy', 'runtime:data-save-policy'),
+      cleanCategory: (category, force = false) => createSourceMethod(api, ipc, 'cleanRuntimeDataCategory', 'runtime:data-clean-category')(category, force),
+      forceClear: createSourceMethod(api, ipc, 'forceClearRuntimeData', 'runtime:data-force-clear')
+    },
     cancelRuntimeTask: bindMethod(api, 'cancelRuntimeTask'),
     getDataDirectory: createSourceMethod(api, ipc, 'getDataDirectory', 'runtime:get-data-directory'),
     migrateDataDirectory: createSourceMethod(api, ipc, 'migrateDataDirectory', 'runtime:migrate-data-directory'),

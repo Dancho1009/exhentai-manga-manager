@@ -178,6 +178,14 @@ const createServer = (options = {}) => {
   })
   get('/runtime/state', () => runtime.taskRegistry.snapshot())
   get('/runtime/logs', request => runtime.appLogger.getRecent(Math.min(400, Math.max(1, Number(request.query.limit) || 400)), { module: request.query.module, level: request.query.level }))
+  get('/runtime/data/summary', () => runtime.runtimeData.getSummary())
+  get('/runtime/data/policy', () => runtime.runtimeData.getPolicy())
+  api.put('/runtime/data/policy', asyncRoute(async (request, response) => {
+    const value = await runtime.runtimeData.savePolicy(request.body || {})
+    response.json(success(present(value)))
+  }))
+  post('/runtime/data/clean', request => runtime.runtimeData.cleanCategory(String(request.body?.category || ''), request.body?.force === true))
+  post('/runtime/data/force-clear', () => runtime.runtimeData.forceClear())
   post('/runtime/tasks/:operationId/cancel', request => runtime.taskRegistry.requestCancel(request.params.operationId))
   get('/storage/directories', request => runtime.listStorageDirectories(request.query.path))
   get('/storage/metadata-files', () => runtime.listMetadataFiles())
@@ -197,8 +205,10 @@ const createServer = (options = {}) => {
     await runtime.coordinator.runMutation('save-setting', async () => {
       if (metadataChanged) await runtime.switchMetadataDirectory(configuredPaths.metadataPath)
       const currentAi = runtime.setting.ai
+      const currentRuntimeData = runtime.setting.runtimeData
       Object.assign(runtime.setting, incoming, configuredPaths)
       runtime.setting.ai = currentAi
+      runtime.setting.runtimeData = currentRuntimeData
       runtime.libraryPath = configuredPaths.library
       runtime.quarantinePath = configuredPaths.defaultQuarantineRoot
       runtime.Manga.setPathContext?.({ libraryRoot: configuredPaths.library, storePath: runtime.storePath, libraryKey: runtime.platform.libraryKey })
