@@ -58,12 +58,13 @@ test('successful desktop migration passes cleanup directory to the next launch',
   fs.mkdirSync(sourceDir)
   fs.writeFileSync(path.join(sourceDir, 'setting.json'), '{}')
   const relaunches = []
+  const closableStates = []
   class FixtureWindow {
     constructor() { this.webContents = { send() {} } }
     async loadFile() {}
     isDestroyed() { return false }
     setProgressBar() {}
-    setClosable() {}
+    setClosable(value) { closableStates.push(value) }
     on() {}
   }
   const result = await runDesktopMigration({
@@ -73,6 +74,7 @@ test('successful desktop migration passes cleanup directory to the next launch',
     argv: ['app.js', '--migrate-data-dir', targetDir]
   })
   assert.equal(result.completed, true)
+  assert.deepEqual(closableStates, [false, true])
   assert.deepEqual(relaunches, [{ args: ['app.js', '--cleanup-old-dir', sourceDir] }])
 })
 

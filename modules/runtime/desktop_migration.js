@@ -88,6 +88,7 @@ const runDesktopMigration = async ({ app, BrowserWindow, ipcMain, dialog, bootst
       const report = await migrateDesktopStore({ profileDir: bootstrap.profileDir, ...migration, onProgress })
       const relaunchArgs = normalRelaunchArgs(argv)
       if (report.cleanupDir) relaunchArgs.push('--cleanup-old-dir', report.cleanupDir)
+      window.setClosable(true)
       app.relaunch({ args: relaunchArgs })
       app.quit()
       return report
