@@ -516,6 +516,9 @@
           </el-col>
         </el-row>
       </el-tab-pane>
+      <el-tab-pane :label="$t('m.runtimeDataCleanup')" name="runtimeData" lazy>
+        <runtime-data-cleanup v-if="activeSettingPanel === 'runtimeData'" />
+      </el-tab-pane>
       <el-tab-pane :label="$t('m.accelerator')" name="accelerator">
         <el-descriptions
           :column="2" size="small" style="margin-top: 16px;"
@@ -600,6 +603,7 @@ import { acceleratorInfo } from '../utils.js'
 import NameFormItem from './NameFormItem.vue'
 const draggable = defineAsyncComponent(() => import('vuedraggable'))
 const AiSettings = defineAsyncComponent(() => import('./AiSettings.vue'))
+const RuntimeDataCleanup = defineAsyncComponent(() => import('./RuntimeDataCleanup.vue'))
 
 import { storeToRefs } from 'pinia'
 import { useAppStore } from '../pinia.js'
