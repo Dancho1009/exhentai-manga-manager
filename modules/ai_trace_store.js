@@ -252,6 +252,26 @@ class AiTraceStore extends EventEmitter {
     } catch (error) { if (error.code === 'ENOENT') return { text: '', offset, nextOffset: offset, totalBytes: 0, hasMore: false }; throw error }
   }
 
+  async removeRuns(runIds) {
+    if (runIds.some(runId => !token(runId))) throw new Error('AI_TRACE_INVALID_ID')
+    await this.ready
+    await this.queue
+    for (const runId of runIds) {
+      const stream = this.eventStreams.get(runId)
+      if (stream && !stream.destroyed) await new Promise(resolve => stream.end(resolve))
+      this.eventStreams.delete(runId)
+      await fs.promises.rm(path.join(this.root, runId), { recursive: true, force: true })
+      this.runs.delete(runId)
+      for (const [key, batch] of this.batches) if (batch.runId === runId) {
+        this.batches.delete(key)
+        this.consoleTimes.delete(key)
+      }
+      this.events = this.events.filter(event => event.runId !== runId)
+      if (this.loadedRun === runId) this.loadedRun = undefined
+    }
+    await atomicWriteJson(path.join(this.root, 'runs.json'), [...this.runs.values()])
+  }
+
   async close() {
     await this.ready
     await this.queue

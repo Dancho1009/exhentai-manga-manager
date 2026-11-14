@@ -148,13 +148,35 @@ const createAppLogger = ({
     return entries.slice(-Math.max(1, Number(limit) || 400))
   }
 
+  const clean = ({ retentionDays = 14, force = false } = {}) => {
+    const operation = queue.then(async () => {
+      const cutoff = now() - retentionDays * 86400000
+      for (let index = 1; index <= maxFiles; index += 1) {
+        const filepath = `${filename}.${index}`
+        const stat = await fsp.stat(filepath).catch(error => error.code === 'ENOENT' ? null : Promise.reject(error))
+        if (!stat) continue
+        if (force) { await fsp.rm(filepath); continue }
+        const content = await fsp.readFile(filepath, 'utf8')
+        const entries = content.split(/\r?\n/).filter(Boolean).filter(line => line.trimStart().startsWith('{')).map(line => JSON.parse(line))
+        const timestamp = Date.parse(entries.at(-1)?.at || '')
+        if (Number.isFinite(timestamp) ? timestamp < cutoff : stat.mtimeMs < cutoff) await fsp.rm(filepath)
+      }
+      if (force) await fsp.writeFile(filename, '', 'utf8')
+    })
+    queue = operation.catch(reportWriteFailure)
+    return operation
+  }
+
   return {
+    runtime,
     log,
     debug: (module, event, message, details) => log('debug', module, event, message, details),
     info: (module, event, message, details) => log('info', module, event, message, details),
     warn: (module, event, message, details) => log('warn', module, event, message, details),
     error: (module, event, message, details) => log('error', module, event, message, details),
     getRecent,
+    clean,
+    setMaxBytes: value => { maxBytes = value },
     onEntry: listener => {
       if (typeof listener !== 'function') throw new Error('INVALID_LOG_LISTENER')
       listeners.add(listener)
