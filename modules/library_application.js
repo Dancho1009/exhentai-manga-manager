@@ -46,6 +46,13 @@ const createLibraryApplication = ({ runtime, Manga, getMetadata, getSetting, get
     if (relative !== null) return relative
     return relativeStorePath(resolveStorePath(paths.storePath, value), paths.storePath)
   }
+  const removeUnusedCover = async coverPath => {
+    if (!coverPath) return
+    const relative = storeRelativePath(coverPath)
+    if (await Manga.count({ where: { coverPath: relative } })) return
+    const filename = resolveStorePath(paths.storePath, relative)
+    if (path.dirname(filename) === path.resolve(paths.coverPath)) await fs.promises.rm(filename, { force: true })
+  }
   const setPathContext = () => Manga.setPathContext?.({
     libraryRoot: getSetting().library || paths.libraryPath, storePath: paths.storePath, libraryKey: runtime.libraryKey || 'default'
   })
@@ -109,6 +116,7 @@ const createLibraryApplication = ({ runtime, Manga, getMetadata, getSetting, get
       await Metadata.update(metadataValues, { where: { sourceKey: previous.metadataKey } })
     }
     if (Object.keys(mangaValues).length) await Manga.update(mangaValues, { where: { id: patch.id } })
+    if (Object.hasOwn(mangaValues, 'coverPath')) await removeUnusedCover(previous.coverPath)
     books.invalidateTagCatalog()
     const book = await books.getEffectiveBookById(patch.id)
     await onBookChanged({ bookId: patch.id, book })
@@ -292,6 +300,9 @@ const createLibraryApplication = ({ runtime, Manga, getMetadata, getSetting, get
       updated += counts.updated
       moved += counts.moved
       failed += counts.failed
+      for (const result of pending) {
+        if (result.values.coverPath) await removeUnusedCover(existing.find(book => book.id === result.bookId)?.coverPath)
+      }
       for (const result of pending) advanceProgress(result.file, 'persisting')
     }
     for (let index = 0; index < files.length; index += scanConcurrency) {
@@ -331,6 +342,12 @@ const createLibraryApplication = ({ runtime, Manga, getMetadata, getSetting, get
       const next = list.map(collection => ({ ...collection, list: Array.isArray(collection.list) ? collection.list.filter(value => !refs.has(value)) : [] }))
       if (JSON.stringify(next) !== JSON.stringify(list)) await persistCollections(next)
     }
+    const referencedCovers = new Set((await Manga.findAll({ attributes: ['coverPath'], raw: true }))
+      .filter(book => book.coverPath).map(book => path.resolve(path.isAbsolute(book.coverPath) ? book.coverPath : resolveStorePath(paths.storePath, book.coverPath))))
+    for (const entry of await fs.promises.readdir(paths.coverPath, { withFileTypes: true }).catch(error => error.code === 'ENOENT' ? [] : Promise.reject(error))) {
+      const filename = path.join(paths.coverPath, entry.name)
+      if (entry.isFile() && !referencedCovers.has(path.resolve(filename))) await fs.promises.rm(filename)
+    }
     books.invalidateTagCatalog()
     await onLibraryChanged({ reason: `${taskType}-complete` })
     const result = books.getEffectiveBooks()
@@ -360,6 +377,7 @@ const createLibraryApplication = ({ runtime, Manga, getMetadata, getSetting, get
       if (!book) throw new Error('BOOK_NOT_FOUND')
       const updates = await readCover(book)
       await Manga.update(updates, { where: { id: book.id } })
+      await removeUnusedCover(book.coverPath)
       books.invalidateTagCatalog()
       const updated = await books.getEffectiveBookById(book.id)
       await onBookChanged({ bookId: book.id, book: updated })

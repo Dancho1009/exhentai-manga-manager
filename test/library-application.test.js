@@ -70,6 +70,33 @@ const createScanFixture = async (t, count, scanConcurrency) => {
   return fixture
 }
 
+test('scan progress logs keep counters only in progress', async t => {
+  const fixture = await createScanFixture(t, 2, 1)
+  await fixture.app.load({ scan: true, mode: 'deep' })
+  const entries = fixture.logs.filter(entry => entry.event === 'scan.progress')
+  assert.ok(entries.length > 0)
+  for (const entry of entries) {
+    assert.ok(entry.progress.completed > 0)
+    assert.equal(entry.details?.completed, undefined)
+    assert.equal(entry.details?.total, undefined)
+  }
+})
+
+test('cover replacement and completed scans reclaim unreferenced cover files', async t => {
+  const fixture = await createScanFixture(t, 1, 1)
+  await fixture.app.load({ scan: true, mode: 'deep' })
+  const book = await fixture.Manga.findOne({ raw: true })
+  const replacement = path.join(fixture.paths.coverPath, 'replacement.jpg')
+  await fs.promises.writeFile(replacement, fixture.image)
+  await fixture.app.saveBook({ id: book.id, coverPath: replacement })
+  assert.equal(fs.existsSync(book.coverPath), false)
+  const orphan = path.join(fixture.paths.coverPath, 'orphan.jpg')
+  await fs.promises.writeFile(orphan, fixture.image)
+  await fixture.app.load({ scan: true, mode: 'deep' })
+  assert.equal(fs.existsSync(orphan), false)
+  assert.equal(fs.existsSync(replacement), true)
+})
+
 const assertScanSql = (fixture, expectedWrites, expectedCommits) => {
   const writes = fixture.sql.filter(query => /^(INSERT|UPDATE)\b/i.test(query.statement))
   const begins = fixture.sql.filter(query => /^BEGIN\b/i.test(query.statement))
@@ -1003,8 +1030,8 @@ test('scan batches preserve existing associations, edits, reading state, and cov
   for (const previous of before) {
     const current = after.find(book => book.id === previous.id)
     for (const field of preserved) assert.deepEqual(current[field], previous[field], field)
-    await fs.promises.access(previous.coverPath)
     await fs.promises.access(current.coverPath)
+    if (current.coverPath !== previous.coverPath) await assert.rejects(fs.promises.access(previous.coverPath), { code: 'ENOENT' })
   }
   for (const previous of effectiveBefore) {
     const current = effectiveAfter.find(book => book.id === previous.id)
