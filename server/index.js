@@ -53,7 +53,6 @@ const createServer = (options = {}) => {
     if (skipped) return next()
     const startedAt = Date.now()
     const write = !['GET', 'HEAD', 'OPTIONS'].includes(request.method)
-    let startedLogged = false
     let finished = false
     let finishedLogged = false
     const route = () => {
@@ -68,10 +67,6 @@ const createServer = (options = {}) => {
       const logger = runtime.appLogger
       if (!logger) return
       const currentRoute = route()
-      if (!startedLogged) {
-        logger[write ? 'info' : 'debug']('http', 'request.start', `${request.method} ${currentRoute}`, { details: { method: request.method, route: currentRoute, write } })
-        startedLogged = true
-      }
       if (!finished || finishedLogged) return
       finishedLogged = true
       const status = response.statusCode

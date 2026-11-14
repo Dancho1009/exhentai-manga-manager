@@ -189,8 +189,7 @@ const createLibraryApplication = ({ runtime, Manga, getMetadata, getSetting, get
           writeLog('info', event('progress'), taskLabel, {
           operationId,
             taskType,
-          progress: { phase, completed: complete, total, current: path.basename(file.filepath) },
-          details: { completed: complete, total }
+          progress: { phase, completed: complete, total, current: path.basename(file.filepath) }
         })
       }
     }
@@ -436,7 +435,7 @@ const createLibraryApplication = ({ runtime, Manga, getMetadata, getSetting, get
         const progressStep = total ? Math.floor((complete * 10) / total) : 0
         if (complete === total || complete % 500 === 0 || progressStep > lastProgressStep) {
           lastProgressStep = progressStep
-          writeLog('info', 'patch.progress', '批量修复书籍', { operationId, taskType: 'patch-local-metadata', progress: { phase: 'patch', completed: complete, total, current: String(book.id) }, details: { completed: complete, total } })
+          writeLog('info', 'patch.progress', '批量修复书籍', { operationId, taskType: 'patch-local-metadata', progress: { phase: 'patch', completed: complete, total, current: String(book.id) } })
         }
       }
       taskRegistry?.progress(operationId, { cancellable: false })

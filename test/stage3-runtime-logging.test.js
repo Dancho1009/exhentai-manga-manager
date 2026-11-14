@@ -515,10 +515,10 @@ test('HTTP request logs use route and status fields while omitting query and bod
   })).status, 400)
 
   const logs = await instance.runtime.appLogger.getRecent(1000, { module: 'http' })
-  assert.ok(logs.some(entry => entry.event === 'request.start' && entry.level === 'debug'))
+  assert.equal(logs.filter(entry => entry.event === 'request.start').length, 0)
+  assert.equal(logs.length, 3)
   assert.ok(logs.some(entry => entry.event === 'request.finish' && entry.details?.status === 200))
   assert.ok(logs.some(entry => entry.event === 'request.failed' && entry.details?.status === 409))
-  assert.ok(logs.some(entry => entry.event === 'request.start' && entry.details?.route === '/api/v1/audit/tasks/:taskType'))
   assert.ok(logs.some(entry => entry.event === 'request.failed' && entry.details?.route === '/api/v1/audit/tasks/:taskType'))
   assert.ok(logs.some(entry => entry.details?.route === '/api/v1/ai/discover'))
   assert.doesNotMatch(JSON.stringify(logs), /query-secret|body-secret/)
