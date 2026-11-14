@@ -4,14 +4,13 @@ const { EventEmitter } = require('node:events')
 const { once } = require('node:events')
 const { randomUUID } = require('node:crypto')
 const { beijingLogTimestamp } = require('./log_time.js')
-const { MAX_STREAM_BYTES } = require('./ai_response_limits.js')
 const { atomicWriteJson } = require('./audit/utils.js')
 const { attemptThroughput } = require('./ai_tps.js')
 
 const copy = value => JSON.parse(JSON.stringify(value))
 const token = value => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,150}$/.test(value)
 const terminal = new Set(['completed', 'recovered', 'partial', 'failed', 'cancelled', 'cached', 'limited', 'interrupted', 'not_requested'])
-const kinds = new Set(['messages', 'sse', 'content', 'reasoning', 'parsed', 'validation'])
+const kinds = new Set(['parsed', 'validation'])
 const endpoint = value => { try { const url = new URL(value); return url.origin + url.pathname } catch { return '' } }
 const phaseLabels = { preparing:'准备资料',normalizing:'单本语义解析',candidates:'生成候选',classifying:'AI 关系判断',verifying:'本地内容核验',completed:'AI 分析结束',queue_ready:'审核队列已生成',connection:'测试连接',models:'获取模型' }
 const statusLabels = { queued:'等待',requesting:'请求中',receiving:'接收中',retrying:'等待重试',parsing:'JSON 解析',validating:'业务校验',saving:'写入缓存',completed:'完成',recovered:'已恢复',partial:'部分完成',failed:'失败',cancelled:'已取消',cached:'缓存命中',limited:'历史任务因旧请求上限停止',not_requested:'尚未请求',interrupted:'已中断',running:'运行中',cancelling:'正在取消' }
@@ -26,7 +25,6 @@ class AiTraceStore extends EventEmitter {
     this.runs = new Map()
     this.batches = new Map()
     this.events = []
-    this.streams = new Map()
     this.eventStreams = new Map()
     this.consoleTimes = new Map()
     this.queue = Promise.resolve()
@@ -160,33 +158,11 @@ class AiTraceStore extends EventEmitter {
     let batch = this.batch(ctx, { status: 'requesting', startedAt: beijingLogTimestamp(this.now()), attempts: [], savedCount: 0 })
     let attempt, folder, lastProgress = 0
     const update = (patch, event = 'batch') => { batch = this.batch(ctx, patch, event) }
-    const artifact = async (kind, data, replace = false) => this.diagnosticIo(async () => {
+    const artifact = async (kind, data) => this.diagnosticIo(async () => {
       if (!folder) return
       await this.ready
-      const filename = path.join(folder, `${kind}.txt`)
-      if (replace) {
-        await closeStream(filename)
-        await fs.promises.writeFile(filename, data)
-        return
-      }
-      let stream = this.streams.get(filename)
-      if (!stream) {
-        stream = fs.createWriteStream(filename, { flags: 'a' })
-        stream.on('error', error => this.failStorage(error))
-        this.streams.set(filename, stream)
-      }
-      if (!stream.destroyed && !stream.write(data)) await once(stream, 'drain')
+      await fs.promises.writeFile(path.join(folder, `${kind}.txt`), data)
     })
-    const closeStream = async filename => {
-      const stream = this.streams.get(filename)
-      if (!stream) return
-      this.streams.delete(filename)
-      if (stream.destroyed) return
-      await new Promise(resolve => stream.end(resolve))
-    }
-    const flushAttempt = async () => {
-      if (folder) await Promise.all([...this.streams.keys()].filter(filename => filename.startsWith(folder + path.sep)).map(closeStream))
-    }
     return {
       context: ctx,
       stats: () => attempt ? { streamBytes: attempt.streamBytes, contentBytes: attempt.contentBytes, reasoningBytes: attempt.reasoningBytes, attempt: attempt.attempt,
@@ -202,12 +178,10 @@ class AiTraceStore extends EventEmitter {
         if (Object.keys(value).length) attempt.usage = value
         if (model) attempt.model = model
       },
-      startAttempt: async (number, { url, method, body }) => {
-        await flushAttempt()
+      startAttempt: async (number, { url, method }) => {
         attempt = { attempt: number, startedAt: beijingLogTimestamp(this.now()), status: 'requesting', streamBytes: 0, contentBytes: 0, reasoningBytes: 0, endpoint: endpoint(url), method }
         folder = path.join(this.root, runId, ctx.batchId, `${requestId}-${number}`)
         await this.diagnosticIo(() => fs.promises.mkdir(folder, { recursive: true }))
-        await artifact('messages', JSON.stringify(body ? JSON.parse(body) : { method }, null, 2), true)
         update({ status: 'requesting', attempts: [...batch.attempts, attempt] })
       },
       headers: response => {
@@ -217,11 +191,9 @@ class AiTraceStore extends EventEmitter {
       },
       raw: async buffer => {
         if (!attempt) return
-        const previous = attempt.streamBytes
         attempt.streamBytes += buffer.length
         attempt.firstByteAt ||= beijingLogTimestamp(this.now())
         attempt.lastByteAt = beijingLogTimestamp(this.now())
-        await artifact('sse', buffer.subarray(0, Math.max(0, MAX_STREAM_BYTES - previous)))
         if (this.now() - lastProgress >= 500) { lastProgress = this.now(); update({ status: 'receiving', attempts: batch.attempts }, 'receiving') }
       },
       text: async (kind, text, replace = false) => {
@@ -229,14 +201,12 @@ class AiTraceStore extends EventEmitter {
         const field = kind === 'reasoning' ? 'reasoningBytes' : 'contentBytes'
         attempt[field] = (replace ? 0 : attempt[field]) + Buffer.byteLength(text)
         if (kind === 'content') attempt.firstContentAt ||= beijingLogTimestamp(this.now())
-        await artifact(kind, text, replace)
       },
       parsed: async value => {
         update({ status: 'parsing', attempts: batch.attempts })
-        await artifact('parsed', JSON.stringify(value, null, 2), true)
+        await artifact('parsed', JSON.stringify(value, null, 2))
       },
       finish: async (result, error) => {
-        await flushAttempt()
         if (attempt && ctx.thinkingMode === 'disabled') attempt.thinkingControlMismatch = attempt.reasoningBytes > 0 || (attempt.usage?.completion_tokens_details?.reasoning_tokens || 0) > 0
         if (attempt) Object.assign(attempt, { status: error ? (error.code === 'AI_CANCELLED' ? 'cancelled' : 'failed') : 'completed',
           completedAt: beijingLogTimestamp(this.now()), complete: !error || attempt.bodyComplete === true, usage: result?.usage || attempt.usage || null,
@@ -249,7 +219,6 @@ class AiTraceStore extends EventEmitter {
         await this.queue
       },
       retry: async errorCode => {
-        await flushAttempt()
         Object.assign(attempt, { status: 'failed', complete: false, errorCode, completedAt: beijingLogTimestamp(this.now()) })
         Object.assign(attempt, attemptThroughput(attempt))
         update({ status: 'retrying', attempts: batch.attempts })
@@ -265,7 +234,7 @@ class AiTraceStore extends EventEmitter {
       batches: [...this.batches.values()].filter(batch => batch.runId === runId), events: this.events.filter(event => event.runId === runId), storageError: this.storageError })
   }
 
-  async readText({ runId, batchId, requestId, attempt = 1, kind = 'content', offset = 0, limit = 65536 }) {
+  async readText({ runId, batchId, requestId, attempt = 1, kind = 'parsed', offset = 0, limit = 65536 }) {
     if (!token(runId) || !token(batchId) || !Number.isSafeInteger(requestId) || !Number.isSafeInteger(attempt) || !kinds.has(kind)) throw new Error('AI_TRACE_INVALID_ID')
     offset = Math.max(0, Number(offset) || 0)
     limit = Math.min(256 * 1024, Math.max(1, Number(limit) || 65536))
@@ -286,8 +255,7 @@ class AiTraceStore extends EventEmitter {
   async close() {
     await this.ready
     await this.queue
-    await Promise.all([...this.streams.values(), ...this.eventStreams.values()].filter(stream => !stream.destroyed).map(stream => new Promise(resolve => stream.end(resolve))))
-    this.streams.clear()
+    await Promise.all([...this.eventStreams.values()].filter(stream => !stream.destroyed).map(stream => new Promise(resolve => stream.end(resolve))))
     this.eventStreams.clear()
   }
 }

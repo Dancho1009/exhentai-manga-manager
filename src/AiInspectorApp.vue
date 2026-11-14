@@ -19,9 +19,8 @@
           <p v-else-if="attempt?.complete === false" class="request-note">{{ t('aiTrace.incomplete') }}</p>
           <p v-if="selected.attempts?.length" class="request-tps" :title="t('aiTrace.tpsHelp')">{{ t('aiTrace.tps') }} <strong>{{ tpsText(attempt, t) }}</strong> · {{ t('aiTrace.tpsHelp') }}</p>
           <el-tabs v-model="tab" @tab-change="resetText">
-            <el-tab-pane :label="t('aiTrace.messages')" name="messages" />
-            <el-tab-pane :label="t('aiTrace.raw')" name="raw" />
-            <el-tab-pane :label="t('aiTrace.parsed')" name="parsed" />
+            <el-tab-pane :label="t('aiTrace.events')" name="events" />
+            <el-tab-pane v-for="kind in artifacts" :key="kind" :label="t(`aiTrace.${kind}`)" :name="kind" />
             <el-tab-pane :label="t('aiTrace.meta')" name="meta" />
           </el-tabs>
           <div v-if="tab === 'meta'" class="metadata">
@@ -30,16 +29,15 @@
           </div>
           <template v-else>
             <div class="text-toolbar">
-              <el-radio-group v-if="tab === 'raw'" v-model="rawKind" size="small" @change="resetText"><el-radio-button value="content">{{ t('aiTrace.content') }}</el-radio-button><el-radio-button value="reasoning">{{ t('aiTrace.reasoning') }}</el-radio-button><el-radio-button value="sse">SSE</el-radio-button></el-radio-group>
-              <el-radio-group v-if="tab === 'parsed'" v-model="parsedKind" size="small" @change="resetText"><el-radio-button value="parsed">JSON</el-radio-button><el-radio-button value="validation">{{ t('aiTrace.validation') }}</el-radio-button></el-radio-group>
               <el-input v-model="search" size="small" :placeholder="t('aiTrace.find')" style="width:180px" @keyup.enter="findText" />
               <el-button size="small" @click="findText">{{ t('aiTrace.find') }}</el-button>
               <el-button size="small" @click="copyText">{{ t('aiTrace.copy') }}</el-button>
-              <el-button size="small" :disabled="!attempt" @click="exportText">{{ t('aiTrace.export') }}</el-button>
+              <el-button v-if="artifacts.includes(tab)" size="small" @click="exportText">{{ t('aiTrace.export') }}</el-button>
               <el-checkbox v-model="follow">{{ t('aiTrace.follow') }}</el-checkbox>
             </div>
-            <textarea ref="viewer" class="raw-viewer" readonly :value="text" :aria-label="t('aiTrace.raw')" spellcheck="false" />
-            <div class="text-footer"><span>{{ bytesText(textInfo.nextOffset) }} / {{ bytesText(textInfo.totalBytes) }} · {{ t('aiTrace.previewNote') }}</span><el-button v-if="textInfo.hasMore" size="small" @click="loadMore">{{ t('aiTrace.loadMore') }}</el-button><span v-if="!text">{{ t('aiTrace.noText') }}</span></div>
+            <textarea ref="viewer" class="raw-viewer" readonly :value="displayedText" :aria-label="t(`aiTrace.${tab}`)" spellcheck="false" />
+            <div v-if="tab === 'events'" class="text-footer">{{ t('aiTrace.eventsNote') }}</div>
+            <div v-else class="text-footer"><span>{{ bytesText(textInfo.nextOffset) }} / {{ bytesText(textInfo.totalBytes) }} · {{ t('aiTrace.previewNote') }}</span><el-button v-if="textInfo.hasMore" size="small" @click="loadMore">{{ t('aiTrace.loadMore') }}</el-button><span v-if="!text">{{ t('aiTrace.noText') }}</span></div>
           </template>
         </template>
       </section>
@@ -61,34 +59,48 @@ const props = defineProps({initialSelection:{type:Object,default:() => ({})}})
 const api = runtimeApi.aiTrace
 const { t, locale } = useI18n()
 const elementLocale = computed(() => ({'zh-CN':zhCN,'zh-TW':zhTW,'en-US':enUS})[locale.value] || zhCN)
-const {runId,runs,run,batches,error,refresh} = useAiTrace(api, {followLatest:false})
+const {runId,runs,run,batches,events,error,refresh} = useAiTrace(api, {followLatest:false})
 const selectedRun = ref(props.initialSelection.runId || ''), batchId = ref(props.initialSelection.batchId || ''), attemptNumber = ref(1)
-const tab = ref('messages'), rawKind = ref('content'), parsedKind = ref('parsed'), search = ref(''), follow = ref(true)
+const tab = ref('events'), artifacts = ref([]), search = ref(''), follow = ref(true)
 const text = ref(''), textInfo = ref({nextOffset:0,totalBytes:0,hasMore:false}), viewer = ref(null), localError = ref('')
 let removeSelect, timer, textRevision = 0, loading = false
 const selected = computed(() => batches.value.find(batch => batch.batchId === batchId.value))
 const attempt = computed(() => selected.value?.attempts?.find(item => item.attempt === attemptNumber.value))
-const kind = computed(() => tab.value === 'raw' ? rawKind.value : tab.value === 'parsed' ? parsedKind.value : 'messages')
-const request = () => ({runId:runId.value,batchId:batchId.value,requestId:selected.value?.requestId,attempt:attemptNumber.value,kind:kind.value})
+const displayedText = computed(() => tab.value === 'events'
+  ? events.value.filter(event => !event.batch || event.batch.batchId === batchId.value).map(event => JSON.stringify(event)).join('\n')
+  : text.value)
+const request = () => ({runId:runId.value,batchId:batchId.value,requestId:selected.value?.requestId,attempt:attemptNumber.value,kind:tab.value})
 const loadMore = async (revision = textRevision) => {
-  if (!attempt.value || tab.value === 'meta' || loading) return
+  if (!attempt.value || !artifacts.value.includes(tab.value) || loading) return
   loading = true
   try {
     const result = await api.readText({...request(),offset:textInfo.value.nextOffset,limit:65536})
     if (revision !== textRevision) return
     text.value += result.text
     textInfo.value = result
-    await nextTick()
-    if (follow.value && viewer.value) viewer.value.scrollTop = viewer.value.scrollHeight
   } catch (value) { localError.value = String(value.message || value) }
   finally { loading = false }
 }
-const resetText = async () => { const revision = ++textRevision; text.value = ''; textInfo.value = {nextOffset:0,totalBytes:0,hasMore:false}; loading = false; await loadMore(revision) }
+const resetText = async () => {
+  const revision = ++textRevision
+  text.value = ''; textInfo.value = {nextOffset:0,totalBytes:0,hasMore:false}; loading = false
+  if (!attempt.value) { artifacts.value = []; tab.value = 'events'; return }
+  try {
+    const kinds = ['parsed', 'validation']
+    const results = await Promise.all(kinds.map(kind => api.readText({...request(),kind,limit:1})))
+    if (revision !== textRevision) return
+    artifacts.value = kinds.filter((_,index) => results[index].totalBytes > 0)
+    if (!['events', 'meta'].includes(tab.value) && !artifacts.value.includes(tab.value)) tab.value = 'events'
+    await loadMore(revision)
+  } catch (value) { localError.value = String(value.message || value) }
+}
 const selectBatch = row => { batchId.value = row.batchId; attemptNumber.value = row.attempts?.at(-1)?.attempt || 1; void resetText() }
 const changeRun = async value => { batchId.value = ''; await refresh(value); if(batches.value.length) selectBatch(batches.value[0]) }
 watch(runId,value => { selectedRun.value = value })
 watch(batches, value => { if (!selected.value && value.length) selectBatch(value.find(item => item.batchId === batchId.value) || value.find(item => item.attempts?.length) || value[0]) })
 watch(() => selected.value?.attempts?.length, () => { if (selected.value?.attempts?.length) { attemptNumber.value = selected.value.attempts.at(-1).attempt; void resetText() } })
+watch(() => selected.value?.status, () => void resetText())
+watch(displayedText, async () => { await nextTick(); if (follow.value && viewer.value) viewer.value.scrollTop = viewer.value.scrollHeight })
 const metadata = computed(() => {
   const row = selected.value || {}, a = attempt.value || {}
   const span = (end,start) => end && start ? `${Date.parse(end)-Date.parse(start)} ms` : '—'
@@ -112,8 +124,8 @@ const metadata = computed(() => {
     [t('aiTrace.tpsDuration'),Number.isFinite(a.tpsDurationMs) ? `${a.tpsDurationMs} ms` : t('aiTrace.unknown')],
     [t('aiTrace.counts'),`${row.bookCount ?? 0} / ${row.returnedCount ?? '—'} / ${row.savedCount || 0}`],[t('aiTrace.error'),row.errorCode || '—']]
 })
-const findText = () => { const el = viewer.value; if (!el || !search.value) return; let index=text.value.indexOf(search.value,el.selectionEnd); if(index<0) index=text.value.indexOf(search.value); if(index>=0) {el.focus();el.setSelectionRange(index,index+search.value.length)} }
-const copyText = async () => { try { await navigator.clipboard.writeText(text.value); ElMessage.success(t('aiTrace.copied')) } catch(value){localError.value=String(value.message||value)} }
+const findText = () => { const el = viewer.value; if (!el || !search.value) return; let index=displayedText.value.indexOf(search.value,el.selectionEnd); if(index<0) index=displayedText.value.indexOf(search.value); if(index>=0) {el.focus();el.setSelectionRange(index,index+search.value.length)} }
+const copyText = async () => { try { await navigator.clipboard.writeText(displayedText.value); ElMessage.success(t('aiTrace.copied')) } catch(value){localError.value=String(value.message||value)} }
 const exportText = async () => { try { await api.export(request()) } catch(value){localError.value=String(value.message||value)} }
 onMounted(() => {
   if (props.initialSelection.runId) void refresh(props.initialSelection.runId)

@@ -375,7 +375,8 @@ const inspectTraceValidation = async runId => {
       if (validation.status !== 'failed') continue
       assert.equal(validation.errorCode, 'AI_RESULT_INVALID')
       assert.deepEqual(validation.errorDetail, { reason: 'INVALID_VALUE', path: 'relations[0].relation' })
-      assert.ok(fs.readFileSync(path.join(folder, 'content.txt'), 'utf8').includes('private-invalid-relation'), 'Full response evidence remains in trace')
+      assert.ok(fs.readFileSync(path.join(folder, 'parsed.txt'), 'utf8').includes('private-invalid-relation'), 'Final parsed evidence remains in trace')
+      for (const kind of ['messages', 'content', 'reasoning', 'sse']) assert.equal(fs.existsSync(path.join(folder, `${kind}.txt`)), false)
       diagnostics.push({ batchId: batch.batchId, requestId: batch.requestId, validation })
     }
   }
@@ -746,7 +747,7 @@ const run = async () => {
     return win && await win.webContents.executeJavaScript('Boolean(document.querySelector(".raw-viewer"))') ? win : null
   }, 'AI request inspector')
   const inspect = script => inspector.webContents.executeJavaScript(script)
-  assert.match(await inspect('document.querySelector(".raw-viewer").value'), /messages/)
+  assert.match(await inspect('document.querySelector(".raw-viewer").value'), /"event":/)
   const inspectorTags=await inspect('Array.from(document.querySelectorAll(".el-tag")).map(el=>({text:el.textContent,display:getComputedStyle(el).display,color:getComputedStyle(el).color,width:el.getBoundingClientRect().width}))')
   fs.writeFileSync(path.join(outputRoot,'inspector-tags.json'),JSON.stringify(inspectorTags,null,2))
   assert.ok(inspectorTags.some(tag=>tag.text.includes('完成')&&tag.width>0),'Completed status tags remain visible')
@@ -757,7 +758,7 @@ const run = async () => {
   const exported=path.join(outputRoot,'trace-export.txt')
   dialog.showSaveDialog=async()=>({filePath:exported,canceled:false})
   try {
-    await inspect('window.aiTraceApi.export(' + JSON.stringify({runId:autoQueue.runId,batchId:traced.batchId,requestId:traced.requestId,attempt:1,kind:'content'}) + ')')
+    await inspect('window.aiTraceApi.export(' + JSON.stringify({runId:autoQueue.runId,batchId:traced.batchId,requestId:traced.requestId,attempt:1,kind:'parsed'}) + ')')
     assert.ok(JSON.parse(fs.readFileSync(exported,'utf8')).books.length > 0)
   } finally { dialog.showSaveDialog=originalSaveDialog }
   await evaluate('window.auditApi.aiTrace.open(' + JSON.stringify({runId:autoQueue.runId,batchId:traced.batchId}) + ')')

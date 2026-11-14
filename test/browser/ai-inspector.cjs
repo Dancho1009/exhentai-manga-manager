@@ -26,11 +26,12 @@ module.exports = async ({chromium,executablePath,baseUrl,screenshotDir}) => {
     }}
     window.aiTraceApi={
       bootstrap:async()=>({setting:{language:'zh-CN',theme:'dark'},selection:{runId:'fixture-run',batchId:'normalize-1'}}),
-      snapshot:async()=>clone({seq,runId:'fixture-run',runs:[run],run,batches,events:[]}),
+      snapshot:async()=>clone({seq,runId:'fixture-run',runs:[run],run,batches,events:[{seq,event:'batch',runId:'fixture-run',batch:batches[0]}]}),
       onEvents:listener=>{listeners.add(listener);return()=>listeners.delete(listener)},onSelect:()=>()=>{},
       readText:async request=>{
         window.fixtureTrace.reads.push(request)
-        const source=request.kind==='messages'?JSON.stringify({model:'fixture-model',stream:true,messages:[{role:'system',content:'按原始资料解析每本作品'},{role:'user',content:'测试作品'}]},null,2):request.kind==='content'?body:request.kind==='sse'?'data: {"choices":[{"delta":{"content":"正文"}}]}\n\n':request.kind==='reasoning'?'上游实际返回的公开思考字段':request.kind==='parsed'?'{"books":[{"id":"book-0"}]}':'{"status":"failed","errorDetail":{"reason":"EVIDENCE_MISMATCH","path":"books[0].evidenceRefs[0].quote"}}'
+        if (!['parsed','validation'].includes(request.kind)) throw new Error('AI_TRACE_INVALID_ID')
+        const source=request.kind==='parsed'?body:'{"status":"failed","errorDetail":{"reason":"EVIDENCE_MISMATCH","path":"books[0].evidenceRefs[0].quote"}}'
         const bytes=new TextEncoder().encode(source),start=request.offset||0
         let end=Math.min(start+(request.limit||65536),bytes.length)
         while(end<bytes.length&&(bytes[end]&0xc0)===0x80)end++
@@ -46,13 +47,15 @@ module.exports = async ({chromium,executablePath,baseUrl,screenshotDir}) => {
     await page.locator('.raw-viewer').waitFor()
     assert.match(await page.locator('.request-tps').innerText(),/平均 TPS 待统计/)
     assert.match(await page.locator('.el-table__body-wrapper tbody tr').first().innerText(),/平均 TPS 待统计/)
-    assert.match(await page.locator('.raw-viewer').inputValue(),/按原始资料解析/)
+    assert.match(await page.locator('.raw-viewer').inputValue(),/"event":"batch"/)
+    assert.equal(await page.getByRole('tab',{name:'流式原文',exact:true}).count(),0)
+    assert.equal(await page.getByRole('tab',{name:'请求消息',exact:true}).count(),0)
     assert.equal(await page.locator('.el-table__body-wrapper tbody tr').count(),40,'Only a page of 1000 batch records is rendered')
     await page.getByRole('tab',{name:'元信息',exact:true}).click()
     await page.getByText('2026-10-17 08:00:02',{exact:true}).waitFor()
     assert.match(await page.locator('.metadata').innerText(),/未知/)
     assert.match(await page.locator('.metadata').innerText(),/1\.43 MiB/)
-    await page.getByRole('tab',{name:'流式原文',exact:true}).click()
+    await page.getByRole('tab',{name:'解析结果',exact:true}).click()
     await page.waitForFunction(()=>document.querySelector('.raw-viewer')?.value.includes('模拟流式正文'))
     await page.getByRole('button',{name:'加载更多',exact:true}).click()
     const firstLength=(await page.locator('.raw-viewer').inputValue()).length
@@ -64,16 +67,15 @@ module.exports = async ({chromium,executablePath,baseUrl,screenshotDir}) => {
     assert.equal((await page.locator('.raw-viewer').inputValue()).length,firstLength)
     await page.getByRole('button',{name:'复制预览',exact:true}).click()
     assert.equal(await page.evaluate(()=>window.fixtureTrace.copied.length),firstLength)
-    await page.getByRole('button',{name:'导出完整原文',exact:true}).click()
-    assert.equal(await page.evaluate(()=>window.fixtureTrace.exports[0].kind),'content')
+    await page.getByRole('button',{name:'导出结果文件',exact:true}).click()
+    assert.equal(await page.evaluate(()=>window.fixtureTrace.exports[0].kind),'parsed')
     const readsBeforeBurst=await page.evaluate(()=>window.fixtureTrace.reads.length)
     await page.evaluate(()=>window.fixtureTrace.burst())
     assert.equal(await page.locator('.el-table__body-wrapper tbody tr').count(),40)
     assert.equal(await page.evaluate(()=>window.fixtureTrace.reads.length),readsBeforeBurst,'Bulk progress updates do not load other requests raw text')
-    await page.locator('.el-radio-button').filter({hasText:'SSE'}).click()
-    await page.waitForFunction(()=>document.querySelector('.raw-viewer')?.value.startsWith('data:'))
-    await page.getByRole('tab',{name:'解析结果',exact:true}).click()
-    await page.locator('.el-radio-button').filter({hasText:'业务校验'}).click()
+    await page.getByRole('tab',{name:'结构化事件',exact:true}).click()
+    await page.waitForFunction(()=>document.querySelector('.raw-viewer')?.value.includes('"event":"batch"'))
+    await page.getByRole('tab',{name:'业务校验',exact:true}).click()
     await page.waitForFunction(()=>document.querySelector('.raw-viewer')?.value.includes('EVIDENCE_MISMATCH'))
     await page.locator('.batch-filters .el-select').click()
     await page.getByRole('option',{name:'已完成',exact:true}).click()
@@ -121,9 +123,9 @@ module.exports = async ({chromium,executablePath,baseUrl,screenshotDir}) => {
       await page.screenshot({path:file,animations:'disabled'});screenshots.push(file)
     }
     await page.reload()
-    await page.waitForFunction(()=>document.querySelector('.raw-viewer')?.value.includes('按原始资料解析'))
+    await page.waitForFunction(()=>document.querySelector('.raw-viewer')?.value.includes('"event":"batch"'))
     assert.deepEqual(errors,[])
-    return {screenshots,checks:'1000 batches paginated, Beijing time, independent result and stream sizes, four detail tabs, missing usage, pause, copy, export, attempts, failure raw and reload'}
+    return {screenshots,checks:'1000 batches paginated, Beijing time, byte counts, structured events and result tabs, missing usage, pause, copy, parsed export, attempts, validation and reload'}
   } catch(error){await page.screenshot({path:path.join(screenshotDir,'ai-inspector-failure.png')});throw error}
   finally{await browser.close()}
 }

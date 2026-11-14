@@ -124,7 +124,7 @@ test('recovered batches retain original diagnostics across restart and print fin
   await restored.close()
 })
 
-test('length truncation retains raw content, trailing usage and requested controls for both response modes', async t => {
+test('length truncation retains byte counts, trailing usage and requested controls without raw artifacts', async t => {
   for(const stream of [true,false]){
     const {store,lines}=await fixture(t)
     const usage={prompt_tokens:3875,completion_tokens:16383,total_tokens:20258,completion_tokens_details:{reasoning_tokens:14721}}
@@ -142,13 +142,16 @@ test('length truncation retains raw content, trailing usage and requested contro
     assert.equal(batch.thinkingMode,'disabled')
     assert.equal(batch.maxOutputTokens,32768)
     assert.equal(attempt.thinkingControlMismatch,true)
-    assert.equal((await store.readText({...options.traceContext,requestId:1,attempt:1,kind:'content'})).text,'{"books":[')
+    assert.equal(attempt.contentBytes,10)
+    assert.equal(attempt.reasoningBytes,12)
+    assert.ok(attempt.streamBytes > attempt.contentBytes)
+    assert.deepEqual(await fs.readdir(path.join(store.root,'fixture-run','normalize-1','1-1')),[])
     assert.ok(lines.some(line=>line.includes('思考tokens14721')&&line.includes('finish_reason=length')))
     assert.ok(lines.some(line=>line.includes('请求关闭思考但上游仍返回思考')))
   }
 })
 
-test('trace stores each HTTP attempt, real messages, partial stream and validation separately, then restores history', async t => {
+test('trace stores only events and final results across HTTP retries, then restores history', async t => {
   const {folder,store,lines}=await fixture(t)
   let calls=0
   const service=createAiService({getConfig:()=>config,getApiKey:()=> 'private-credential',traceStore:store,logger:()=>{},fetchImpl:async()=>++calls===1
@@ -170,15 +173,18 @@ test('trace stores each HTTP attempt, real messages, partial stream and validati
   assert.equal(batch.attempts[1].usage.total_tokens,5)
   assert.ok(batch.attempts[1].firstByteAt.endsWith('+08:00'))
   const req={...options.traceContext,requestId:1,attempt:2}
-  const messages=(await store.readText({...req,kind:'messages'})).text
-  assert.match(messages,/Parse supplied books/)
-  assert.doesNotMatch(messages,/private-credential|private-query|Authorization/)
-  assert.equal((await store.readText({...req,kind:'content'})).text,'{"ok":true}')
-  assert.equal((await store.readText({...req,kind:'reasoning'})).text,'公开字段')
-  assert.match((await store.readText({...req,kind:'sse'})).text,/data: \[DONE\]/)
+  assert.equal(batch.attempts[1].reasoningBytes,12)
+  assert.deepEqual(await fs.readdir(path.join(store.root,'fixture-run','normalize-1','1-1')),[])
+  assert.deepEqual((await fs.readdir(path.join(store.root,'fixture-run','normalize-1','1-2'))).sort(),['parsed.txt','validation.txt'])
+  assert.deepEqual(JSON.parse((await store.readText({...req,kind:'parsed'})).text),{ok:true})
   assert.equal(JSON.parse((await store.readText({...req,kind:'validation'})).text).status,'validated')
   assert.ok(lines.some(line=>line.includes('保存1')))
   await store.close()
+  const savedEvents=await fs.readFile(path.join(store.root,'fixture-run','events.jsonl'),'utf8')
+  assert.doesNotMatch(savedEvents,/Parse supplied books|private-credential|private-query|Authorization|公开字段/)
+  const terminalEvents=savedEvents.trim().split('\n').map(line=>JSON.parse(line))
+  assert.ok(terminalEvents.some(event=>event.batch?.status==='retrying'&&event.batch.attempts[0].errorCode==='AI_HTTP_ERROR'))
+  assert.ok(terminalEvents.some(event=>event.batch?.status==='completed'&&event.batch.savedCount===1))
   const restored=new AiTraceStore({storePath:folder,write:()=>{}})
   const again=await restored.snapshot({runId:'fixture-run'})
   assert.equal(again.batches[0].savedCount,1)
@@ -204,7 +210,7 @@ test('wire envelopes greater than 1MiB do not reject a small final JSON, for bot
   }
 })
 
-test('real output limits identify stream/content and retain failed raw data without replay',async t=>{
+test('real output limits retain stream/content diagnostics without raw artifacts or replay',async t=>{
   for(const provider of ['compatible','chatgpt-json']) for(const limitKind of ['stream','content']) {
     const {store}=await fixture(t)
     const content='x'.repeat(MAX_CONTENT_BYTES+1)
@@ -217,37 +223,41 @@ test('real output limits identify stream/content and retain failed raw data with
     assert.equal(batch.status,'failed')
     assert.equal(batch.attempts[0].complete,false)
     assert.equal(batch.attempts[0].limitKind,limitKind)
-    assert.ok((await store.readText({...options.traceContext,requestId:1,kind:'sse'})).totalBytes>0)
+    assert.ok(batch.attempts[0].streamBytes>0)
+    assert.deepEqual(await fs.readdir(path.join(store.root,'fixture-run','normalize-1','1-1')),[])
   }
 })
 
-test('failed JSON and cancellation retain the received text; unknown usage remains null',async t=>{
+test('invalid JSON retains its error and byte counts while unknown usage remains null',async t=>{
   const {store}=await fixture(t)
   const service=createAiService({getConfig:()=>config,traceStore:store,logger:()=>{},fetchImpl:async()=>response(frame({content:'{broken'})+'data: '+JSON.stringify({choices:[{delta:{},finish_reason:'stop'}]})+'\n\ndata: [DONE]\n\n',200,{'content-type':'text/event-stream'})})
   await assert.rejects(service.analyze(options),{code:'AI_INVALID_JSON'})
   const batch=(await store.snapshot({runId:'fixture-run'})).batches[0]
   assert.equal(batch.attempts[0].usage,null)
-  assert.equal((await store.readText({...options.traceContext,requestId:1,kind:'content'})).text,'{broken')
-  await assert.rejects(store.readText({runId:'../',batchId:'normalize-1',requestId:1,kind:'sse'}),/AI_TRACE_INVALID_ID/)
+  assert.equal(batch.errorCode,'AI_INVALID_JSON')
+  assert.equal(batch.attempts[0].contentBytes,7)
+  assert.deepEqual(await fs.readdir(path.join(store.root,'fixture-run','normalize-1','1-1')),[])
+  await assert.rejects(store.readText({runId:'../',batchId:'normalize-1',requestId:1,kind:'parsed'}),/AI_TRACE_INVALID_ID/)
   await assert.rejects(store.readText({...options.traceContext,requestId:1,kind:'../../setting'}),/AI_TRACE_INVALID_ID/)
+  for(const kind of ['messages','sse','content','reasoning']) await assert.rejects(store.readText({...options.traceContext,requestId:1,kind}),/AI_TRACE_INVALID_ID/)
 })
 
 test('paged UTF-8 text reads preserve characters and report preview continuation',async t=>{
   const {store}=await fixture(t)
   const request=store.createRequest(options.traceContext,1)
   await request.startAttempt(1,{url:'https://example.invalid',method:'POST',body:'{}'})
-  await request.text('content','汉字🙂末尾')
+  await request.parsed({text:'汉字🙂末尾'})
   await request.finish({value:{}})
   let offset=0,text=''
   for(let i=0;i<10;i++) {
-    const part=await store.readText({...options.traceContext,requestId:1,kind:'content',offset,limit:4})
+    const part=await store.readText({...options.traceContext,requestId:1,kind:'parsed',offset,limit:4})
     text+=part.text;offset=part.nextOffset
     if(!part.hasMore)break
   }
-  assert.equal(text,'汉字🙂末尾')
+  assert.deepEqual(JSON.parse(text),{text:'汉字🙂末尾'})
 })
 
-test('cancellation records partial raw data and never turns a received fragment into a parsed result',async t=>{
+test('cancellation records partial byte counts and never persists a fragment as a parsed result',async t=>{
   const {store}=await fixture(t)
   const controller=new AbortController()
   let calls=0
@@ -260,7 +270,9 @@ test('cancellation records partial raw data and never turns a received fragment 
   assert.equal(batch.status,'cancelled')
   assert.equal(batch.attempts[0].complete,false)
   assert.equal(calls,1)
-  assert.equal((await store.readText({...options.traceContext,requestId:1,kind:'content'})).text,'{"ok":')
+  assert.equal(batch.attempts[0].contentBytes,6)
+  assert.equal(batch.attempts[0].errorCode,'AI_CANCELLED')
+  assert.deepEqual(await fs.readdir(path.join(store.root,'fixture-run','normalize-1','1-1')),[])
   assert.equal((await store.readText({...options.traceContext,requestId:1,kind:'parsed'})).text,'')
 })
 
@@ -268,7 +280,7 @@ test('diagnostic artifact failures are visible without replacing a successful AI
   const {store}=await fixture(t)
   const original=fs.writeFile
   t.mock.method(fs,'writeFile',async(filename,...args)=>{
-    if(String(filename).endsWith('messages.txt')||String(filename).endsWith('parsed.txt')) throw Object.assign(new Error('fixture trace permission'),{code:'EACCES'})
+    if(String(filename).endsWith('parsed.txt')) throw Object.assign(new Error('fixture trace permission'),{code:'EACCES'})
     return original(filename,...args)
   })
   const service=createAiService({getConfig:()=>config,traceStore:store,logger:()=>{},fetchImpl:async()=>response(frame({content:'{"ok":true}'})+complete,200,{'content-type':'text/event-stream'})})
@@ -287,4 +299,20 @@ test('reported usage is retained in terminal diagnostics when the final model JS
   const batch=(await store.snapshot({runId:'fixture-run'})).batches[0]
   assert.equal(batch.attempts[0].usage.total_tokens,5)
   assert.equal(batch.attempts[0].complete,true)
+})
+
+test('business validation failures preserve the final parsed result and structured failure',async t=>{
+  const {store}=await fixture(t)
+  const service=createAiService({getConfig:()=>config,traceStore:store,logger:()=>{},fetchImpl:async()=>response(frame({content:'{"ok":true}'})+complete,200,{'content-type':'text/event-stream'})})
+  const result=await service.analyze(options)
+  await store.validation(result.traceContext,{status:'failed',errorCode:'AI_RESULT_INVALID',errorDetail:{reason:'fixture rejected result',path:'books[0]'}})
+  store.batch(result.traceContext,{status:'failed',errorCode:'AI_RESULT_INVALID'})
+  await store.close()
+  const req={...options.traceContext,requestId:1}
+  assert.deepEqual(JSON.parse((await store.readText({...req,kind:'parsed'})).text),{ok:true})
+  assert.deepEqual(JSON.parse((await store.readText({...req,kind:'validation'})).text),{status:'failed',errorCode:'AI_RESULT_INVALID',errorDetail:{reason:'fixture rejected result',path:'books[0]'}})
+  assert.deepEqual((await fs.readdir(path.join(store.root,'fixture-run','normalize-1','1-1'))).sort(),['parsed.txt','validation.txt'])
+  const lastBatch=(await fs.readFile(path.join(store.root,'fixture-run','events.jsonl'),'utf8')).trim().split('\n').map(line=>JSON.parse(line)).filter(event=>event.batch).at(-1).batch
+  assert.equal(lastBatch.status,'failed')
+  assert.equal(lastBatch.errorCode,'AI_RESULT_INVALID')
 })
