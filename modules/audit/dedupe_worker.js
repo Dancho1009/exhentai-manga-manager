@@ -21,10 +21,12 @@ runtime.run(async ({ isCancelled, assertNotCancelled, progress, log }) => {
   const { options, jobDir, jobId } = workerData
   const forceRecompute = Boolean(options.forceRecompute || options.forceContent)
   const scanMode = options.scanMode === 'full' ? 'full' : 'daily'
+  const metrics = { phasesMs: {}, archiveHashBytes: 0, contentHashBytes: 0, cacheHits: { manifests: 0, archives: 0, content: 0 } }
   let cache
   try {
     cache = await AuditCache.open(options.auditStorePath)
-    const snapshot = await buildSnapshot({ ...options, onProgress: progress, isCancelled })
+    const snapshot = await buildSnapshot({ ...options, onProgress: progress, isCancelled,
+      onTiming: (name, elapsedMs) => { metrics[name] = Math.round(elapsedMs) } })
     const actualByPath = new Map(snapshot.actualItems.map(item => [normalizePath(item.filepath), item]))
     const allBooks = snapshot.books.map(wrapped => ({ ...wrapped, actual: actualByPath.get(normalizePath(wrapped.raw.filepath)) }))
     const selectedIds = options.bookIds?.length ? new Set(options.bookIds.map(String)) : options.baseReport ? new Set(options.baseReport.groups.filter(group => options.groupIds.includes(group.id)).flatMap(group => group.items.map(item => String(item.id)))) : null
@@ -36,7 +38,6 @@ runtime.run(async ({ isCancelled, assertNotCancelled, progress, log }) => {
       wrapped.nestedBookIds = allBooks.filter(book => normalizePath(book.raw.filepath).startsWith(prefix)).map(book => String(book.raw.id))
     }
     const excluded = new Map()
-    const metrics = { phasesMs: {}, archiveHashBytes: 0, contentHashBytes: 0, cacheHits: { manifests: 0, archives: 0, content: 0 } }
     const readOptions = { sevenZipPath: options.sevenZipPath, isCancelled }
     const perform = async (phase, targets, work) => {
       const started = performance.now()
@@ -75,17 +76,21 @@ runtime.run(async ({ isCancelled, assertNotCancelled, progress, log }) => {
       const cached = !forceRecompute && await cache.getManifest(wrapped.raw, wrapped.actual)
       if (cached) metrics.cacheHits.manifests++
       wrapped.manifest = cached || await enumerateBookEntries(wrapped.raw, readOptions)
-      await verifyStat(wrapped)
-      await cache.updateManifest(wrapped.raw, wrapped.actual, wrapped.manifest)
+      if (!cached) {
+        await verifyStat(wrapped)
+        await cache.updateManifest(wrapped.raw, wrapped.actual, wrapped.manifest)
+      }
     })
     const hashTargets = [...groupBy(physicalBooks.filter(item => item.raw.type !== 'folder'), item => item.actual.size).values()].filter(items => items.length > 1).flat()
     await perform('hashing-archives', hashTargets, async wrapped => {
       const cached = forceRecompute ? null : await cache.get(wrapped.raw, wrapped.actual)
       wrapped.archiveSha256 = cached?.archiveSha256 || await hashFile(wrapped.raw.filepath, isCancelled)
       if (cached?.archiveSha256) metrics.cacheHits.archives++
-      else metrics.archiveHashBytes += wrapped.actual.size
-      await verifyStat(wrapped)
-      await cache.update(wrapped.raw, wrapped.actual, { archiveSha256: wrapped.archiveSha256 })
+      else {
+        metrics.archiveHashBytes += wrapped.actual.size
+        await verifyStat(wrapped)
+        await cache.update(wrapped.raw, wrapped.actual, { archiveSha256: wrapped.archiveSha256 })
+      }
     })
     const allById = new Map(allBooks.map(book => [String(book.raw.id), book]))
     const currentFingerprint = id => {
@@ -116,8 +121,10 @@ runtime.run(async ({ isCancelled, assertNotCancelled, progress, log }) => {
         inspection ||= await inspectBookContent(wrapped.raw, { ...readOptions, manifest: wrapped.manifest })
         if (fromCache) metrics.cacheHits.content++
         else metrics.contentHashBytes += [...inspection.images, ...inspection.ancillary].reduce((sum, entry) => sum + entry.size, 0)
-        await verifyStat(wrapped)
-        await cache.update(wrapped.raw, wrapped.actual, { contentInspection: inspection, ehviewerInspection: inspection.ehviewer })
+        if (!fromCache || wrapped.raw.type === 'folder') {
+          await verifyStat(wrapped)
+          await cache.update(wrapped.raw, wrapped.actual, { contentInspection: inspection, ehviewerInspection: inspection.ehviewer })
+        }
         return { ...inspection, fromCache }
       }
       if (wrapped.archiveSha256) {
@@ -125,16 +132,13 @@ runtime.run(async ({ isCancelled, assertNotCancelled, progress, log }) => {
         const representative = representatives.get(wrapped.archiveSha256)
         wrapped.inspection = { ...await representative.promise, representativeBookId: representative.bookId,
           verificationMethod: representative.bookId === String(wrapped.raw.id) ? 'content' : 'archive-equivalence' }
-        await verifyStat(wrapped)
+        if (representative.bookId !== String(wrapped.raw.id) && !wrapped.inspection.fromCache) await verifyStat(wrapped)
       } else wrapped.inspection = { ...await inspect(), representativeBookId: String(wrapped.raw.id), verificationMethod: 'content' }
-      const filename = stableId(String(wrapped.raw.id)) + '.json'
-      await atomicWriteJson(path.join(jobDir, 'evidence', filename), serializeAuditPaths({ bookId: String(wrapped.raw.id), filepath: wrapped.raw.filepath, inspection: wrapped.inspection, manifest: wrapped.manifest }, { ...options, storePath: options.storePath || path.dirname(options.databasePath) }))
-      wrapped.evidenceRef = { jobId, filename }
     })
     const physicalByPath = new Map(physicalBooks.map(item => [normalizePath(item.raw.filepath), item]))
     for (const wrapped of books) {
       const physical = physicalByPath.get(normalizePath(wrapped.raw.filepath))
-      if (physical) Object.assign(wrapped, { manifest: physical.manifest, inspection: physical.inspection, archiveSha256: physical.archiveSha256, evidenceRef: physical.evidenceRef, nestedBookIds: physical.nestedBookIds })
+      if (physical) Object.assign(wrapped, { manifest: physical.manifest, inspection: physical.inspection, archiveSha256: physical.archiveSha256, nestedBookIds: physical.nestedBookIds })
     }
     progress('classifying-relations', 0, 1)
     const attachFingerprints = pair => ({ ...pair, leftId: String(pair.leftId), rightId: String(pair.rightId),
@@ -146,6 +150,16 @@ runtime.run(async ({ isCancelled, assertNotCancelled, progress, log }) => {
     const classification = buildDuplicateClassification(books, { semanticPairs, coveragePairs })
     let groups = classification.groups, coverageRelations = classification.coverageRelations
     const booksById = new Map(books.map(book => [String(book.raw.id), book]))
+    const groupMemberIds = new Set(groups.flatMap(group => group.items.map(item => item.id)))
+    for (const id of groupMemberIds) {
+      assertNotCancelled()
+      const wrapped = booksById.get(id)
+      await verifyStat(wrapped)
+      const filename = stableId(id) + '.json'
+      await atomicWriteJson(path.join(jobDir, 'evidence', filename), serializeAuditPaths({ bookId: id, filepath: wrapped.raw.filepath, inspection: wrapped.inspection, manifest: wrapped.manifest }, { ...options, storePath: options.storePath || path.dirname(options.databasePath) }))
+      wrapped.evidenceRef = { jobId, filename }
+    }
+    assertNotCancelled()
     for (const group of groups) for (const item of group.items) item.evidenceRef = booksById.get(item.id)?.evidenceRef || null
     if (options.baseReport) {
       const remaining = new Set(groups)

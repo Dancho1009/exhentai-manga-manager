@@ -23,12 +23,40 @@ const { verifyDedupeItem } = require('../modules/audit/dedupe_verification.js')
 const { snapshotMetadataRows, restoreMetadataRows } = require('../modules/audit/execution_common.js')
 const { stableId } = require('../modules/audit/utils.js')
 const { loadDedupeDecisions, saveDedupeDecisions } = require('../modules/audit/dedupe_review_repository.js')
+const { AuditCache } = require('../modules/audit/cache.js')
 
 const fixtureFor = async (t, descriptors) => { const fixture = await createFixture(descriptors); t.after(fixture.cleanup); return fixture }
 const decisionFor = (group, mapping, manual = false) => ({ disposition: 'duplicate', evidenceRevision: group.evidenceRevision,
   keepIds: group.items.filter(item => !mapping[item.id]).map(item => item.id), quarantineToKeep: mapping,
   reason: manual ? 'Compared all differences and retained the selected edition' : '', confirmedConflictCodes: manual ? ['manual-differences'] : [] })
 const evidenceFor = async (fixture, item) => await new AuditReportRepository(fixture.root, () => ({ library: fixture.library })).getDedupeEvidence(item)
+const observeScan = async (fixture, { jobId, options = {}, setup = () => {} }) => {
+  const jobDir = path.join(fixture.auditStorePath, 'jobs', 'dedupe', jobId)
+  await fs.promises.mkdir(jobDir, { recursive: true })
+  const messages = []
+  await new Promise((resolve, reject) => {
+    const worker = new Worker(`
+      const fs = require('fs')
+      const { parentPort, workerData } = require('worker_threads')
+      const statCounts = {}
+      const stat = fs.promises.stat
+      fs.promises.stat = async (...args) => {
+        statCounts[args[0]] = (statCounts[args[0]] || 0) + 1
+        return stat(...args)
+      }
+      const post = parentPort.postMessage.bind(parentPort)
+      parentPort.postMessage = message => post({ ...message, statCounts })
+      ;(${setup.toString()})()
+      require(workerData.workerPath)
+    `, { eval: true, workerData: { jobId, jobDir, workerPath: path.join(__dirname, '../modules/audit/dedupe_worker.js'),
+      options: { storePath: fixture.root, library: fixture.library, databasePath: fixture.databasePath,
+        metadataPath: fixture.metadataPath, auditStorePath: fixture.auditStorePath, ...options } } })
+    worker.on('message', message => messages.push(message))
+    worker.on('error', reject)
+    worker.on('exit', code => code ? reject(new Error(`Observed dedupe worker exited ${code}`)) : resolve())
+  })
+  return { jobDir, messages, result: messages.find(message => ['completed', 'failed', 'cancelled'].includes(message.type)) }
+}
 const waitForDedupe = manager => new Promise((resolve, reject) => {
   const listener = state => {
     if (state.activeTask || !['completed', 'failed'].includes(state.channels.dedupe.status)) return
@@ -485,6 +513,97 @@ test('content evidence is reused on warm scans and recomputed independently of f
   assert.ok(warm.groups[0].items.every(item => item.contentFromCache))
   const forced = await scan(fixture, { scanMode: 'full', forceRecompute: true })
   assert.ok(forced.groups[0].items.every(item => !item.contentFromCache))
+})
+
+test('warm archive scans publish readable candidate evidence without rewriting content caches', async t => {
+  const fixture = await fixtureFor(t, [{ id: 'a' }, { id: 'b' }])
+  await scan(fixture, { scanMode: 'full' }, 'cold-caches')
+  const cache = await AuditCache.open(fixture.auditStorePath)
+  await cache.db.exec(`
+    CREATE TRIGGER reject_manifest_insert BEFORE INSERT ON dedupe_manifests BEGIN SELECT RAISE(FAIL, 'manifest cache rewrite'); END;
+    CREATE TRIGGER reject_manifest_update BEFORE UPDATE ON dedupe_manifests BEGIN SELECT RAISE(FAIL, 'manifest cache rewrite'); END;
+    CREATE TRIGGER reject_content_insert BEFORE INSERT ON cache_entries BEGIN SELECT RAISE(FAIL, 'content cache rewrite'); END;
+    CREATE TRIGGER reject_content_update BEFORE UPDATE ON cache_entries BEGIN SELECT RAISE(FAIL, 'content cache rewrite'); END;
+  `)
+  await cache.close()
+  const warm = await scan(fixture, { scanMode: 'full' }, 'warm-caches')
+  assert.deepEqual(warm.excludedItems, [])
+  assert.equal(warm.groups.length, 1)
+  assert.ok(warm.groups[0].items.every(item => item.contentFromCache))
+  for (const item of warm.groups[0].items) assert.equal((await evidenceFor(fixture, item)).bookId, item.id)
+  assert.ok(Number.isFinite(warm.performance.fileStatsMs))
+  assert.ok(warm.performance.snapshotMs >= warm.performance.fileStatsMs)
+})
+
+test('full scans write evidence only for members of final candidate groups', async t => {
+  const fixture = await fixtureFor(t, [{ id: 'a' }, { id: 'b' },
+    { id: 'unrelated', title: 'A different story', tags: {}, hash: null, url: '', entries: { 'one.jpg': 'unrelated image of a distinct size' } }])
+  const report = await scan(fixture, { scanMode: 'full' }, 'candidate-evidence')
+  assert.deepEqual(report.groups.flatMap(group => group.items.map(item => item.id)).sort(), ['a', 'b'])
+  assert.deepEqual((await fs.promises.readdir(path.join(fixture.auditStorePath, 'jobs', 'dedupe', 'candidate-evidence', 'evidence'))).sort(),
+    ['a', 'b'].map(id => `${stableId(id)}.json`).sort())
+})
+
+test('warm candidates receive one final stat per unique group member after the snapshot', async t => {
+  const sharedArchive = archive({ '01.jpg': 'a'.repeat(8) })
+  const fixture = await fixtureFor(t, ['a', 'b', 'c', 'unrelated'].map((id, index) => ({
+    id, title: `Distinct title ${id}`, tags: {}, hash: null, url: '',
+    ...(['a', 'b'].includes(id) ? { buffer: sharedArchive } : { entries: { '01.jpg': id.repeat(index + 5) } })
+  })))
+  const options = { scanMode: 'full', semanticPairs: [
+    { leftId: 'a', rightId: 'b', relation: 'same_work_different_edition' },
+    { leftId: 'a', rightId: 'c', relation: 'same_work_different_edition' }
+  ] }
+  const cold = await scan(fixture, options, 'cold-stats')
+  assert.equal(cold.groups.length, 2)
+  assert.equal(cold.groups.filter(group => group.items.some(item => item.id === 'a')).length, 2)
+  const { result } = await observeScan(fixture, { jobId: 'warm-stats', options })
+  assert.equal(result.type, 'completed', result.error)
+  for (const id of ['a', 'b', 'c']) assert.equal(result.statCounts[path.join(fixture.library, `${id}.zip`)], 2, id)
+  assert.equal(result.statCounts[path.join(fixture.library, 'unrelated.zip')], 1)
+})
+
+test('a candidate changed after classification fails the worker without publishing a successful report', async t => {
+  const fixture = await fixtureFor(t, [{ id: 'a' }, { id: 'b' }])
+  const { jobDir, result, messages } = await observeScan(fixture, { jobId: 'changed-final-candidate', options: { scanMode: 'full' }, setup: () => {
+    const candidates = require(require('path').join(require('path').dirname(workerData.workerPath), 'dedupe_candidates.js'))
+    const classify = candidates.buildDuplicateClassification
+    candidates.buildDuplicateClassification = (...args) => {
+      const classification = classify(...args)
+      fs.appendFileSync(require('path').join(workerData.options.library, 'a.zip'), 'changed after classification')
+      return classification
+    }
+  } })
+  assert.equal(result.type, 'failed')
+  assert.match(result.error, /FILE_CHANGED_DURING_CHECK/)
+  assert.equal(messages.some(message => message.type === 'completed'), false)
+  assert.equal(fs.existsSync(path.join(jobDir, 'report.json')), false)
+})
+
+test('candidate evidence write failure fails the worker without publishing a successful report', async t => {
+  const fixture = await fixtureFor(t, [{ id: 'a' }, { id: 'b' }])
+  const jobDir = path.join(fixture.auditStorePath, 'jobs', 'dedupe', 'unwritable-evidence')
+  await fs.promises.mkdir(jobDir, { recursive: true })
+  await fs.promises.writeFile(path.join(jobDir, 'evidence'), 'a file blocks the evidence directory')
+  const { result, messages } = await observeScan(fixture, { jobId: 'unwritable-evidence', options: { scanMode: 'full' } })
+  assert.equal(result.type, 'failed')
+  assert.match(result.error, /EEXIST|ENOTDIR/)
+  assert.equal(messages.some(message => message.type === 'completed'), false)
+  assert.equal(fs.existsSync(path.join(jobDir, 'report.json')), false)
+})
+
+test('cancellation during final candidate evidence writing does not publish a successful report', async t => {
+  const fixture = await fixtureFor(t, [{ id: 'a' }, { id: 'b' }])
+  const { jobDir, result, messages } = await observeScan(fixture, { jobId: 'cancelled-final-evidence', options: { scanMode: 'full' }, setup: () => {
+    const rename = fs.promises.rename
+    fs.promises.rename = async (from, to) => {
+      await rename(from, to)
+      if (require('path').basename(require('path').dirname(to)) === 'evidence') parentPort.emit('message', { type: 'cancel' })
+    }
+  } })
+  assert.equal(result.type, 'cancelled')
+  assert.equal(messages.some(message => message.type === 'completed'), false)
+  assert.equal(fs.existsSync(path.join(jobDir, 'report.json')), false)
 })
 
 test('unchanged old duplicate choices migrate to the new relation revision', async t => {
