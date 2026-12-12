@@ -1,26 +1,74 @@
-const { stableId, normalizePath, extractFilenameIdentity } = require('./utils.js')
+const { stableId, normalizePath, extractFilenameIdentity, parseTags } = require('./utils.js')
 const { summarizeBook, groupBy, scoreKeeper } = require('./dedupe_analyzer.js')
 const { resolveBookIdentity } = require('./dedupe_identity.js')
 
-const { DEDUPE_REPORT_RULES_VERSION, normalizeTitle, parseBookSemantics } = require('./dedupe_title.js')
+const { DEDUPE_REPORT_RULES_VERSION, normalizeTitle, familyTitleOf, parseTitleParts, parseBookSemantics, chineseOrdinal, isWholeIssue, isCompiledWork } = require('./dedupe_title.js')
 const { bookCoverageRelation } = require('./part_coverage.js')
 const { compareBookEvidence, contentProof } = require('./dedupe_comparison.js')
+
+const creatorKeysOf = item => {
+  const tags = parseTags(item.effective.tags)
+  return [...new Set([...(item.semantic?.artists || []), ...(tags.artist || []), ...(tags.group || [])].map(normalizeTitle).filter(Boolean))]
+}
+const sharedCreator = (left, right) => {
+  const rightCreators = new Set(creatorKeysOf(right))
+  return creatorKeysOf(left).some(creator => rightCreators.has(creator))
+}
 
 const contentRelationOf = comparison => !comparison?.verified ? 'unknown' : !comparison.matchedCount ? 'no-exact-pages'
   : comparison.multisetEqual ? 'equal-pages'
     : comparison.onlyLeft.length === 0 ? 'right_contains_left'
       : comparison.onlyRight.length === 0 ? 'left_contains_right' : 'overlap'
 
-const hasInteriorPageRun = (left, right) => {
+const hasBodyPageOverlap = (left, right, specificPages, repeatedPages) => {
   const comparison = compareBookEvidence(left.inspection, right.inspection)
+  const { matched, leftPageCount, rightPageCount } = comparison
+  const leftRepeats = repeatedPages.get(left), rightRepeats = repeatedPages.get(right)
+  const bothShort = leftPageCount < 12 && rightPageCount < 12
+  const leftShort = leftPageCount < 12 && leftPageCount < rightPageCount
+  const rightShort = rightPageCount < 12 && rightPageCount < leftPageCount
+  const leftIssue = isWholeIssue(left), rightIssue = isWholeIssue(right)
+  const issueAndStory = leftIssue !== rightIssue
+  const beforeTail = (index, count) => index < count - 8
+  const interior = (index, count) => index >= 2 && beforeTail(index, count)
+  const hasSpecificPages = specificPages >= 2
+  const interiorMatches = []
+  const distinctMatches = []
   let first = null, previous = null, length = 0
-  for (const match of comparison.matched) {
+  for (const match of matched) {
+    const digest = left.inspection.images[match.leftIndex].sha256
+    if (leftRepeats?.has(digest) || rightRepeats?.has(digest)) continue
     if (previous && match.leftIndex === previous.leftIndex + 1 && match.rightIndex === previous.rightIndex + 1) length++
     else { first = match; length = 1 }
-    if (length >= 5 && (first.leftIndex < comparison.leftPageCount - 8 || first.rightIndex < comparison.rightPageCount - 8)) return true
+    const interiorRun = beforeTail(first.leftIndex, leftPageCount) && beforeTail(first.rightIndex, rightPageCount)
+    if (length >= 5 && interiorRun) return true
     previous = match
+    if (!hasSpecificPages) continue
+    if (bothShort && length >= 2 && length >= Math.min(leftPageCount, rightPageCount) / 2) return true
+    if (length >= 5 &&
+        (leftShort || rightIssue && !leftIssue || beforeTail(first.leftIndex, leftPageCount)) &&
+        (rightShort || leftIssue && !rightIssue || beforeTail(first.rightIndex, rightPageCount))) return true
+    distinctMatches.push(match)
+    if ((leftShort || interior(match.leftIndex, leftPageCount)) && (rightShort || interior(match.rightIndex, rightPageCount))) {
+      interiorMatches.push(match)
+      if (interiorMatches.length === 2 && !issueAndStory) return true
+    }
   }
-  return false
+  if (!interiorMatches.length) return false
+  const offset = match => match.rightIndex - match.leftIndex
+  if (issueAndStory) {
+    const [issue, story] = leftIssue ? [left, right] : [right, left]
+    const sameIssue = issue.reviewSemantic.publications.some(a => a.kind === 'whole-issue' &&
+      story.reviewSemantic.publications.some(b => b.kind === 'embedded' && a.nameKey === b.nameKey &&
+        (a.issue || a.date) === (b.issue || b.date)))
+    if (!sameIssue) return false
+    const issueMatches = groupBy(distinctMatches.filter(match => leftIssue
+      ? interior(match.leftIndex, leftPageCount) : interior(match.rightIndex, rightPageCount)), offset)
+    return interiorMatches.some(match => (issueMatches.get(offset(match))?.length || 0) >= 2)
+  }
+  const aligned = distinctMatches.filter(match => offset(match) === offset(interiorMatches[0]))
+  if (aligned.length < 3 || isCompiledWork(left) === isCompiledWork(right)) return false
+  return sharedCreator(left, right)
 }
 
 const collectDuplicateCandidates = wrappedBooks => {
@@ -33,6 +81,9 @@ const collectDuplicateCandidates = wrappedBooks => {
   }
   for (const wrapped of wrappedBooks) {
     wrapped.semantic = parseBookSemantics(wrapped)
+    // AI requests use semantic. Only local comparisons read the additional title ordinals.
+    wrapped.reviewSemantic = wrapped.semantic.titleParts.some(part => chineseOrdinal.test(part.body))
+      ? parseBookSemantics(wrapped, true) : wrapped.semantic
     const identity = resolveBookIdentity(wrapped, wrapped.inspection?.ehviewer || wrapped.manifest?.ehviewer)
     add(normalizePath(wrapped.raw.filepath), 'database-path', wrapped)
     add(wrapped.archiveSha256, 'archive-sha256', wrapped)
@@ -59,12 +110,17 @@ const collectDuplicateCandidates = wrappedBooks => {
   // A consecutive interior run still identifies a story reprinted in several books.
   const byPage = new Map()
   const overlaps = new Map()
+  const repeatedPages = new Map()
   for (const book of wrappedBooks) {
     const counts = new Map()
     for (const page of book.inspection?.images || []) counts.set(page.sha256, (counts.get(page.sha256) || 0) + 1)
     for (const [digest, count] of counts) {
       if (!byPage.has(digest)) byPage.set(digest, [])
       byPage.get(digest).push({ book, count })
+      if (count > 1) {
+        if (!repeatedPages.has(book)) repeatedPages.set(book, new Set())
+        repeatedPages.get(book).add(digest)
+      }
     }
   }
   for (const peers of byPage.values()) {
@@ -76,7 +132,7 @@ const collectDuplicateCandidates = wrappedBooks => {
       const key = JSON.stringify([String(left.book.raw.id), String(right.book.raw.id)].sort())
       const pair = overlaps.get(key) || { items: [left.book, right.book], count: 0, specificPages: 0 }
       pair.count += Math.min(left.count, right.count)
-      if (distinctContents === 2) pair.specificPages++
+      if (distinctContents === 2 && left.count === 1 && right.count === 1) pair.specificPages++
       overlaps.set(key, pair)
     }
   }
@@ -84,7 +140,8 @@ const collectDuplicateCandidates = wrappedBooks => {
     const [a, b] = pair.items.map(item => item.inspection.pageCount)
     if (pair.count < 2 || pair.count === a && pair.count === b) continue
     const contained = a !== b && pair.count === Math.min(a, b)
-    if (!contained && pair.specificPages < 2 && (pair.count < 5 || !hasInteriorPageRun(...pair.items))) continue
+    if (!contained && (pair.specificPages < 2 && pair.count < 5 ||
+      !hasBodyPageOverlap(...pair.items, pair.specificPages, repeatedPages))) continue
     buckets.set('page-overlap:' + pair.items.map(item => item.raw.id).sort().join(':'),
       { kind: contained ? 'page-coverage' : 'page-overlap', items: pair.items })
   }
