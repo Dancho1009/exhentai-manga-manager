@@ -24,6 +24,7 @@ module.exports = async ({ chromium, executablePath, baseUrl, screenshotDir }) =>
             removeListener: (channel, listener) => listeners.get(channel)?.delete(listener),
             sendSync: () => '/',
             invoke: async channel => {
+              if (channel === 'runtime:get-data-directory') return { dataDir: 'C:/fixture-data' }
               if (channel === 'load-setting') return { language: 'zh-CN', theme: 'light', library: 'C:/fixture', pageSize: 12, disableRandomTag: true, loadOnStart: false, autoCheckUpdates: false, customOptions: '' }
               if (channel === 'get-locale') return 'zh-CN'
               if (channel === 'runtime:get-state') {

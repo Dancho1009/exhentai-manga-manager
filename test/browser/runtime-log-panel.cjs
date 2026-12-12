@@ -150,6 +150,7 @@ module.exports = async ({ chromium, executablePath, baseUrl, screenshotDir }) =>
             if (channel === 'load-setting') return { language: 'zh-CN', theme: 'light', library: 'C:/fixture', pageSize: 12, disableRandomTag: true, loadOnStart: false, autoCheckUpdates: false, customOptions: '' }
             if (channel === 'get-locale') return 'zh-CN'
             if (channel === 'runtime:get-state') return { tasks }
+            if (channel === 'runtime:get-data-directory') return { dataDir: 'C:/fixture-data' }
             if (channel === 'runtime:get-logs') return [{ at: new Date().toISOString(), level: 'info', runtime: 'desktop', module: 'library', event: 'scan.start', message: '主界面共享日志' }]
             if (channel === 'runtime:cancel-task') return { status: 'cancelling' }
             if (['load-book-list', 'load-collection-list', 'get-folder-tree'].includes(channel)) return []
@@ -178,7 +179,7 @@ module.exports = async ({ chromium, executablePath, baseUrl, screenshotDir }) =>
       await page.locator('.runtime-log-drawer .el-drawer__close-btn').click()
       await page.locator('.runtime-log-panel:visible').waitFor({ state: 'hidden' })
       const calls = await page.evaluate(() => window.fixtureCalls)
-      assert.deepEqual(calls.filter(call => call.channel.startsWith('runtime:')).map(call => call.channel).sort(), ['runtime:cancel-task', 'runtime:get-logs', 'runtime:get-state'])
+      assert.deepEqual(calls.filter(call => call.channel.startsWith('runtime:')).map(call => call.channel).sort(), ['runtime:cancel-task', 'runtime:get-data-directory', 'runtime:get-logs', 'runtime:get-state'])
     })
     assert.deepEqual(failures, [], failures.join('\n'))
     return { passed: results.length, cases: results }

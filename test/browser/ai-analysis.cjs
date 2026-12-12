@@ -117,6 +117,7 @@ module.exports = async ({ chromium, executablePath, baseUrl, screenshotDir }) =>
     window.ipcRenderer = {
       on: () => {}, removeAllListeners: () => {}, sendSync: () => '/',
       invoke: async channel => {
+        if (channel === 'runtime:get-data-directory') return { dataDir: 'C:/fixture-data' }
         if (channel === 'load-setting') return { language: 'zh-CN', theme: 'dark', library: 'C:/fixture', pageSize: 12, autoCheckUpdates: false, showTranslation: false, disableRandomTag: true, loadOnStart: false }
         if (channel === 'load-book-list' || channel === 'load-collection-list' || channel === 'get-folder-tree') return []
         if (channel === 'get-locale') return 'zh-CN'
@@ -719,7 +720,10 @@ module.exports = async ({ chromium, executablePath, baseUrl, screenshotDir }) =>
     await dialog.getByText('AI 设置已保存', { exact: true }).waitFor()
     await dialog.locator('.el-dialog__headerbtn').click()
 
-    await page.getByRole('tab', { name: '系列检查', exact: true }).click()
+    const seriesTab = page.locator('#tab-ai-series')
+    await seriesTab.waitFor({ state: 'attached' })
+    assert.equal(await seriesTab.isVisible(), false)
+    await seriesTab.evaluate(tab => tab.click())
     const series = page.locator('[data-ai-task="series"]')
     await series.getByRole('button', { name: '检查全库系列', exact: true }).click()
     await page.evaluate(() => window.fixtureFinish())

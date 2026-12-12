@@ -39,6 +39,7 @@ module.exports = async ({ chromium, executablePath, baseUrl, screenshotDir }) =>
       sendSync: () => '/',
       invoke: async (channel, ...args) => {
         window.fixtureCalls.push({ channel, args })
+        if (channel === 'runtime:get-data-directory') return { dataDir: 'C:/fixture-data' }
         if (channel === 'load-setting') return structuredClone(setting)
         if (channel === 'load-book-list') return structuredClone(books)
         if (channel === 'load-collection-list' || channel === 'get-folder-tree') return []
@@ -55,7 +56,7 @@ module.exports = async ({ chromium, executablePath, baseUrl, screenshotDir }) =>
     window.electronFunction = { 'get-zoom-level': () => 0, 'set-zoom-level': () => {}, 'insert-css': () => {} }
     window.aiApi = { getConfig: async () => {
       window.fixtureCalls.push({ channel: 'ai-get-config' })
-      return { config: { enabled: false, baseUrl: '', model: '', responseMode: 'json_schema', timeoutMs: 30000, concurrency: 1, maxRequests: 10, dedupeEnabled: true, seriesEnabled: true }, hasApiKey: false }
+      return { config: { enabled: false, provider: 'compatible', baseUrl: '', model: '', responseMode: 'json_schema', timeoutMs: 30000, concurrency: 1, maxRequests: 10, dedupeEnabled: true, seriesEnabled: true }, hasApiKey: false }
     } }
   })
   const app = (fn, arg) => page.evaluate(({ fn, arg }) => {
