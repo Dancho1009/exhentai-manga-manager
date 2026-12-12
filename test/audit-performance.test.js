@@ -197,6 +197,31 @@ test('health cache batching crosses query limits and rolls back failed batches',
   assert.equal((await cache.get(entries[0].book, entries[0].stat)).healthInspection.pageCount, 1)
 })
 
+test('AI cache reads canonical results in read-only batches of at most 500 keys', async t => {
+  let cache
+  const root = await makeRoot(t, () => cache?.close())
+  cache = await AuditCache.open(root)
+  await cache.db.exec('BEGIN;')
+  for (let index = 0; index < 1001; index++) await cache.putAiResult(`semantic-${index}`, { value: { familyTitle: `Work ${index}` } })
+  await cache.db.run('INSERT INTO ai_results VALUES (?, ?, ?)', 'invalid', '{invalid', 'today')
+  await cache.db.exec('COMMIT; PRAGMA query_only = ON;')
+  const batches = []
+  const query = cache.db.all.bind(cache.db)
+  t.mock.method(cache.db, 'all', async (sql, parameters) => {
+    batches.push(parameters.length)
+    return query(sql, parameters)
+  })
+  const keys = [...Array.from({ length: 1001 }, (_, index) => `semantic-${index}`), 'invalid', 'missing']
+  const results = await cache.getAiResultsMany(keys)
+  assert.deepEqual(batches, [500, 500, 3])
+  assert.equal(results.size, 1002)
+  assert.deepEqual(results.get('semantic-1000'), { value: { familyTitle: 'Work 1000' } })
+  assert.equal(results.get('invalid'), null)
+  assert.equal(results.has('missing'), false)
+  assert.deepEqual(await cache.getAiResultsMany([]), new Map())
+  assert.equal(batches.length, 3, 'an empty request must not issue an invalid IN query')
+})
+
 test('bounded concurrency drains in-flight tasks after cancellation', async () => {
   let cancelled = false
   const started = []

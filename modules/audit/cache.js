@@ -95,6 +95,16 @@ class AuditCache {
     return parseJson(row?.result)
   }
 
+  async getAiResultsMany(fingerprints) {
+    const results = new Map()
+    for (let offset = 0; offset < fingerprints.length; offset += 500) {
+      const batch = fingerprints.slice(offset, offset + 500)
+      const rows = await this.db.all(`SELECT fingerprint, result FROM ai_results WHERE fingerprint IN (${batch.map(() => '?').join(',')})`, batch)
+      for (const row of rows) results.set(row.fingerprint, parseJson(row.result))
+    }
+    return results
+  }
+
   async putAiResult(fingerprint, result) {
     await this.db.run('INSERT OR REPLACE INTO ai_results(fingerprint,result,createdAt) VALUES(?,?,?)',
       fingerprint, JSON.stringify(result), new Date().toISOString())
