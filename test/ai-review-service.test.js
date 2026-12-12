@@ -102,6 +102,37 @@ test('AI snapshot uses effective database metadata and changes its key with sema
   assert.equal(updated.mtimeMs, null, 'metadata discovery does not walk archive files')
 })
 
+test('single-book input identity ignores local parser output while retaining raw normalization inputs', () => {
+  const original = { id: 'a', filepath: 'C:/fixture/a.zip', type: 'zip', size: 10, mtimeMs: null,
+    title: 'Title ❤❤', title_jpn: '', tags: { artist: ['Creator'] }, hash: null, rawUrl: '', url: '',
+    actualPageCount: null, declaredPageCount: 12, metadataFingerprint: 'metadata', semantic: { familyTitle: 'old-parser' } }
+  assert.equal(bookSnapshotKey(original), bookSnapshotKey({ ...original, semantic: { familyTitle: 'new-parser', namedPart: { axis: 'zenkou', slot: 'first' } } }))
+  for (const change of [{ title: 'Another title' }, { title_jpn: '別の題名' }, { tags: { artist: ['Another'] } },
+    { metadataFingerprint: 'changed' }, { declaredPageCount: 13 }, { actualPageCount: 12 }, { size: 11 }, { mtimeMs: 1 },
+    { rawUrl: 'https://example.org/a' }, { url: 'https://example.org/b' }, { hash: 'changed' }]) {
+    assert.notEqual(bookSnapshotKey(original), bookSnapshotKey({ ...original, ...change }), JSON.stringify(change))
+  }
+})
+
+test('canonical single-book cache survives parser-only changes and rejects changed metadata', async t => {
+  const fixture = await fixtureFor(t, { count: 2 })
+  const first = await run(fixture.service, { task: 'discovery' })
+  assert.equal(first.status, 'completed')
+  fixture.options.loadBooks = async () => (await fixture.loadBooks()).map(book => ({ ...book,
+    semantic: { ...book.semantic, familyTitle: 'Parser-only new family', namedPart: { axis: 'zenkou', slot: 'first' } } }))
+  const changedParserService = new AiReviewService(fixture.options)
+  await changedParserService.initialize()
+  t.after(() => changedParserService.interruptForExit())
+  const second = await run(changedParserService, { task: 'discovery' })
+  assert.equal(second.normalizationCached, 2)
+  assert.equal(second.normalizationRequested, 0)
+  const original = (await fixture.loadBooks())[0]
+  await fixture.Metadata.update({ title: 'New real metadata' }, { where: { sourceKey: original.metadataKey } })
+  const third = await run(changedParserService, { task: 'discovery' })
+  assert.equal(third.normalizationCached, 1)
+  assert.equal(third.normalizationRequested, 1)
+})
+
 test('full-library AI sends contained chapters to coverage results rather than duplicate pairs', async t => {
   const fixture = await fixtureFor(t, { count: 2, titles: ['Title Ch.1-3', 'Title Ch.2'] })
   const state = await run(fixture.service, { task: 'discovery' })

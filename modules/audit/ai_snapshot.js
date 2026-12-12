@@ -22,11 +22,9 @@ const loadAiBooks = async ({ library, libraryRoot = library, storePath, libraryK
 const snapshotFields = (book, semantic) => [book.id, book.libraryKey || 'default', book.relativePath || book.filepath, book.type, book.size, book.mtimeMs,
   book.metadataFingerprint, book.title, book.title_jpn, book.tags, semantic, book.hash, book.rawUrl, book.url,
   book.actualPageCount, book.declaredPageCount]
-const bookSnapshotKey = book => {
-  const semantic = { ...book.semantic }
-  delete semantic.version
-  return stableId('ai-book-input-v3', ...snapshotFields(book, semantic))
-}
+const bookSnapshotKey = book => stableId('ai-book-input-v4', book.id, book.libraryKey || 'default', book.relativePath || book.filepath,
+  book.type, book.size, book.mtimeMs, book.metadataFingerprint, book.title, book.title_jpn, book.tags, book.hash, book.rawUrl, book.url,
+  book.actualPageCount, book.declaredPageCount)
 // Version 3 cache entries used the whole local parser output in their key.
 // Reconstruct it only for unchanged, non-list titles during one-time migration.
 const legacyBookSnapshotKey = book => {
