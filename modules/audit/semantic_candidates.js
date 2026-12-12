@@ -1,5 +1,5 @@
 const { parseTags } = require('./utils.js')
-const { normalizeTitle, parseTitleParts } = require('./dedupe_title.js')
+const { normalizeTitle, parseTitleParts, isCompiledWork } = require('./dedupe_title.js')
 const { ordinalCoverage, bookCoverageRelation } = require('./part_coverage.js')
 
 const distinct = values => [...new Set(values.filter(Boolean))]
@@ -27,7 +27,8 @@ const describe = book => {
     : [...(semantic.publications || []), ...parts.flatMap(part => part.publications || [])]
   const wholeIssues = publications.filter(item => item.kind === 'whole-issue')
   const authors = distinct([...list(semantic.artists), ...list(tags.artist), ...list(tags.group), ...parts.map(part => part.creator), ...list(inferred.authors)].map(normalizeTitle))
-  const rawTitles = distinct(parts.flatMap(part => [part.familyTitle, part.body + (part.qualifiers || []).map(value => `(${value})`).join('')].flatMap(titleVariants)))
+  const rawTitles = distinct([...list(semantic.familyTitles), ...parts.flatMap(part => [part.familyTitle,
+    part.body + (part.qualifiers || []).map(value => `(${value})`).join('')].flatMap(titleVariants))])
   const aiTitles = distinct([
     inferred.familyTitle,
     ...titleVariants(inferred.workTitle),
@@ -47,12 +48,18 @@ const describe = book => {
     if (field === 'part') return inferred.partCoverage || local || null
     return Object.hasOwn(inferred, field) ? ordinalCoverage(inferred[field]) : local || null
   }
+  const namedParts = parts.flatMap(part => [part, ...part.original.split(/[|｜]/).map(title => parseTitleParts(title))])
+    .map(part => part.namedPart).filter(Boolean)
+  const namedConflict = namedParts.some(left => namedParts.some(right => left.axis === right.axis && left.slot !== right.slot))
   return { id: String(book.id), authors, rawTitles, aiTitles,
     familyTitle: inferred.familyTitle || semantic.familyTitle || parts.find(part => part.familyTitle)?.familyTitle || null,
     seriesTitles: distinct([inferred.seriesTitle].filter(Boolean).flatMap(titleVariants)),
     chapter: wholeIssues.length ? null : Object.hasOwn(inferred, 'chapter') ? inferred.chapter : semantic.chapter || oneOrdinal(parts, 'chapter') || null,
     volume: wholeIssues.length ? null : Object.hasOwn(inferred, 'volume') ? inferred.volume : semantic.volume || oneOrdinal(parts, 'volume') || null,
     chapterCoverage: effectiveCoverage('chapter'), volumeCoverage: effectiveCoverage('volume'), partCoverage: effectiveCoverage('part'),
+    namedPart: wholeIssues.length ? null : Object.hasOwn(semantic, 'namedPart') ? semantic.namedPart
+      : (namedConflict ? null : namedParts[0]) || null,
+    compiled: !wholeIssues.length && isCompiledWork(book, { wholeIssue: wholeIssues.length > 0 }),
     wholeIssue: wholeIssues.length > 0, issueKeys: distinct(wholeIssues.map(publicationKey)) }
 }
 
@@ -95,7 +102,7 @@ function * iterateSemanticCandidateChunks(books, { task = 'dedupe', chunkSize = 
         const left = bucket.members[leftIndex], right = bucket.members[rightIndex]
         if (left.id === right.id) continue
         const scope = bookCoverageRelation(left, right)
-        if (task === 'dedupe' && scope === 'disjoint') continue
+        if (task === 'dedupe' && (scope === 'disjoint' || left.wholeIssue && right.compiled || right.wholeIssue && left.compiled)) continue
         const shared = [...left.buckets].filter(([id]) => right.buckets.has(id))
         // Emit once, from the first shared bucket. All reasons are known now;
         // no quadratic global pair map is needed for deduplication.

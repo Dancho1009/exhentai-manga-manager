@@ -1,8 +1,68 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const { collectSemanticCandidates, iterateSemanticCandidateChunks } = require('../modules/audit/semantic_candidates.js')
+const { parseBookSemantics } = require('../modules/audit/dedupe_title.js')
+const lovelyAina = require('./fixtures/lovely-aina.cjs')
 const book = (id, title, extra = {}) => ({ id, title, tags: { artist: ['Creator'] }, ...extra })
 const ids = result => result.pairs.map(pair => [pair.leftId, pair.rightId])
+
+test('semantic recall consumes all cleaned bilingual family titles', () => {
+  const result = collectSemanticCandidates([
+    book('a', 'Original Ch.1-3 | 作品 総集編', { semantic: { familyTitles: ['original', '作品'] } }),
+    book('b', '作品 第2話')
+  ])
+  assert.deepEqual(ids(result), [['a', 'b']])
+})
+
+test('semantic recall rejects same-axis named parts while preserving matching and cross-axis parts', () => {
+  const result = collectSemanticCandidates([book('a', 'Work 前編'), book('b', 'Work 後編'), book('c', 'Work ZenPen'), book('d', 'Work 上巻')])
+  assert.deepEqual(ids(result), [['a', 'c'], ['a', 'd'], ['b', 'd'], ['c', 'd']])
+  const semantic = collectSemanticCandidates([book('a', 'Work', { semantic: { namedPart: { axis: 'zenkou', slot: 'first' } } }),
+    book('b', 'Work', { semantic: { namedPart: { axis: 'zenkou', slot: 'last' } } })])
+  assert.deepEqual(semantic.pairs, [])
+})
+
+test('Lovely Aina semantic recall preserves same-heart editions despite old unmarked and wrong AI aliases', () => {
+  const books = lovelyAina.books.map(item => {
+    const effective = { title: item.title, title_jpn: item.title_jpn, tags: { artist: ['Kyockcho'] } }
+    return { ...item, ...effective,
+      semantic: parseBookSemantics({ raw: { filepath: `C:/fixture/${item.relativePath}` }, effective }) }
+  })
+  const expected = [
+    ['0933906c-4056-4446-a154-3d4a9c42edf0', '8f0d1bf5-f86d-40b2-b32f-a240c04a8ba4'],
+    ['a545b9ce-25d7-407b-81e8-674e07f8c00f', 'aed549f5-42a7-40a5-954a-814d1ea498dd']
+  ]
+  assert.deepEqual(ids(collectSemanticCandidates(books)).sort(), expected)
+  assert.deepEqual(ids(collectSemanticCandidates(books.map(book => ({ ...book,
+    aiSemantic: { ...book.aiSemantic, workTitle: 'One shared unmarked alias', familyTitle: 'One shared unmarked alias',
+      titleAliases: ['Lovely Aina-chan', 'Wrong❤❤❤❤'] }
+  })))).sort(), expected)
+  const unknown = collectSemanticCandidates([book('a', 'Work❤❤', { aiSemantic: { workTitle: 'Work' } }), book('b', 'Work')])
+  assert.deepEqual(ids(unknown), [['a', 'b']])
+})
+
+test('semantic recall retains explicit null and internally conflicting heart counts as unknown', () => {
+  const effective = { title: 'Work❤❤', title_jpn: '作品❤❤ | Work❤❤❤', tags: { artist: ['Creator'] } }
+  const semantic = parseBookSemantics({ raw: { filepath: 'C:/fixture/1.zip' }, effective })
+  const peer = book('b', 'Work❤❤❤', { aiSemantic: { workTitle: 'Shared Work' } })
+  for (const summary of [
+    book('a', effective.title, { ...effective, semantic, aiSemantic: { workTitle: 'Shared Work' } }),
+    book('a', effective.title, { ...effective, aiSemantic: { workTitle: 'Shared Work' } }),
+    book('a', 'Work❤❤', { semantic: { namedPart: null }, aiSemantic: { workTitle: 'Shared Work' } })
+  ]) {
+    assert.deepEqual(ids(collectSemanticCandidates([summary, peer])), [['a', 'b']])
+  }
+  const numericConflict = book('a', 'Work❤❤', { title_jpn: '作品 Ch.1 Ch.2', aiSemantic: { workTitle: 'Shared Work' } })
+  assert.deepEqual(collectSemanticCandidates([numericConflict, peer]).pairs, [])
+})
+
+test('explicit null AI publication keeps a local magazine title eligible as a compiled work', () => {
+  const result = collectSemanticCandidates([
+    book('a', 'COMIC ExE 60', { actualPageCount: 195, aiSemantic: { publication: null, workTitle: 'Work' } }),
+    book('b', 'Work', { actualPageCount: 35 })
+  ])
+  assert.deepEqual(ids(result), [['a', 'b']])
+})
 
 test('semantic discovery recalls missing ordinals without restoring series links to deterministic dedupe', () => {
   const books = [book('a', 'Title'), book('b', 'Title Ch.1'), book('c', 'Title 第2話')]
