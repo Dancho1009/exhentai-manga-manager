@@ -7,6 +7,7 @@ permissions:
 jobs:
   shared-core:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
@@ -18,6 +19,14 @@ jobs:
         with:
           node-version: 20
           cache: npm
+      - name: Prepare 7-Zip for Linux tests
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y 7zip
+          seven_zip=$(command -v 7zz || command -v 7z)
+          "$seven_zip" i
+          echo "SEVEN_ZIP_PATH=$seven_zip" >> "$GITHUB_ENV"
       - run: npm ci
       - run: npm run test:audit
       - run: npm run build

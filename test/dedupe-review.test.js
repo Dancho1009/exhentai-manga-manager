@@ -403,7 +403,8 @@ test('daily scans leave a sampled-hash-only candidate unverified until explicit 
 })
 
 test('7z manifests, streaming page proofs and selected-entry extraction preserve literal entry paths', async t => {
-  const sevenZipPath = path.join(__dirname, '../resources/extraResources/7z.exe')
+  const { createAppRuntime } = require('../modules/runtime/app_runtime.js')
+  const { sevenZipPath } = createAppRuntime({ rootPath: path.resolve(__dirname, '..') }).paths
   const fixture = await fixtureFor(t, [{ id: 'a', filename: 'a.7z', type: '7z' }])
   const contents = path.join(fixture.root, 'pack-source')
   await fs.promises.mkdir(contents)
