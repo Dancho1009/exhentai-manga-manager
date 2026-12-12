@@ -533,6 +533,266 @@ test('same pages with changed sidecars or one unknown source cannot become stric
   assert.ok(compareBookEvidence(details[0].inspection, details[1].inspection).ancillary.some(entry => entry.status !== 'same' && entry.path === 'note.txt'))
 })
 
+test('safe sidecar changes form an eligible subset while a unique note stays outside it', async t => {
+  const pages = { '01.jpg': 'one', '02.jpg': 'two' }
+  const fixture = await fixtureFor(t, [
+    { id: 'a', entries: { ...pages, '.ehviewer': marker, '.thumb': 'first thumbnail', 'meta.json': 'first metadata', '.id_a': 'a' } },
+    { id: 'b', entries: { ...pages, '.ehviewer': marker, '.thumb': 'second thumbnail', 'meta.json': 'second metadata', '.drive_sync/.id_b': 'b' } },
+    { id: 'c', entries: { ...pages, '.ehviewer': marker, 'note.txt': 'unique notes' } }
+  ])
+  const report = await scan(fixture, { scanMode: 'full' })
+  assert.equal(report.groups.length, 1)
+  assert.deepEqual(report.groups[0].items.map(item => item.id), ['a', 'b', 'c'])
+  assert.deepEqual(report.groups[0].equivalenceClasses.map(subset => [subset.memberIds, subset.kind, subset.eligible]),
+    [[['a', 'b'], 'strict-content', true]])
+})
+
+test('another known source with a safe thumbnail cannot consume an exact same-source subset', async t => {
+  const pages = { '01.jpg': 'one', '02.jpg': 'two' }
+  const exact = archive({ ...pages, '.thumb': 'original thumbnail' })
+  const fixture = await fixtureFor(t, [
+    { id: 'a', url: 'https://exhentai.org/g/101/aaaaaaaaaa/', buffer: exact },
+    { id: 'b', url: 'https://exhentai.org/g/101/aaaaaaaaaa/', buffer: exact },
+    { id: 'c', url: 'https://exhentai.org/g/202/bbbbbbbbbb/', entries: { ...pages, '.thumb': 'other thumbnail' } }
+  ])
+  const report = await scan(fixture, { scanMode: 'full' })
+  assert.equal(report.groups.length, 1)
+  const group = report.groups[0]
+  assert.deepEqual(group.items.map(item => [item.id, item.sourceEvidence.status]), [['a', 'known'], ['b', 'known'], ['c', 'known']])
+  assert.equal(group.items[0].sourceEvidence.key, group.items[1].sourceEvidence.key)
+  assert.notEqual(group.items[0].sourceEvidence.key, group.items[2].sourceEvidence.key)
+  assert.equal(group.items[0].archiveSha256, group.items[1].archiveSha256)
+  assert.deepEqual(group.equivalenceClasses.map(subset => [subset.memberIds, subset.kind, subset.eligible]),
+    [[['a', 'b'], 'exact-archive', true]])
+  const { suggestedDecision, getDecisionFiles } = await import('../src/audit/dedupeReview.mjs')
+  const decision = suggestedDecision(group)
+  assert.ok(decision.keepIds.includes('c'))
+  assert.deepEqual(getDecisionFiles(report, { [group.id]: decision }).map(item => item.id), ['b'])
+})
+
+test('another known source cannot consume a strict same-source subset with safe sidecar differences', async t => {
+  const pages = { '01.jpg': 'one', '02.jpg': 'two' }
+  const fixture = await fixtureFor(t, [
+    { id: 'a', url: 'https://exhentai.org/g/101/aaaaaaaaaa/', entries: { ...pages, '.thumb': 'first thumbnail' } },
+    { id: 'b', url: 'https://exhentai.org/g/101/aaaaaaaaaa/', comment: 'repacked', entries: { ...pages, '.thumb': 'second thumbnail' } },
+    { id: 'c', url: 'https://exhentai.org/g/202/bbbbbbbbbb/', entries: { ...pages, '.thumb': 'third thumbnail' } }
+  ])
+  const report = await scan(fixture, { scanMode: 'full' })
+  assert.equal(report.groups.length, 1)
+  const group = report.groups[0]
+  assert.ok(group.items.every(item => item.sourceEvidence.status === 'known'))
+  assert.equal(group.items[0].sourceEvidence.key, group.items[1].sourceEvidence.key)
+  assert.notEqual(group.items[0].sourceEvidence.key, group.items[2].sourceEvidence.key)
+  assert.notEqual(group.items[0].archiveSha256, group.items[1].archiveSha256)
+  assert.deepEqual(group.equivalenceClasses.map(subset => [subset.memberIds, subset.kind, subset.eligible]),
+    [[['a', 'b'], 'strict-content', true]])
+  const { suggestedDecision, getDecisionFiles } = await import('../src/audit/dedupeReview.mjs')
+  const decision = suggestedDecision(group)
+  assert.ok(decision.keepIds.includes('c'))
+  assert.deepEqual(getDecisionFiles(report, { [group.id]: decision }).map(item => item.id), ['b'])
+})
+
+test('an exact pair and a safe-sidecar edition of the same known source retain one complete content subset', async t => {
+  const pages = { '01.jpg': 'one', '02.jpg': 'two' }, exact = archive({ ...pages, '.thumb': 'first thumbnail' })
+  const fixture = await fixtureFor(t, [
+    { id: 'a', buffer: exact }, { id: 'b', buffer: exact },
+    { id: 'c', entries: { ...pages, '.thumb': 'other thumbnail' } }
+  ])
+  const report = await scan(fixture, { scanMode: 'full' })
+  assert.equal(report.groups.length, 1)
+  const group = report.groups[0]
+  assert.ok(group.items.every(item => item.sourceEvidence.status === 'known'))
+  assert.equal(new Set(group.items.map(item => item.sourceEvidence.key)).size, 1)
+  assert.equal(group.items[0].archiveSha256, group.items[1].archiveSha256)
+  assert.notEqual(group.items[0].archiveSha256, group.items[2].archiveSha256)
+  assert.deepEqual(group.equivalenceClasses.map(subset => [subset.memberIds, subset.kind, subset.eligible]),
+    [[['a', 'b', 'c'], 'strict-content', true]])
+})
+
+for (const thirdSource of ['another-known', 'missing']) test(`complete exact archives retain a third ${thirdSource} source in their eligible subset`, async t => {
+  const exact = archive({ '01.jpg': 'one', '02.jpg': 'two', '.thumb': 'same thumbnail' })
+  const fixture = await fixtureFor(t, [
+    { id: 'a', url: 'https://exhentai.org/g/101/aaaaaaaaaa/', buffer: exact },
+    { id: 'b', url: 'https://exhentai.org/g/101/aaaaaaaaaa/', buffer: exact },
+    { id: 'c', url: thirdSource === 'missing' ? '' : 'https://exhentai.org/g/202/bbbbbbbbbb/', buffer: exact }
+  ])
+  const report = await scan(fixture, { scanMode: 'full' })
+  assert.equal(report.groups.length, 1)
+  const group = report.groups[0]
+  assert.equal(new Set(group.items.map(item => item.archiveSha256)).size, 1)
+  assert.equal(group.items.find(item => item.id === 'c').sourceEvidence.status, thirdSource === 'missing' ? 'missing' : 'known')
+  assert.deepEqual(group.equivalenceClasses.map(subset => [subset.memberIds, subset.kind, subset.eligible]),
+    [[['a', 'b', 'c'], 'exact-archive', true]])
+  const { suggestedDecision, getDecisionFiles } = await import('../src/audit/dedupeReview.mjs')
+  const decision = suggestedDecision(group)
+  assert.deepEqual(decision.keepIds, ['a'])
+  assert.deepEqual(getDecisionFiles(report, { [group.id]: decision }).map(item => item.id), ['b', 'c'])
+})
+
+test('a larger valid exact subset stays complete inside a wider safe-content bucket', async t => {
+  const pages = { '01.jpg': 'one', '02.jpg': 'two' }, exact = archive({ ...pages, '.thumb': 'same thumbnail' })
+  const fixture = await fixtureFor(t, [
+    { id: 'a', url: 'https://exhentai.org/g/101/aaaaaaaaaa/', buffer: exact },
+    { id: 'b', url: 'https://exhentai.org/g/101/aaaaaaaaaa/', buffer: exact },
+    { id: 'c', url: 'https://exhentai.org/g/202/bbbbbbbbbb/', buffer: exact },
+    { id: 'd', url: 'https://exhentai.org/g/101/aaaaaaaaaa/', entries: { ...pages, '.thumb': 'different thumbnail' } }
+  ])
+  const report = await scan(fixture, { scanMode: 'full' })
+  assert.equal(report.groups.length, 1)
+  const group = report.groups[0]
+  assert.ok(group.items.every(item => item.sourceEvidence.status === 'known'))
+  assert.equal(new Set(group.items.slice(0, 3).map(item => item.archiveSha256)).size, 1)
+  assert.notEqual(group.items[0].archiveSha256, group.items[3].archiveSha256)
+  assert.deepEqual(group.equivalenceClasses.map(subset => [subset.memberIds, subset.kind, subset.eligible]),
+    [[['a', 'b', 'c'], 'exact-archive', true]])
+  const { suggestedDecision, getDecisionFiles } = await import('../src/audit/dedupeReview.mjs')
+  const decision = suggestedDecision(group)
+  assert.deepEqual(decision.keepIds, ['a', 'd'])
+  assert.deepEqual(getDecisionFiles(report, { [group.id]: decision }).map(item => item.id), ['b', 'c'])
+})
+
+test('an internally conflicting source cannot cancel the valid exact subset beside it', async t => {
+  const exact = archive({ '01.jpg': 'one', '02.jpg': 'two', '.ehviewer': marker })
+  const fixture = await fixtureFor(t, [
+    { id: 'a', buffer: exact }, { id: 'b', buffer: exact },
+    { id: 'c', url: 'https://exhentai.org/g/202/bbbbbbbbbb/', buffer: exact }
+  ])
+  const report = await scan(fixture, { scanMode: 'full' })
+  assert.equal(report.groups.length, 1)
+  const group = report.groups[0]
+  assert.equal(new Set(group.items.map(item => item.archiveSha256)).size, 1)
+  assert.equal(group.items.find(item => item.id === 'c').sourceEvidence.status, 'conflict')
+  assert.deepEqual(group.equivalenceClasses.map(subset => [subset.memberIds, subset.kind, subset.eligible]),
+    [[['a', 'b'], 'exact-archive', true]])
+  const { suggestedDecision, getDecisionFiles } = await import('../src/audit/dedupeReview.mjs')
+  const decision = suggestedDecision(group)
+  assert.ok(decision.keepIds.includes('c'))
+  assert.deepEqual(getDecisionFiles(report, { [group.id]: decision }).map(item => item.id), ['b'])
+})
+
+test('a deferred source subset keeps its valid exact remainder before an invalid larger exact bucket', async t => {
+  const pages = { '01.jpg': 'one', '02.jpg': 'two' }
+  const firstArchive = archive({ ...pages, '.thumb': 'thumbnail' })
+  const secondArchive = archive({ ...pages, '.ehviewer': marker })
+  const sourceUrl = `https://exhentai.org/g/123456/${marker.trim().split('\n').at(-1)}/`
+  const fixture = await fixtureFor(t, [
+    { id: 'a', url: sourceUrl, buffer: firstArchive },
+    { id: 'b', url: sourceUrl, buffer: secondArchive },
+    { id: 'c', url: 'https://exhentai.org/g/202/bbbbbbbbbb/', buffer: firstArchive },
+    { id: 'd', url: 'https://exhentai.org/g/202/bbbbbbbbbb/', buffer: secondArchive },
+    { id: 'e', url: sourceUrl, buffer: secondArchive }
+  ])
+  const report = await scan(fixture, { scanMode: 'full' })
+  assert.equal(report.groups.length, 1)
+  const group = report.groups[0]
+  const [a, b, c, d, e] = group.items
+  assert.deepEqual(group.items.map(item => [item.id, item.sourceEvidence.status]),
+    [['a', 'known'], ['b', 'known'], ['c', 'known'], ['d', 'conflict'], ['e', 'known']])
+  assert.equal(a.sourceEvidence.key, b.sourceEvidence.key)
+  assert.equal(b.sourceEvidence.key, e.sourceEvidence.key)
+  assert.notEqual(a.sourceEvidence.key, c.sourceEvidence.key)
+  assert.equal(a.archiveSha256, c.archiveSha256)
+  assert.equal(b.archiveSha256, d.archiveSha256)
+  assert.equal(d.archiveSha256, e.archiveSha256)
+  assert.notEqual(a.archiveSha256, b.archiveSha256)
+  assert.deepEqual(group.equivalenceClasses.map(subset => [subset.memberIds, subset.kind, subset.eligible]),
+    [[['a', 'c'], 'exact-archive', true], [['b', 'e'], 'exact-archive', true]])
+  const { suggestedDecision, getDecisionFiles } = await import('../src/audit/dedupeReview.mjs')
+  const decision = suggestedDecision(group)
+  assert.deepEqual(decision.keepIds, ['a', 'b', 'd'])
+  assert.deepEqual(getDecisionFiles(report, { [group.id]: decision }).map(item => item.id), ['c', 'e'])
+})
+
+for (const [name, titles] of [
+  ['disjoint chapters', ['Work Ch.1', 'Work', 'Work Ch.2']],
+  ['unequal contained ranges', ['Work Ch.1-3', 'Work', 'Work Ch.2']]
+]) test(`safe-sidecar content equivalence reports ${name} without suggesting isolation`, async t => {
+  const pages = { '01.jpg': 'one', '02.jpg': 'two' }
+  const fixture = await fixtureFor(t, ['a', 'b', 'c'].map((id, index) => ({ id, title: titles[index],
+    entries: { ...pages, '.thumb': `thumbnail-${id}` } })))
+  const report = await scan(fixture, { scanMode: 'full' })
+  assert.equal(report.groups.length, 1)
+  const group = report.groups[0]
+  assert.deepEqual(group.items.map(item => item.id), ['a', 'b', 'c'])
+  assert.ok(group.items.every(item => item.sourceEvidence.status === 'known'))
+  assert.equal(new Set(group.items.map(item => item.sourceEvidence.key)).size, 1)
+  assert.equal(new Set(group.items.map(item => item.archiveSha256)).size, 3)
+  assert.deepEqual(group.equivalenceClasses.map(subset => [subset.memberIds, subset.kind, subset.eligible]),
+    [[['a', 'b', 'c'], 'strict-content', false]])
+  assert.ok(group.conflicts.some(conflict => conflict.field === 'chapter-coverage' && conflict.status === 'metadata-conflict' &&
+    JSON.stringify(conflict.memberIds) === '["a","c"]'))
+  if (name === 'unequal contained ranges') assert.equal(group.relations.find(pair => pair.leftId === 'a' && pair.rightId === 'c').metadataConflict, true)
+  const { suggestedDecision, getDecisionFiles, createKeepDraft } = await import('../src/audit/dedupeReview.mjs')
+  assert.equal(suggestedDecision(group), null)
+  assert.deepEqual(createKeepDraft(group).keepIds, ['a', 'b', 'c'])
+  assert.deepEqual(getDecisionFiles(report, {}), [])
+})
+
+test('safe-sidecar content equivalence still allows matching chapter coverage', async t => {
+  const pages = { '01.jpg': 'one', '02.jpg': 'two' }
+  const fixture = await fixtureFor(t, ['a', 'b', 'c'].map(id => ({ id, title: 'Work Ch.2',
+    entries: { ...pages, '.thumb': `thumbnail-${id}` } })))
+  const report = await scan(fixture, { scanMode: 'full' })
+  assert.equal(report.groups.length, 1)
+  const group = report.groups[0]
+  assert.deepEqual(group.equivalenceClasses.map(subset => [subset.memberIds, subset.kind, subset.eligible]),
+    [[['a', 'b', 'c'], 'strict-content', true]])
+  assert.ok(!group.conflicts.some(conflict => conflict.field === 'chapter-coverage'))
+})
+
+test('an ineligible safe-content scope extension cannot consume a valid exact pair', async t => {
+  const pages = { '01.jpg': 'one', '02.jpg': 'two' }, exact = archive({ ...pages, '.thumb': 'same thumbnail' })
+  const fixture = await fixtureFor(t, [
+    { id: 'a', title: 'Work Ch.1', buffer: exact }, { id: 'b', title: 'Work', buffer: exact },
+    { id: 'c', title: 'Work Ch.2', entries: { ...pages, '.thumb': 'different thumbnail' } }
+  ])
+  const report = await scan(fixture, { scanMode: 'full' })
+  assert.equal(report.groups.length, 1)
+  const group = report.groups[0]
+  assert.ok(group.items.every(item => item.sourceEvidence.status === 'known'))
+  assert.equal(new Set(group.items.map(item => item.sourceEvidence.key)).size, 1)
+  assert.equal(group.items[0].archiveSha256, group.items[1].archiveSha256)
+  assert.notEqual(group.items[0].archiveSha256, group.items[2].archiveSha256)
+  assert.deepEqual(group.equivalenceClasses.map(subset => [subset.memberIds, subset.kind, subset.eligible]),
+    [[['a', 'b'], 'exact-archive', true]])
+  assert.ok(group.conflicts.some(conflict => conflict.field === 'chapter-coverage' && JSON.stringify(conflict.memberIds) === '["a","c"]'))
+  const { suggestedDecision, getDecisionFiles } = await import('../src/audit/dedupeReview.mjs')
+  const decision = suggestedDecision(group)
+  assert.deepEqual(decision.keepIds, ['a', 'c'])
+  assert.deepEqual(getDecisionFiles(report, { [group.id]: decision }).map(item => item.id), ['b'])
+})
+
+test('missing-source exact copies remain eligible beside a conflicting safe-sidecar edition', async t => {
+  const pages = { '01.jpg': 'one', '02.jpg': 'two' }, exact = archive({ ...pages, '.thumb': 'same thumbnail' })
+  const fixture = await fixtureFor(t, [
+    { id: 'a', url: '', buffer: exact }, { id: 'b', url: '', buffer: exact },
+    { id: 'c', url: 'https://exhentai.org/g/202/bbbbbbbbbb/', entries: { ...pages, '.ehviewer': marker, '.thumb': 'different thumbnail' } }
+  ])
+  const report = await scan(fixture, { scanMode: 'full' })
+  assert.equal(report.groups.length, 1)
+  const group = report.groups[0]
+  assert.deepEqual(group.items.map(item => [item.id, item.sourceEvidence.status]), [['a', 'missing'], ['b', 'missing'], ['c', 'conflict']])
+  assert.equal(group.items[0].archiveSha256, group.items[1].archiveSha256)
+  assert.notEqual(group.items[0].archiveSha256, group.items[2].archiveSha256)
+  assert.deepEqual(group.equivalenceClasses.map(subset => [subset.memberIds, subset.kind, subset.eligible]),
+    [[['a', 'b'], 'exact-archive', true]])
+  const { suggestedDecision, getDecisionFiles } = await import('../src/audit/dedupeReview.mjs')
+  const decision = suggestedDecision(group)
+  assert.deepEqual(decision.keepIds, ['a', 'c'])
+  assert.deepEqual(getDecisionFiles(report, { [group.id]: decision }).map(item => item.id), ['b'])
+})
+
+test('safe sidecars do not bypass conflicting gallery identities', async t => {
+  const fixture = await fixtureFor(t, [
+    { id: 'a', entries: { '01.jpg': 'one', '02.jpg': 'two', '.ehviewer': marker } },
+    { id: 'b', url: 'https://exhentai.org/g/987654/bbbbbbbbbb/', entries: { '01.jpg': 'one', '02.jpg': 'two', '.ehviewer': marker, 'meta.json': '{}' } }
+  ])
+  const report = await scan(fixture, { scanMode: 'full' })
+  assert.equal(report.groups[0].eligible, false)
+  assert.equal(report.groups[0].items.find(item => item.id === 'b').sourceEvidence.status, 'conflict')
+  assert.ok(report.groups[0].equivalenceClasses.every(subset => !subset.eligible))
+})
+
 test('a review group contains independent content classes and never quarantines another language through transitivity', async t => {
   const entries = { '01.jpg': 'jp1', '02.jpg': 'jp2', '.ehviewer': marker }
   const fixture = await fixtureFor(t, [

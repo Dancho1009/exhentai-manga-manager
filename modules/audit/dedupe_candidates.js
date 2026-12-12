@@ -6,6 +6,9 @@ const { DEDUPE_REPORT_RULES_VERSION, normalizeTitle, familyTitleOf, parseTitlePa
 const { bookCoverageRelation } = require('./part_coverage.js')
 const { compareBookEvidence, contentProof } = require('./dedupe_comparison.js')
 
+const SAFE_ANCILLARY_PATH = /^(?:\.ehviewer|\.thumb|meta\.json|(?:\.drive_sync\/)?\.id_[^/]+)$/i
+const unsafeAncillaryKey = inspection => (inspection.ancillary || []).filter(entry => !SAFE_ANCILLARY_PATH.test(entry.path))
+  .map(entry => `${entry.path}:${entry.sha256}`).sort().join('|')
 const CLUSTER_STRONG_SOURCES = new Set(['archive-sha256', 'image-content', 'image-set', 'source', 'title-author', 'publication-issue', 'ai-semantic'])
 const EDITION_RELATIONS = new Set(['same_work_same_part', 'same_work_different_edition'])
 const SAME_WORK_RELATIONS = new Set(['same_work_same_part', 'same_work_different_edition', 'same_work_left_contains_right',
@@ -537,19 +540,47 @@ const buildDuplicateClassification = (wrappedBooks, { semanticPairs = [], covera
     const items = members.map(summarizeBook)
     const classes = []
     const assigned = new Set()
-    // Exact byte equality first; content equivalence may connect several archive classes.
-    const contentBuckets = groupBy(members.filter(item => item.inspection?.pageCount > 0), item => `${item.inspection.imageSignature}:${item.inspection.ancillarySignature}`)
-    const exactBuckets = groupBy(members.filter(item => item.archiveSha256), item => item.archiveSha256)
-    for (const subset of [...contentBuckets.values(), ...exactBuckets.values()]) {
-      const peers = subset.filter(item => !assigned.has(String(item.raw.id)))
-      if (peers.length < 2) continue
-      const summaries = peers.map(summarizeBook)
-      const exact = peers.every(item => item.archiveSha256 && item.archiveSha256 === peers[0].archiveSha256)
-      const identityConsistent = summaries.every(item => item.sourceEvidence.status === 'known') && new Set(summaries.map(item => item.sourceEvidence.key)).size === 1
+    const summariesById = new Map(items.map(item => [item.id, item]))
+    const isEligibleSubset = (peers, summaries, exact, identityConsistent) => {
       const conflict = summaries.some(item => ['conflict', 'invalid', 'ambiguous'].includes(item.sourceEvidence.status))
       const peerIds = new Set(summaries.map(item => item.id))
       const scopeConflict = scopeConflicts.some(key => JSON.parse(key).every(id => peerIds.has(id)))
-      const eligible = !pathConflict && !scopeConflict && peers.every(item => item.inspection?.pageCount > 0) && !summaries.some(item => item.uncoveredEntries.length || item.nestedBookIds.length) && (exact ? !conflict : identityConsistent)
+      return !pathConflict && !scopeConflict && peers.every(item => item.inspection?.pageCount > 0) &&
+        !summaries.some(item => item.uncoveredEntries.length || item.nestedBookIds.length) && (exact ? !conflict : identityConsistent)
+    }
+    // Same-source content equivalence can connect several exact archive classes.
+    // A source subset that would split a valid exact class waits for that class.
+    const contentBuckets = groupBy(members.filter(item => item.inspection?.pageCount > 0), item => `${item.inspection.imageSignature}:${unsafeAncillaryKey(item.inspection)}`)
+    for (const subset of contentBuckets.values()) for (let a = 0; a < subset.length; a++) for (let b = a + 1; b < subset.length; b++) {
+      if (['equal', 'unknown'].includes(scopeOf(subset[a], subset[b]))) continue
+      const key = pairKey(subset[a], subset[b])
+      if (!metadataConflicts.has(key)) {
+        metadataConflicts.add(key)
+        scopeConflicts.push(key)
+      }
+      const relation = direct.get(key)
+      if (relation) relation.metadataConflict = true
+    }
+    const sourceContentBuckets = [...contentBuckets.values()].flatMap(subset => [...groupBy(subset, item => {
+      const source = summariesById.get(String(item.raw.id)).sourceEvidence
+      return source.status === 'known' ? source.key : null
+    }).values()])
+    const exactBuckets = groupBy(members.filter(item => item.archiveSha256), item => item.archiveSha256)
+    const eligibleExactBuckets = [...exactBuckets.values()].filter(peers => peers.length > 1 &&
+      isEligibleSubset(peers, peers.map(item => summariesById.get(String(item.raw.id))), true, false))
+    const sourceBucketsBeforeExact = sourceContentBuckets.filter(subset => {
+      const ids = new Set(subset.map(item => String(item.raw.id)))
+      return isEligibleSubset(subset, subset.map(item => summariesById.get(String(item.raw.id))), false, true) &&
+        !eligibleExactBuckets.some(exact => exact.some(item => ids.has(String(item.raw.id))) &&
+        !exact.every(item => ids.has(String(item.raw.id))))
+    })
+    for (const subset of [...sourceBucketsBeforeExact, ...eligibleExactBuckets, ...sourceContentBuckets, ...exactBuckets.values(), ...contentBuckets.values()]) {
+      const peers = subset.filter(item => !assigned.has(String(item.raw.id)))
+      if (peers.length < 2) continue
+      const summaries = peers.map(item => summariesById.get(String(item.raw.id)))
+      const exact = peers.every(item => item.archiveSha256 && item.archiveSha256 === peers[0].archiveSha256)
+      const identityConsistent = summaries.every(item => item.sourceEvidence.status === 'known') && new Set(summaries.map(item => item.sourceEvidence.key)).size === 1
+      const eligible = isEligibleSubset(peers, summaries, exact, identityConsistent)
       const suggestion = keeper(peers)
       classes.push({ id: stableId('equivalence', summaries.map(item => item.id).sort()), memberIds: summaries.map(item => item.id),
         kind: exact ? 'exact-archive' : identityConsistent ? 'strict-content' : 'content-review', eligible,
