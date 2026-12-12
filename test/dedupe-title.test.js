@@ -13,6 +13,139 @@ const lovelyAina = require('./fixtures/lovely-aina.cjs')
 
 const book = (id, title, extra = {}) => ({ raw: { id, title, filepath: `C:/fixture/${id}.zip`, type: 'zip', url: '', hash: null, bundleSize: 100 },
   effective: { title, url: '', tags: { artist: ['same-artist'] } }, ...extra })
+const inspectedBook = (id, title, pageCount, extra = {}) => book(id, title, {
+  inspection: { formatVersion: 2, pageCount, imageSignature: `pages-${id}`, imageMultisetSignature: `set-${id}`,
+    ancillarySignature: 'empty', ancillary: [], images: Array.from({ length: pageCount }, (_, index) => ({ sha256: `${id}-${index}` })) }, ...extra
+})
+
+test('whole issues and compiled works cannot enter ordinary or historical coverage candidates', () => {
+  for (const options of [{}, { coveragePairs: [{ leftId: 'a', rightId: 'b', relation: 'same_work_left_contains_right' }] }]) {
+    const issue = inspectedBook('a', 'COMIC ExE 60', 150)
+    const compiled = inspectedBook('b', 'A collected work', 130)
+    issue.raw.hash = compiled.raw.hash = 'shared-sample'
+    compiled.inspection.images[0].sha256 = issue.inspection.images[0].sha256
+    compiled.inspection.images[1].sha256 = issue.inspection.images[1].sha256
+    const result = buildDuplicateClassification([issue, compiled], options)
+    assert.deepEqual(result.groups, [])
+    assert.deepEqual(result.coverageRelations, [])
+  }
+})
+
+test('named disjoint parts reject ordinary page coverage and historical AI coverage but retain exact conflicts', () => {
+  for (const options of [{}, { coveragePairs: [{ leftId: 'a', rightId: 'b', relation: 'same_work_left_contains_right' }] }]) {
+    const first = inspectedBook('a', 'Work 前編', 2), last = inspectedBook('b', 'Work 後編', 3)
+    last.inspection.images.splice(0, 2, ...first.inspection.images)
+    first.raw.hash = last.raw.hash = 'shared-sample'
+    const result = buildDuplicateClassification([first, last], options)
+    assert.deepEqual(result.groups, [])
+    assert.deepEqual(result.coverageRelations, [])
+    last.archiveSha256 = first.archiveSha256 = 'identical-archive'
+    const exact = buildDuplicateClassification([first, last], options)
+    assert.equal(exact.groups.length, 1)
+    assert.equal(exact.groups[0].relations[0].metadataConflict, true)
+    assert.equal(exact.groups[0].eligible, false)
+  }
+})
+
+test('zero matching pages in a same-work short story and compiled edition stay a suspected coverage review', () => {
+  const result = buildDuplicateClassification([inspectedBook('a', 'Work', 35), inspectedBook('b', 'Work', 195)])
+  assert.equal(result.groups.length, 1)
+  assert.equal(result.groups[0].kind, 'coverage-review')
+  assert.equal(result.groups[0].eligible, false)
+  const relation = result.groups[0].relations[0]
+  assert.equal(relation.relation, 'right_contains_left')
+  assert.equal(relation.contentRelation, 'no-exact-pages')
+  assert.equal(relation.matchedPages, 0)
+  assert.equal(relation.verified, true)
+  assert.deepEqual([relation.leftUniquePages, relation.rightUniquePages], [35, 195])
+  assert.deepEqual(result.groups[0].equivalenceClasses, [])
+})
+
+test('zero-page suspected coverage requires pair work evidence beyond weak collisions or one-book aliases', () => {
+  for (const hint of ['sample-hash', 'filename-id', 'ai-alias', 'disjoint']) {
+    const short = inspectedBook('a', hint === 'disjoint' ? 'Work 前編' : 'Unrelated short', 35)
+    const compiled = inspectedBook('b', hint === 'disjoint' ? 'Work 後編' : 'Different compiled work', 195)
+    short.raw.hash = compiled.raw.hash = 'shared-sample'
+    if (hint === 'filename-id') {
+      short.raw.filepath = 'C:/fixture/a [12345].zip'; compiled.raw.filepath = 'C:/fixture/b [12345].zip'
+    }
+    if (hint === 'ai-alias') {
+      short.aiSemantic = compiled.aiSemantic = { workTitle: 'Shared alias' }
+      short.effective.tags = { artist: ['first'] }; compiled.effective.tags = { artist: ['second'] }
+    }
+    assert.deepEqual(buildDuplicateClassification([short, compiled]).coverageRelations, [], hint)
+  }
+  const short = inspectedBook('a', 'Original', 35), compiled = inspectedBook('b', 'Translation', 195)
+  const result = buildDuplicateClassification([short, compiled], { semanticPairs: [{ leftId: 'a', rightId: 'b', relation: 'same_work_different_edition' }] })
+  assert.equal(result.groups[0].kind, 'coverage-review')
+  assert.equal(result.coverageRelations[0].aiRelations[0], 'same_work_different_edition')
+})
+
+test('real strong pair edges assemble a work cluster across bilingual families and retain all direct relations', () => {
+  const result = buildDuplicateClassification([
+    book('a', 'Original 1-3 | 作品 総集編'), book('b', '作品 2'), book('c', '作品 2 [Digital]'), book('d', '作品 3')
+  ], { semanticPairs: [{ leftId: 'b', rightId: 'c', relation: 'same_work_different_edition' }], coveragePairs: [
+    { leftId: 'a', rightId: 'b', relation: 'same_work_left_contains_right' },
+    { leftId: 'a', rightId: 'd', relation: 'same_work_left_contains_right' }
+  ] })
+  assert.deepEqual(result.groups.map(group => group.items.map(item => item.id)), [['a', 'b', 'c', 'd']])
+  assert.equal(result.groups[0].reviewShape, 'coverage-cluster')
+  assert.ok(result.groups[0].relations.some(pair => pair.leftId === 'b' && pair.rightId === 'c' && pair.aiRelation === 'same_work_different_edition'))
+  assert.ok(result.groups[0].relations.some(pair => pair.leftId === 'a' && pair.rightId === 'd'))
+})
+
+test('unknown or different-part AI edges do not bridge a coverage work cluster', () => {
+  for (const relation of [undefined, 'unknown', 'same_series_different_part']) {
+    const result = buildDuplicateClassification([book('a', 'Work Ch.1-3'), book('b', 'Work Ch.2'), book('c', 'Work Ch.2-4')], {
+      coveragePairs: [{ leftId: 'a', rightId: 'b', relation: 'same_work_left_contains_right' }],
+      semanticPairs: [{ leftId: 'b', rightId: 'c', relation }]
+    })
+    assert.deepEqual(result.groups.map(group => group.items.map(item => item.id)), [['a', 'b']], relation)
+    assert.deepEqual(result.coverageRelations.map(pair => [pair.leftId, pair.rightId]), [['a', 'b']], relation)
+  }
+})
+
+test('non-same-work AI hints do not suppress independent page source or title-author coverage evidence', () => {
+  for (const evidence of ['pages', 'source', 'title-author']) {
+    const left = inspectedBook('a', 'Work Ch.2', 24), right = inspectedBook('b', 'Work Ch.2-4', 36)
+    if (evidence === 'pages') right.inspection.images.splice(0, 24, ...left.inspection.images)
+    if (evidence === 'source') left.effective.url = right.effective.url = 'https://exhentai.org/g/100/aaaaaaaaaa/'
+    if (evidence === 'title-author') {
+      left.effective.title_jpn = right.effective.title_jpn = 'Work'
+    }
+    const result = buildDuplicateClassification([left, right], { semanticPairs: [{ leftId: 'a', rightId: 'b', relation: 'unknown' }] })
+    assert.equal(result.groups.length, 1, evidence)
+    assert.equal(result.groups[0].kind, 'coverage-review', evidence)
+    assert.equal(result.coverageRelations.length, 1, evidence)
+    assert.ok(result.coverageRelations[0].sources.some(source => source !== 'ai-semantic'), evidence)
+    assert.ok(!result.coverageRelations[0].sources.includes('ai-semantic'), evidence)
+  }
+})
+
+test('removing a strong work cluster rebuilds the remaining weak component from its accepted edges', () => {
+  const books = [['a', 24], ['b', 35], ['c', 35], ['d', 36], ['e', 37]].map(([id, count]) =>
+    inspectedBook(id, 'Work', count, { effective: { title: 'Work', url: '', tags: ['b', 'd', 'e'].includes(id) ? { artist: ['creator'] } : {} } }))
+  for (const item of books) item.raw.pageCount = item.inspection.pageCount
+  books[0].raw.hash = books[1].raw.hash = 'sample-a-b'
+  books[1].raw.coverHash = books[2].raw.coverHash = 'cover-b-c'
+  const result = buildDuplicateClassification(books)
+  assert.deepEqual(result.groups.map(group => [group.items.map(item => item.id), group.reviewShape]).sort(), [
+    [['a', 'b'], 'direct-pair'], [['b', 'c'], 'direct-pair'], [['b', 'd', 'e'], 'whole-book']
+  ])
+  assert.ok(result.groups.every(group => group.reasons.length && group.relations.length))
+  assert.deepEqual(result.groups.find(group => group.items.length === 3).relations.map(pair => [pair.leftId, pair.rightId]),
+    [['b', 'd'], ['b', 'e'], ['d', 'e']])
+})
+
+test('pure shared-hash coverage keeps coverage kind and every coverage source reason', () => {
+  const first = book('a', 'Work 1-3'), second = book('b', 'Work 2')
+  first.raw.hash = second.raw.hash = 'shared-sample'
+  const result = buildDuplicateClassification([first, second], { coveragePairs: [
+    { leftId: 'a', rightId: 'b', relation: 'same_work_left_contains_right' }
+  ] })
+  assert.equal(result.groups[0].kind, 'coverage-review')
+  assert.deepEqual(result.groups[0].reasons.map(reason => reason.code).sort(), ['ai-semantic', 'sample-hash'])
+})
 
 test('a short story magazine qualifier is published-in information, never a work volume or implied chapter one', () => {
   const title = '[ぐすたふ] 君は輝く月花のように (コミックメガストア Vol.13) [中国翻訳]'
@@ -107,6 +240,35 @@ test('an internally conflicting bilingual heart count cannot be restored by anot
   }))
   assert.deepEqual(numericConflict.namedPart, { axis: 'heart-count', slot: '2' })
   assert.equal(numericConflict.ordinalConflict, true)
+})
+
+test('Lovely Aina old edition and coverage pairs retain same-count editions without heart-part bridges', () => {
+  const books = lovelyAina.books.map(item => inspectedBook(item.id, item.title, item.pageCount, {
+    raw: { ...book(item.id, '').raw, filepath: `C:/fixture/${item.relativePath}` },
+    effective: { title: item.title, title_jpn: item.title_jpn, tags: { artist: ['Kyockcho'] } }, aiSemantic: item.aiSemantic
+  }))
+  const result = buildDuplicateClassification(books, { semanticPairs: lovelyAina.semanticPairs,
+    coveragePairs: [{ leftId: books[0].raw.id, rightId: books[2].raw.id, relation: 'same_work_left_contains_right' }] })
+  assert.deepEqual(result.groups.map(group => group.items.map(item => item.id).sort()).sort(), [
+    ['0933906c-4056-4446-a154-3d4a9c42edf0', '8f0d1bf5-f86d-40b2-b32f-a240c04a8ba4'],
+    ['a545b9ce-25d7-407b-81e8-674e07f8c00f', 'aed549f5-42a7-40a5-954a-814d1ea498dd']
+  ])
+  assert.equal(result.groups.flatMap(group => group.relations).length, 2)
+  assert.ok(result.groups.flatMap(group => group.relations).every(pair => pair.matchedPages === 0 && pair.aiRelation === 'same_work_different_edition'))
+  assert.deepEqual(result.coverageRelations, [])
+})
+
+test('strong archive and page equality retain cross-heart metadata conflicts for manual review', () => {
+  for (const proof of ['archive', 'pages']) {
+    const left = inspectedBook('a', 'Work❤❤', 2), right = inspectedBook('b', 'Work❤❤❤', 2)
+    if (proof === 'archive') left.archiveSha256 = right.archiveSha256 = 'identical-archive'
+    else right.inspection = structuredClone(left.inspection)
+    const result = buildDuplicateClassification([left, right], { semanticPairs: [{ leftId: 'a', rightId: 'b', relation: 'same_work_different_edition' }] })
+    assert.equal(result.groups.length, 1, proof)
+    assert.equal(result.groups[0].relations[0].metadataConflict, true, proof)
+    assert.equal(result.groups[0].eligible, false, proof)
+    assert.ok(result.groups[0].equivalenceClasses.every(item => !item.eligible), proof)
+  }
 })
 
 test('named work parts compare aliases on their own axis without guessing chapter numbers', () => {
@@ -267,11 +429,26 @@ test('bare work part numbers become neutral coverage while magazine issues stay 
 test('a chapter collection enters the review group without becoming an equivalent copy', () => {
   const classification = buildDuplicateClassification([
     book('a', 'Title Ch.1-3'), book('b', 'Title Ch.2'), book('c', 'Title Ch.2 [Digital]')
-  ], { semanticPairs: [{ leftId: 'a', rightId: 'b' }, { leftId: 'b', rightId: 'c' }] })
-  assert.deepEqual(classification.groups.map(group => group.items.map(item => item.id).sort()).sort(), [['a', 'b'], ['b', 'c']])
+  ], { semanticPairs: [{ leftId: 'a', rightId: 'b', relation: 'same_work_left_contains_right' },
+    { leftId: 'b', rightId: 'c', relation: 'same_work_different_edition' }] })
+  assert.deepEqual(classification.groups.map(group => group.items.map(item => item.id).sort()).sort(), [['a', 'b', 'c']])
+  assert.equal(classification.groups[0].reviewShape, 'coverage-cluster')
   assert.deepEqual(classification.coverageRelations.map(pair => [pair.leftId, pair.rightId, pair.relation]),
     [['a', 'b', 'left_contains_right']])
   assert.ok(classification.groups.every(group => group.equivalenceClasses.every(entry => !entry.memberIds.includes('a'))))
+})
+
+test('same-work coverage chains enter one coverage cluster while keeping pair evidence', () => {
+  const classification = buildDuplicateClassification([
+    book('a', 'Title 1-3'), book('b', 'Title 2'), book('c', 'Title 2-4')
+  ], { coveragePairs: [
+    { leftId: 'a', rightId: 'b', relation: 'same_work_left_contains_right' },
+    { leftId: 'c', rightId: 'b', relation: 'same_work_left_contains_right' }
+  ] })
+  assert.deepEqual(classification.groups.map(group => group.items.map(item => item.id).sort()), [['a', 'b', 'c']])
+  assert.equal(classification.groups[0].reviewShape, 'coverage-cluster')
+  assert.deepEqual(classification.groups[0].relations.map(relation => [relation.leftId, relation.rightId]).sort(), [['a', 'b'], ['b', 'c']])
+  assert.ok(classification.groups[0].equivalenceClasses.every(entry => !entry.memberIds.includes('a') || entry.memberIds.length < 3))
 })
 
 test('AI edition relation remains a human review relation with one-sided version evidence', () => {
@@ -353,6 +530,172 @@ test('same chapter and work title survive notation and published-in differences 
   assert.equal(groups[0].reasons.some(reason => reason.code === 'title-author'), true)
   const dates = ['COMIC Test 2023年8月号', 'COMIC Test 2023-08', 'COMIC Test 2023年9月号'].map((title, index) => book(String(index), title))
   assert.deepEqual(buildDuplicateGroups(dates)[0].items.map(item => item.id), ['0', '1'])
+})
+
+test('local title-author matching uses one canonical title part', () => {
+  const makeBook = (id, titleJpn, title) => book(id, title, {
+    effective: { title, title_jpn: titleJpn, url: '', tags: { artist: ['same-artist'] } }
+  })
+  const differentCanonicalTitles = buildDuplicateGroups([
+    makeBook('a', 'Original A', 'Shared English Alias'),
+    makeBook('b', 'Original B', 'Shared English Alias')
+  ])
+  assert.equal(differentCanonicalTitles.length, 0)
+
+  const sameCanonicalTitle = buildDuplicateGroups([
+    makeBook('a', 'Original', 'English A'),
+    makeBook('b', 'Original', 'English B')
+  ])
+  assert.equal(sameCanonicalTitle.length, 1)
+  assert.ok(sameCanonicalTitle[0].reasons.some(reason => reason.code === 'title-author'))
+})
+
+test('whole publication issues use publication matching instead of title-author matching', () => {
+  const groups = buildDuplicateGroups([
+    book('a', 'COMIC ExE 60'),
+    book('b', 'COMIC ExE Vol.060')
+  ])
+  assert.equal(groups.length, 1)
+  assert.ok(groups[0].reasons.some(reason => reason.code === 'publication-issue'))
+  assert.ok(groups[0].reasons.every(reason => reason.code !== 'title-author'))
+})
+
+test('cross-source title-only collisions are filtered while same-source candidates remain', () => {
+  const sourceBook = (id, url) => book(id, 'Shared Work', {
+    effective: { title: 'Shared Work', url, tags: { artist: ['same-artist'] } }
+  })
+  const crossSource = buildDuplicateGroups([
+    sourceBook('a', 'https://exhentai.org/g/101/aaaa/'),
+    sourceBook('b', 'https://exhentai.org/g/102/bbbb/')
+  ])
+  assert.equal(crossSource.length, 0)
+
+  const sameSource = buildDuplicateGroups([
+    sourceBook('a', 'https://exhentai.org/g/101/aaaa/'),
+    sourceBook('b', 'https://exhentai.org/g/101/aaaa/')
+  ])
+  assert.equal(sameSource.length, 1)
+  assert.ok(sameSource[0].reasons.some(reason => reason.code === 'title-author'))
+})
+
+test('AI same-work relations survive the cross-source title-only filter', () => {
+  const sourceBook = (id, title, url) => book(id, title, {
+    effective: { title, url, tags: { artist: ['same-artist'] } }
+  })
+  const groups = buildDuplicateGroups([
+    sourceBook('a', 'Shared Work', 'https://exhentai.org/g/101/aaaa/'),
+    sourceBook('b', 'Shared Work', 'https://exhentai.org/g/102/bbbb/')
+  ], { semanticPairs: [{ leftId: 'a', rightId: 'b', relation: 'same_work_same_part' }] })
+  assert.equal(groups.length, 1)
+  assert.ok(groups[0].relations[0].sources.includes('ai-semantic'))
+})
+
+test('local chapter coverage survives the cross-source title-only filter', () => {
+  const sourceBook = (id, title, url) => book(id, title, {
+    effective: { title, title_jpn: 'Shared Work', url, tags: { artist: ['same-artist'] } }
+  })
+  const groups = buildDuplicateGroups([
+    sourceBook('a', 'Shared Work 1-3', 'https://exhentai.org/g/101/aaaa/'),
+    sourceBook('b', 'Shared Work 2', 'https://exhentai.org/g/102/bbbb/')
+  ])
+  assert.equal(groups.length, 1)
+  assert.equal(groups[0].reviewShape, 'direct-pair')
+  assert.equal(groups[0].kind, 'coverage-review')
+  assert.equal(groups[0].relations[0].declaredRelation, 'left_contains_right')
+})
+
+test('AI coverage relations survive the cross-source title-only filter', () => {
+  const sourceBook = (id, url) => book(id, 'Shared Work', {
+    effective: { title: 'Shared Work', url, tags: { artist: ['same-artist'] } }
+  })
+  const groups = buildDuplicateGroups([
+    sourceBook('a', 'https://exhentai.org/g/101/aaaa/'),
+    sourceBook('b', 'https://exhentai.org/g/102/bbbb/')
+  ], { coveragePairs: [{ leftId: 'a', rightId: 'b', relation: 'same_work_left_contains_right' }] })
+  assert.equal(groups.length, 1)
+  assert.equal(groups[0].kind, 'coverage-review')
+  assert.equal(groups[0].relations[0].sources.includes('ai-semantic'), true)
+})
+
+test('different embedded publication issues do not use shared title as whole-book fallback', () => {
+  const issueBook = (id, title) => book(id, title, {
+    effective: { title, url: '', tags: { artist: ['same-artist'] } }
+  })
+  const differentIssues = buildDuplicateGroups([
+    issueBook('a', 'Shared Work (COMIC Test Vol.1)'),
+    issueBook('b', 'Shared Work (COMIC Test Vol.2)')
+  ])
+  assert.equal(differentIssues.length, 1)
+  assert.equal(differentIssues[0].reviewShape, 'direct-pair')
+
+  const sameIssue = buildDuplicateGroups([
+    issueBook('a', 'Shared Work (COMIC Test Vol.1)'),
+    issueBook('b', 'Shared Work (COMIC Test Vol.1)')
+  ])
+  assert.equal(sameIssue.length, 1)
+})
+
+test('local review distinguishes explicit Chinese chapter and volume numbers with identical covers', () => {
+  for (const [unit, leftNumber, rightNumber] of [['话', '二', '三'], ['話', '十', '十一'], ['章', '十九', '二十'], ['卷', '一', '二'], ['巻', '二十一', '二十二']]) {
+    const left = inspectedBook('a', `Work 第${leftNumber}${unit}`, 23)
+    const right = inspectedBook('b', `Work 第${rightNumber}${unit}`, 23)
+    for (const item of [left, right]) Object.assign(item.raw, { coverHash: 'shared-cover', pageCount: 23 })
+    assert.deepEqual(buildDuplicateGroups([left, right]), [], unit)
+  }
+})
+
+test('the Zandoro cover and end page cannot resolve inconsistent bilingual chapter numbers across issues', () => {
+  const chapters = [[30, '第二话', 2], [32, '第三话', 3]]
+  const books = chapters.map(([issue, chapter, japaneseChapter], index) => {
+    const title = `[Zandoro] Succubus Massage Ch.2 (Cyberia Plus Vol. ${issue}) | 魅魔按摩店【${chapter}】`
+    const wrapped = inspectedBook(String(index), title, 23, { effective: { title, tags: { artist: ['zandoro'] },
+      title_jpn: `[ざんどろ] サキュバスマッサージ【第${japaneseChapter}話】 (サイベリアplus Vol. ${issue})` } })
+    Object.assign(wrapped.raw, { pageCount: 23, coverHash: 'shared cover' })
+    for (const i of [0, 22]) wrapped.inspection.images[i].sha256 = `shared-${i}`
+    return wrapped
+  })
+  assert.deepEqual(buildDuplicateGroups(books), [])
+  const [second, third] = books
+  delete third.effective.title_jpn
+  third.inspection.images.forEach((image, index) => { image.sha256 = `third-${index}` })
+  assert.deepEqual(buildDuplicateGroups(books), [])
+  third.inspection = second.inspection
+  assert.equal(buildDuplicateGroups(books).length, 1)
+})
+
+test('local Chinese ordinals match Arabic editions without changing the single-book or relation inputs', () => {
+  const { summarizeBook } = require('../modules/audit/dedupe_analyzer.js')
+  const { bookSnapshotKey } = require('../modules/audit/ai_snapshot.js')
+  const { buildRelationRequest } = require('../modules/audit/ai_relation_contract.js')
+  const books = [book('a', 'Shared Work 第十二章'), book('b', 'Shared Work 第12章')]
+  const summaries = books.map(b => summarizeBook({ ...b, semantic: parseBookSemantics(b) }))
+  const requests = books => ['normalize', 'dedupe'].map(task => buildRelationRequest({ task, books,
+    pairs: task === 'normalize' ? [] : [{ leftId: 'a', rightId: 'b' }] }))
+  const [group] = buildDuplicateGroups(books)
+  assert.ok(group)
+  assert.equal(group.relations[0].declaredRelation, 'equal')
+  assert.deepEqual(group.items.map(bookSnapshotKey), summaries.map(bookSnapshotKey))
+  assert.deepEqual(requests(group.items), requests(summaries))
+})
+
+test('embedded issue differences remain candidates with exact content or AI same-work evidence', () => {
+  const issueBook = (id, title, extra = {}) => book(id, title, {
+    effective: { title, url: '', tags: { artist: ['same-artist'] } }, ...extra
+  })
+  const inspection = { pageCount: 2, imageSignature: 'ordered', imageMultisetSignature: 'set', ancillarySignature: 'ancillary',
+    images: [{ sha256: 'first', size: 10 }, { sha256: 'second', size: 20 }], ancillary: [], ehviewer: { status: 'missing' } }
+  const exact = buildDuplicateGroups([
+    issueBook('a', 'Shared Work (COMIC Test Vol.1)', { inspection }),
+    issueBook('b', 'Shared Work (COMIC Test Vol.2)', { inspection })
+  ])
+  assert.equal(exact.length, 1)
+
+  const ai = buildDuplicateGroups([
+    issueBook('a', 'Shared Work (COMIC Test Vol.1)'),
+    issueBook('b', 'Shared Work (COMIC Test Vol.2)')
+  ], { semanticPairs: [{ leftId: 'a', rightId: 'b', relation: 'same_work_same_part' }] })
+  assert.equal(ai.length, 1)
+  assert.equal(ai[0].relations[0].sources.includes('ai-semantic'), true)
 })
 
 test('actual content and archive copies remain candidates despite contradictory title numbers', () => {

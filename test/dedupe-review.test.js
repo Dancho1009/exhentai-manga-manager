@@ -150,12 +150,35 @@ test('page containment enters the manual review queue with direct page evidence'
   ])
   const report = await scan(fixture, { scanMode: 'full' })
   assert.equal(report.groups.length, 1)
+  assert.equal(report.groups[0].reviewShape, 'direct-pair')
   assert.deepEqual(report.groups[0].items.map(item => item.id), ['long', 'short'])
   assert.equal(report.groups[0].kind, 'coverage-review')
   assert.equal(report.groups[0].relations[0].contentRelation, 'left_contains_right')
   assert.equal(report.coverageRelations.length, 1)
   assert.equal(report.coverageRelations[0].verified, true)
   assert.equal(report.coverageRelations[0].matchedPages, 2)
+})
+
+test('coverage clusters support member decisions and keep pair references', async t => {
+  const fixture = await fixtureFor(t, [
+    { id: 'a', title: 'Title 1-3', metadataKey: 'exhentai:301:a', hash: null, url: '', entries: { '01.jpg': 'one', '02.jpg': 'two', '03.jpg': 'three' } },
+    { id: 'b', title: 'Title 2', metadataKey: 'exhentai:302:b', hash: null, url: '', entries: { '01.jpg': 'two', '02.jpg': 'three' } },
+    { id: 'c', title: 'Title 2-4', metadataKey: 'exhentai:303:c', hash: null, url: '', entries: { '01.jpg': 'two', '02.jpg': 'three', '03.jpg': 'four', '04.jpg': 'five' } }
+  ])
+  const report = await scan(fixture, { scanMode: 'full' })
+  const group = report.groups.find(item => item.reviewShape === 'coverage-cluster')
+  assert.ok(group)
+  assert.deepEqual(group.items.map(item => item.id), ['a', 'b', 'c'])
+  assert.equal(group.relations.length, 2)
+  assert.deepEqual(group.equivalenceClasses, [])
+  const review = { reportId: report.reportId, decisions: { [group.id]: {
+    disposition: 'duplicate', selectionMode: 'checkbox', evidenceRevision: group.evidenceRevision, keepIds: ['a', 'c']
+  } }, quarantineRoot: path.join(fixture.root, 'Quarantine') }
+  const normalized = normalizeDedupeReview(report, review)
+  assert.deepEqual(normalized.decisions[group.id].quarantineIds, ['b'])
+  const preview = buildExecutionPreview({ taskType: 'dedupe', report, review, library: fixture.library })
+  assert.equal(preview.quarantineFileCount, 1)
+  assert.equal(preview.files[0].bookId, 'b')
 })
 
 test('a full scan finds partial page overlap without a title or source clue', async t => {
@@ -165,11 +188,11 @@ test('a full scan finds partial page overlap without a title or source clue', as
     { id: 'b', title: 'Other title', hash: null, url: '', tags: {}, entries: { '01.jpg': 'shared-1', '02.jpg': 'shared-2', '03.jpg': 'last' } }
   ])
   const report = await scan(fixture, { scanMode: 'full' })
-  assert.ok(report.groups.every(group => group.items.length === 2))
-  assert.ok(report.groups.some(group => group.reviewShape === 'whole-book' &&
-    ['a', 'a-copy'].every(id => group.items.some(item => item.id === id))))
-  const pairGroup = report.groups.find(group => group.reviewShape === 'direct-pair' &&
-    ['a', 'b'].every(id => group.items.some(item => item.id === id)))
+  assert.equal(report.groups.length, 1)
+  const pairGroup = report.groups[0]
+  assert.equal(pairGroup.reviewShape, 'coverage-cluster')
+  assert.deepEqual(pairGroup.items.map(item => item.id), ['a', 'a-copy', 'b'])
+  assert.deepEqual(pairGroup.equivalenceClasses.map(subset => subset.memberIds), [['a', 'a-copy']])
   const relation = pairGroup.relations.find(pair => pair.leftId === 'a' && pair.rightId === 'b')
   assert.ok(relation.sources.includes('page-overlap'))
   assert.equal(relation.contentRelation, 'overlap')
@@ -209,15 +232,66 @@ test('a consecutive story segment stays reviewable when several distinct books c
       '01.jpg': 'collection-two-opening', ...story, '99.jpg': 'collection-two-ending' } }
   ])
   const report = await scan(fixture, { scanMode: 'full' })
-  assert.equal(report.groups.length, 3)
-  assert.ok(report.groups.every(group => group.reviewShape === 'direct-pair' && group.items.length === 2))
-  assert.ok(report.groups.every(group => group.relations.some(relation => relation.sources.includes('page-overlap') && relation.matchedPages === 10)))
+  assert.equal(report.groups.length, 1)
+  assert.equal(report.groups[0].reviewShape, 'coverage-cluster')
+  assert.equal(report.groups[0].items.length, 3)
+  assert.equal(report.groups[0].relations.length, 3)
+  assert.ok(report.groups[0].relations.every(relation => relation.sources.includes('page-overlap') && relation.matchedPages === 10))
+})
+
+test('six high-frequency story pages starting at the first page retain every real overlap', async t => {
+  const descriptors = [['a', 24, 0], ['b', 40, 12], ['c', 24, 3]].map(([id, count, start]) => ({
+    id, title: `Unique work ${id}`, hash: null, url: '', tags: { artist: [id] },
+    entries: Object.fromEntries(Array.from({ length: count }, (_, index) => [
+      `${String(index).padStart(3, '0')}.jpg`, index >= start && index < start + 6 ? `story-${index - start}` : `${id}-${index}`
+    ]))
+  }))
+  const fixture = await fixtureFor(t, descriptors)
+  const report = await scan(fixture, { scanMode: 'full' })
+  assert.equal(report.groups.length, 1)
+  assert.equal(report.groups[0].reviewShape, 'coverage-cluster')
+  assert.equal(report.coverageRelations.length, 3)
+  assert.ok(report.coverageRelations.every(relation => relation.matchedPages === 6))
+})
+
+test('a high-frequency consecutive run at only one books tail does not create story overlap', async t => {
+  const descriptors = [['a', 18], ['b', 4], ['c', 18]].map(([id, start]) => ({
+    id, title: `Unique work ${id}`, hash: null, url: '', tags: {},
+    entries: Object.fromEntries(Array.from({ length: 24 }, (_, index) => [
+      `${String(index).padStart(3, '0')}.jpg`, index >= start && index < start + 6 ? `credits-${index - start}` : `${id}-${index}`
+    ]))
+  }))
+  const fixture = await fixtureFor(t, descriptors)
+  const report = await scan(fixture, { scanMode: 'full' })
+  assert.deepEqual(report.coverageRelations, [])
+  assert.ok(report.groups.every(group => group.reasons.every(reason => reason.code !== 'page-overlap')))
+})
+
+test('sparse boundary credits stay out of coverage when works share a group', async t => {
+  for (const [name, count, positions, expected] of [
+    ['boundary', 24, [0, 23], 0], ['shared-group', 24, [0, 23], 0], ['body', 24, [4, 5], 1], ['short-contained', 2, [0, 1], 1]
+  ]) {
+    const left = Object.fromEntries(Array.from({ length: count }, (_, index) => [`${String(index).padStart(3, '0')}.jpg`, `${name}-a-${index}`]))
+    const right = Object.fromEntries(Array.from({ length: 24 }, (_, index) => [`${String(index).padStart(3, '0')}.jpg`, `${name}-b-${index}`]))
+    positions.forEach((position, index) => {
+      left[`${String(position).padStart(3, '0')}.jpg`] = `shared-${index}`
+      right[`${String(name === 'short-contained' ? index + 10 : position).padStart(3, '0')}.jpg`] = `shared-${index}`
+    })
+    const fixture = await fixtureFor(t, [
+      { id: 'a', title: 'First work', metadataKey: 'exhentai:1001:a', hash: null, url: '', tags: { artist: ['first-artist'],
+        ...(name === 'shared-group' ? { group: ['shared-group'] } : {}) }, entries: left },
+      { id: 'b', title: 'Second work', metadataKey: 'exhentai:1002:b', hash: null, url: '', tags: name === 'shared-group'
+        ? { artist: ['second-artist'], group: ['shared-group'] } : { group: ['second-group'] }, entries: right }
+    ])
+    const report = await scan(fixture, { scanMode: 'full' })
+    assert.equal(report.coverageRelations.length, expected, name)
+  }
 })
 
 test('pair reviews may share a keeper, but one book cannot be quarantined twice or also kept', async t => {
   const shared = Object.fromEntries(Array.from({ length: 10 }, (_, index) =>
     [`${String(index + 10).padStart(2, '0')}.jpg`, `shared-story-${index}`]))
-  const fixture = await fixtureFor(t, ['a', 'b', 'c'].map(id => ({ id, title: `Edition ${id}`, hash: null,
+  const fixture = await fixtureFor(t, ['a', 'b', 'c'].map((id, index) => ({ id, title: `COMIC ExE ${index + 1}`, metadataKey: `exhentai:${1000 + index}:${id}`, hash: null,
     url: '', tags: {}, entries: { '01.jpg': `${id}-opening`, ...shared, '99.jpg': `${id}-ending` } })))
   const report = await scan(fixture, { scanMode: 'full' })
   const pair = (left, right) => report.groups.find(group =>
@@ -240,7 +314,7 @@ test('pair reviews may share a keeper, but one book cannot be quarantined twice 
   assert.equal(Object.keys((await repository.getReview('dedupe', state)).decisions).length, 2)
 })
 
-test('different magazine issues stay separate while their direct story overlaps remain reviewable', async t => {
+test('different magazine issues stay separate from compiled chapter collections', async t => {
   const pages = (prefix, count) => Object.fromEntries(Array.from({ length: count }, (_, index) =>
     [`${prefix}-${String(index + 1).padStart(2, '0')}.jpg`, `${prefix}-page-${index + 1}`]))
   const chapters = Array.from({ length: 7 }, (_, index) => pages(`chapter-${index + 1}`, 10))
@@ -256,9 +330,8 @@ test('different magazine issues stay separate while their direct story overlaps 
   const members = group => group.items.map(item => item.id).sort().join(',')
   assert.ok(report.groups.every(group => group.items.length === 2))
   assert.ok(report.groups.some(group => group.reviewShape === 'whole-book' && members(group) === 'mag35,mag35-color'))
-  for (const pair of ['mag35,serial5', 'mag38,serial5', 'mag42,serial7', 'serial5,serial7']) {
-    assert.ok(report.groups.some(group => group.reviewShape === 'direct-pair' && members(group) === pair), pair)
-  }
+  assert.ok(report.groups.some(group => group.reviewShape === 'direct-pair' && members(group) === 'serial5,serial7'))
+  assert.ok(report.groups.every(group => !group.items.some(item => item.id.startsWith('mag')) || group.items.every(item => item.id.startsWith('mag'))))
   assert.ok(!report.groups.some(group => ['mag35,mag38', 'mag38,mag42'].includes(members(group))))
 })
 

@@ -96,3 +96,100 @@ test('ordered sparse matches at the end of a collection preserve a story with a 
   const result = buildDuplicateClassification([book('a', 'Story 6', 20, a), book('b', 'Story Collection', 165, b)])
   assert.equal(result.coverageRelations[0]?.matchedPages, 3)
 })
+
+test('independently identified close editions with sparse overlap remain manual version review', () => {
+  for (const matches of [1, 2, 10, 11]) {
+    const indexes = Array.from({ length: matches }, (_, index) => index + 8)
+    const [a, b] = pagePairs(indexes, indexes)
+    const books = [book('a', 'Original Title', 46, a, 'Original credit'), book('b', 'Translated Title', 53, b, 'Translated credit')]
+    for (const ordered of [books, [...books].reverse()]) {
+      const result = buildDuplicateClassification(ordered, { semanticPairs: [edition] })
+      const [group] = result.groups
+      assert.equal(group.kind, matches <= 10 ? 'version-review' : 'coverage-review', String(matches))
+      assert.equal(group.eligible, false)
+      assert.deepEqual(group.equivalenceClasses, [])
+      assert.equal(group.relations[0].matchedPages, matches)
+      assert.deepEqual([group.relations[0].leftUniquePages, group.relations[0].rightUniquePages], [46 - matches, 53 - matches])
+    }
+  }
+})
+
+test('actual inclusion, explicit chapter overlap and substantially different lengths retain coverage', () => {
+  for (const [titles, counts, indexes] of [
+    [['Original', 'Translated'], [19, 37], Array.from({ length: 9 }, (_, i) => i + 2)],
+    [['Story Ch.1-4', 'Story Ch.3-6'], [46, 53], [5, 6]],
+    [['Original', 'Translated'], [7, 8], [0, 1, 2, 3, 4, 5, 6]]
+  ]) {
+    const [a, b] = pagePairs(indexes, indexes)
+    const result = buildDuplicateClassification([
+      book('a', titles[0], counts[0], a), book('b', titles[1], counts[1], b)
+    ], { semanticPairs: [edition] })
+    assert.equal(result.groups[0].kind, 'coverage-review')
+  }
+})
+
+test('an edition at the exact 16 percent page count difference remains a version review', () => {
+  for (const [rightPages, expectedKind] of [[29, 'version-review'], [30, 'coverage-review']]) {
+    const [a, b] = pagePairs([4, 5, 6], [4, 5, 6])
+    const result = buildDuplicateClassification([
+      book('a', 'Original Title', 25, a), book('b', 'Translated Title', rightPages, b)
+    ], { semanticPairs: [edition] })
+    assert.equal(result.groups[0].kind, expectedKind, String(rightPages))
+  }
+})
+
+test('verified zero-page AI containment requires an independently supported range or larger collection', () => {
+  for (const [titles, counts, expectedKind] of [
+    [['Story (COMIC ExE 23)', 'Story (Reprint)'], [20, 21], 'candidate-review'],
+    [['Story Collection', 'Story'], [130, 31], 'coverage-review'],
+    [['Story Ch.1-4', 'Story Ch.2'], [41, 31], 'coverage-review']
+  ]) {
+    const result = buildDuplicateClassification([book('a', titles[0], counts[0]), book('b', titles[1], counts[1])],
+      { coveragePairs: [contains] })
+    assert.equal(result.groups[0]?.kind, expectedKind)
+    assert.equal(result.coverageRelations.length, Number(expectedKind === 'coverage-review'))
+    assert.equal(result.groups[0].relations[0].matchedPages, 0)
+    assert.equal(result.groups[0].eligible, false)
+    if (expectedKind === 'candidate-review') {
+      const [relation] = result.groups[0].relations
+      assert.deepEqual(relation.sources, ['ai-semantic'])
+      assert.equal(relation.declaredRelation, 'unknown')
+      assert.equal(relation.aiRelation, undefined)
+    }
+  }
+  const unrelated = buildDuplicateClassification([book('a', 'First', 20), book('b', 'Unrelated', 21)],
+    { coveragePairs: [contains] })
+  assert.deepEqual(unrelated.groups, [])
+})
+
+test('reversed AI containment cannot overwrite a same-source collection or an explicit local range', () => {
+  for (const titles of [['Story', 'Story Collection'], ['Story Ch.2', 'Story Ch.1-4']]) {
+    const a = book('a', titles[0], 31)
+    const b = book('b', titles[1], 130)
+    a.raw.url = b.raw.url = 'https://exhentai.org/g/12345/token/'
+    for (const proposal of [contains, { leftId: 'b', rightId: 'a', relation: 'same_work_right_contains_left' }]) {
+      const { coverageRelations } = buildDuplicateClassification([a, b], { coveragePairs: [proposal] })
+      assert.equal(coverageRelations.length, 1)
+      const [relation] = coverageRelations
+      assert.equal(relation.declaredRelation, 'right_contains_left')
+      assert.equal(relation.contentRelation, 'no-exact-pages')
+      assert.deepEqual(relation.sources, ['source'])
+      assert.equal(relation.aiRelations, undefined)
+    }
+  }
+})
+
+test('two equivalent bonus archives can share a version group with a near-length reprint at zero page overlap', () => {
+  const [aPages, cPages] = pagePairs(Array.from({ length: 192 }, (_, index) => index), Array.from({ length: 192 }, (_, index) => index))
+  const a = book('a', 'Story + Bonus Leaflet', 192, aPages)
+  const b = book('b', 'Story | 作品 [Digital]', 191)
+  const c = book('c', 'Story + Bonus Leaflet', 192, cPages)
+  a.raw.url = c.raw.url = 'https://exhentai.org/g/12345/token/'
+  const result = buildDuplicateClassification([a, b, c], {
+    semanticPairs: [edition], coveragePairs: [{ leftId: 'c', rightId: 'b', relation: 'same_work_left_contains_right' }]
+  })
+  assert.deepEqual(result.coverageRelations, [])
+  assert.deepEqual(result.groups.map(group => [group.kind, group.items.map(item => item.id)]),
+    [['version-review', ['a', 'b', 'c']]])
+  assert.deepEqual(result.groups[0].equivalenceClasses.map(entry => [entry.eligible, entry.memberIds]), [[true, ['a', 'c']]])
+})
