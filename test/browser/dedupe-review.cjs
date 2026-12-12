@@ -28,7 +28,7 @@ module.exports = async ({ chromium, executablePath, baseUrl, imageDataUrl, scree
         readCount: position, mark: position === 0, sourceEvidence, actualPageCount: 3, declaredPageCount: position === 2 ? 4 : 3,
         semantic: semantics[position % semantics.length],
         contentProof: 'verified', imageFormats: ['png'], uncoveredEntries: [] }))
-      return { id: 'group-' + index, kind: 'version-review', eligible: true, actionable: true, items, evidenceRevision: 'revision-' + index,
+      return { id: 'group-' + index, kind: index === 0 ? 'coverage-review' : 'version-review', reviewShape: index === 0 ? 'coverage-cluster' : 'whole-book', eligible: true, actionable: true, items, evidenceRevision: 'revision-' + index,
         suggestedKeepId: 'a' + index, reasons: [{ code: 'source', memberIds: items.map(item => item.id) }],
         relations: index === 0 ? [{ leftId: 'a0', rightId: 'b0', declaredRelation: 'left_contains_right', contentRelation: 'overlap',
           category: 'coverage', verified: true, matchedPages: 2, leftPages: 3, rightPages: 3, leftUniquePages: 1, rightUniquePages: 1 }] : [],
@@ -130,6 +130,8 @@ module.exports = async ({ chromium, executablePath, baseUrl, imageDataUrl, scree
     await card('e0').waitFor()
     await panel.getByRole('button', { name: '包含／交叠审核组 1 组' }).click()
     assert.equal(await panel.locator('.queue-item').count(), 1)
+    assert.ok((await panel.locator('.queue-item').first().innerText()).includes('覆盖组合组'))
+    assert.equal(await panel.locator('.comparison-area > .comparison-scroll .muted').count(), 0)
     assert.ok((await panel.locator('.relations-list').innerText()).includes('双方独有页 1 / 1'))
     await panel.locator('.relation-row').first().click()
     await page.waitForFunction(() => window.fixtureCalls.some(call => call.type === 'comparison' && call.request.leftId === 'a0' && call.request.rightId === 'b0'))

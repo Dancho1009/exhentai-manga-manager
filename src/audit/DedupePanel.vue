@@ -37,7 +37,7 @@
           <div ref="queueList" class="queue-list">
             <button v-for="group in pagedGroups" :key="group.id" :class="['queue-item', { selected: group.id === selectedId }]" @click="selectGroup(group.id)">
               <span class="queue-item-title">{{ group.items[0]?.title }}</span>
-              <span>{{ label(group.reviewShape === 'direct-pair' ? 'directPair' : 'wholeBookGroup') }} · {{ group.items.length }} {{ label('members') }}</span>
+              <span>{{ label(reviewShapeLabel(group.reviewShape)) }} · {{ group.items.length }} {{ label('members') }}</span>
               <span class="queue-state">{{ resolvedByOtherDecision(group) ? label('resolvedElsewhere') : draftIsDirty(group.id) ? label('draftUnsaved') : label('state_' + (decisions[group.id]?.disposition || 'pending')) }} · {{ label('verification_' + (group.verification?.status || 'unverified')) }}</span>
             </button>
             <el-empty v-if="!filteredGroups.length" :description="label('emptyQueue')" :image-size="55" />
@@ -47,7 +47,7 @@
         <section v-if="selectedGroup" class="comparison-area">
           <div ref="comparisonScroll" class="comparison-scroll">
           <header class="comparison-heading">
-            <div><strong>{{ kindLabel(selectedGroup.kind) }}</strong> · {{ label(selectedGroup.reviewShape === 'direct-pair' ? 'directPair' : 'wholeBookGroup') }}<span class="check-time">{{ selectedGroup.verification?.checkedAt ? new Date(selectedGroup.verification.checkedAt).toLocaleString() : '' }} · {{ label(selectedGroup.verification?.fromCache ? 'cached' : 'checkedThisRun') }}</span></div>
+            <div><strong>{{ kindLabel(selectedGroup.kind) }}</strong> · {{ label(reviewShapeLabel(selectedGroup.reviewShape)) }}<span class="check-time">{{ selectedGroup.verification?.checkedAt ? new Date(selectedGroup.verification.checkedAt).toLocaleString() : '' }} · {{ label(selectedGroup.verification?.fromCache ? 'cached' : 'checkedThisRun') }}</span></div>
             <div class="group-navigation"><el-button size="small" :disabled="selectedIndex <= 0" @click="navigate(-1)">{{ label('previous') }}</el-button><span>{{ selectedIndex + 1 }}/{{ filteredGroups.length }}</span><el-button size="small" :disabled="selectedIndex < 0 || selectedIndex >= filteredGroups.length - 1" @click="navigate(1)">{{ label('next') }}</el-button></div>
           </header>
           <details class="group-reasons"><summary>{{ label('matchingReasons', { count: selectedGroup.reasons?.length || 0 }) }}</summary><div class="reason-chips"><el-tag v-for="reason in selectedGroup.reasons || []" :key="reason.code + reason.memberIds.join(',')" size="small" effect="plain">{{ label('reason_' + reason.code) }}</el-tag></div><div v-if="aiRelations.length" class="reason-chips ai-relations"><el-tag v-for="relation in aiRelations" :key="relation" size="small" type="warning">{{ label('relation_' + relation) }}</el-tag><el-tag v-if="versionEvidenceUncertain" size="small" type="warning">{{ label('versionEvidenceUncertain') }}</el-tag></div></details>
@@ -169,6 +169,7 @@ const aiRelations = computed(() => [...new Set((selectedGroup.value?.relations |
 const versionEvidenceUncertain = computed(() => (selectedGroup.value?.relations || []).some(pair => pair.versionEvidenceUncertain))
 const scheduledRemovalOwner = computed(() => scheduledRemovalOwners(props.report, props.decisions))
 const resolvedByOtherDecision = group => isResolvedElsewhere(group, scheduledRemovalOwner.value)
+const reviewShapeLabel = reviewShape => reviewShape === 'direct-pair' ? 'directPair' : reviewShape === 'coverage-cluster' ? 'coverageCluster' : 'wholeBookGroup'
 const isReviewPending = group => isPendingDecision(props.decisions[group.id]) && !resolvedByOtherDecision(group)
 const filteredGroups = computed(() => (props.report?.groups || []).filter(group => {
   const decision = props.decisions[group.id]
