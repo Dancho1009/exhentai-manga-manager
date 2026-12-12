@@ -45,15 +45,22 @@ const coverageRelation = (left, right) => {
   return overlaps(left, right) ? 'overlap' : 'disjoint'
 }
 
+const namedRelation = (left, right) => {
+  if (!left || !right || left.axis !== right.axis) return 'unknown'
+  return left.slot === right.slot ? 'equal' : 'disjoint'
+}
+
 const bookCoverageRelation = (left, right) => {
   const relations = ['volume', 'chapter', 'part'].map(field => coverageRelation(
     left[`${field}Coverage`] || ordinalCoverage(left[field]),
     right[`${field}Coverage`] || ordinalCoverage(right[field])
-  )).filter(value => value !== 'unknown')
-  if (!relations.length) return 'unknown'
-  if (relations.includes('disjoint')) return 'disjoint'
-  const distinct = [...new Set(relations.filter(value => value !== 'equal'))]
+  ))
+  relations.push(namedRelation(left.namedPart, right.namedPart))
+  const active = relations.filter(value => value !== 'unknown')
+  if (!active.length) return 'unknown'
+  if (active.includes('disjoint')) return 'disjoint'
+  const distinct = [...new Set(active.filter(value => value !== 'equal'))]
   return distinct.length <= 1 ? distinct[0] || 'equal' : 'unknown'
 }
 
-module.exports = { ordinalCoverage, listCoverage, coverageRelation, bookCoverageRelation }
+module.exports = { ordinalCoverage, listCoverage, coverageRelation, namedRelation, bookCoverageRelation }
