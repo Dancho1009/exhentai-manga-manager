@@ -28,7 +28,9 @@ jobs:
           "$seven_zip" i
           echo "SEVEN_ZIP_PATH=$seven_zip" >> "$GITHUB_ENV"
       - run: npm ci
-      - run: npm run test:audit
+      - name: Run audit tests
+        shell: bash
+        run: node --test test/*.test.js
       - run: npm run build
       - run: npm run build:web
   desktop-package:
