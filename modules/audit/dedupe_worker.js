@@ -8,9 +8,11 @@ const { AuditCache } = require('./cache.js')
 const { inspectBookContent } = require('./archive_inspector.js')
 const { enumerateBookEntries } = require('./dedupe_manifest.js')
 const { collectDuplicateCandidates, buildDuplicateClassification } = require('./dedupe_candidates.js')
-const { DEDUPE_REPORT_RULES_VERSION } = require('./dedupe_title.js')
-const { groupBy } = require('./dedupe_analyzer.js')
-const { atomicWriteJson, normalizePath, hashFile, stableId, metadataFingerprint } = require('./utils.js')
+const { DEDUPE_REPORT_RULES_VERSION, DEDUPE_RULES_VERSION } = require('./dedupe_title.js')
+const { groupBy, summarizeBook } = require('./dedupe_analyzer.js')
+const { bookSnapshotKey } = require('./ai_snapshot.js')
+const { AI_PROMPT_VERSION } = require('./ai_relation_contract.js')
+const { atomicWriteJson, readJson, normalizePath, hashFile, stableId, metadataFingerprint } = require('./utils.js')
 const { AuditReportRepository, REPORT_SCHEMA_VERSION, getReportId } = require('./report_repository.js')
 const { createWorkerRuntime, mapWithConcurrency } = require('./worker_runtime.js')
 
@@ -147,7 +149,25 @@ runtime.run(async ({ isCancelled, assertNotCancelled, progress, log }) => {
       .map(pair => [JSON.stringify([pair.leftId, pair.rightId].sort()) + ':' + (pair.relation || ''), pair])).values()]
     const semanticPairs = mergePairs(previousPairs.semantic, options.candidatePairs || options.semanticPairs)
     const coveragePairs = mergePairs(previousPairs.coverage, options.coveragePairs)
-    const classification = buildDuplicateClassification(books, { semanticPairs, coveragePairs })
+    const bookSnapshotKeys = new Map(books.map(wrapped => {
+      const metaSummary = summarizeBook({ raw: wrapped.raw, effective: wrapped.effective, semantic: wrapped.semantic })
+      return [metaSummary.id, bookSnapshotKey(metaSummary)]
+    }))
+    const semanticKeys = [...bookSnapshotKeys.values()].map(key => stableId('ai-semantic-v4', key, AI_PROMPT_VERSION))
+    const [savedSemantics, discoveryResults] = await Promise.all([
+      cache.getAiResultsMany(semanticKeys),
+      readJson(path.join(options.auditStorePath, 'ai', 'results.json'), [])
+    ])
+    for (const [index, wrapped] of books.entries()) {
+      const saved = savedSemantics.get(semanticKeys[index])
+      if (saved?.kind === 'book-semantic') wrapped.aiSemantic = saved.value
+    }
+    const unrelatedPairs = discoveryResults.filter(result => result.task === 'discovery' && result.status === 'completed' &&
+      result.promptVersion === AI_PROMPT_VERSION && result.rulesVersion === DEDUPE_RULES_VERSION)
+      .flatMap(result => result.relations.filter(({ leftId, rightId, relation }) => relation === 'unrelated' &&
+        bookSnapshotKeys.has(leftId) && bookSnapshotKeys.has(rightId) &&
+        bookSnapshotKeys.get(leftId) === result.snapshotKeys[leftId] && bookSnapshotKeys.get(rightId) === result.snapshotKeys[rightId]))
+    const classification = buildDuplicateClassification(books, { semanticPairs, coveragePairs, unrelatedPairs })
     let groups = classification.groups, coverageRelations = classification.coverageRelations
     const booksById = new Map(books.map(book => [String(book.raw.id), book]))
     const groupMemberIds = new Set(groups.flatMap(group => group.items.map(item => item.id)))
