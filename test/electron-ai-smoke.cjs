@@ -10,16 +10,19 @@ const { app, BrowserWindow, safeStorage, session, shell, ipcMain, dialog } = req
 const fetch = require('node-fetch')
 
 const outputRoot = path.resolve(process.argv[2] || fs.mkdtempSync(path.join(os.tmpdir(), 'emm-ai-electron-')))
-const fixtureRoot = path.join(outputRoot, 'profile')
+const profile = path.join(outputRoot, 'profile')
+const fixtureRoot = path.join(outputRoot, 'data')
 const resume = process.argv[3] === 'resume'
 const packagedMode = process.argv[3] === 'packaged'
 const projectRoot = path.resolve(__dirname, '..')
 assert.ok(!fs.existsSync(path.join(projectRoot, 'data')) && !fs.existsSync(path.join(projectRoot, 'portable')), 'Smoke test requires a non-portable project checkout')
 fs.mkdirSync(fixtureRoot, { recursive: true })
-app.setPath('userData', fixtureRoot)
-app.setPath('sessionData', path.join(fixtureRoot, 'browser-session'))
+if (!resume) require('../modules/runtime/desktop_bootstrap.js').writeRuntimePointer(profile, fixtureRoot)
+app.setPath('userData', profile)
+app.setPath('sessionData', path.join(profile, 'browser-session'))
 require('../modules/utils.js').getRootPath = () => projectRoot
-const { prepareSetting } = require('../modules/init_folder_setting.js')
+const { prepareSetting, STORE_PATH } = require('../modules/init_folder_setting.js')
+assert.equal(STORE_PATH, fixtureRoot)
 const { prepareMangaModel, prepareMetadataModel } = require('../modules/database.js')
 const { extractMetadataSourceKey } = require('../modules/audit/utils.js')
 const { DEDUPE_REPORT_RULES_VERSION } = require('../modules/audit/dedupe_title.js')
@@ -111,7 +114,8 @@ const prepareFixture = async () => {
     entries['.ehviewer'] = `VERSION2\nFixture title\n${gid}\nabcdef1234\n`
     fs.writeFileSync(filepath, archive(entries, descriptor.id))
     const stat = fs.statSync(filepath)
-    const value = { id: descriptor.id, title: descriptor.title, title_jpn: '', hash: 'fixture-' + descriptor.id, filepath, type: 'zip',
+    const value = { id: descriptor.id, title: descriptor.title, title_jpn: '', hash: 'fixture-' + descriptor.id, filepath,
+      libraryKey: 'default', relativePath: descriptor.id + '.zip', type: 'zip',
       pageCount: count, filecount: count, coverPath: '', bundleSize: stat.size, mtime: stat.mtime.toISOString(), url: `https://exhentai.org/g/${gid}/abcdef1234/`, status: 'tagged',
       tags: { artist: [descriptor.id === 'e' || descriptor.id === 'f' ? 'creator x' : 'fixture author'], language: ['japanese'] } }
     const sourceKey = `${extractMetadataSourceKey(value.url)}:${descriptor.id}`
@@ -658,10 +662,14 @@ const run = async () => {
   const responseDiscovery = await finishAi('discovery')
   assert.equal(responseDiscovery.normalizationRequested, 0)
   assert.equal(responseDiscovery.normalizationCached, discoveryState.totalBooks)
-  assert.ok(responseDiscovery.requests > 0)
+  assert.equal(responseDiscovery.requests, 0, 'Responses reuses Chat classifications for identical inputs')
+  assert.ok(responseDiscovery.classificationCached > 0)
   compatibleProtocolChecks.responses = { requests: responseDiscovery.requests, normalizationCached: responseDiscovery.normalizationCached }
-  const responseTrace = await evaluate('window.auditApi.aiTrace.snapshot(' + JSON.stringify({ runId: responseDiscovery.runId }) + ')')
-  const responseBatch = responseTrace.batches.find(row => row.attempts?.length)
+  await evaluate("window.auditApi.ai.start({task:'discovery',force:true})")
+  const forcedDiscovery = await finishAi('discovery')
+  assert.ok(forcedDiscovery.requests > 0)
+  const responseTrace = await evaluate('window.auditApi.aiTrace.snapshot(' + JSON.stringify({ runId: forcedDiscovery.runId }) + ')')
+  const responseBatch = responseTrace.batches.find(row => row.phase === 'classifying' && row.attempts?.length)
   assert.equal(responseBatch.reasoningProtocol, 'responses')
   assert.equal(responseBatch.outputTokenField, 'max_output_tokens')
   assert.equal(responseBatch.reasoningEffort, 'high')
@@ -721,9 +729,10 @@ const run = async () => {
   assert.ok(candidateGroup?.reasons.some(value => value.code === 'ai-semantic'), 'Semantic candidate enters local review with its source reason')
   assert.ok(!candidateGroup.eligible, 'AI suggestion alone does not grant automatic isolation eligibility')
   const unknownCandidateGroup = verified.groups.find(value => value.items.some(book => book.id === 'u1') && value.items.some(book => book.id === 'u2'))
-  assert.ok(unknownCandidateGroup?.reasons.some(value => value.code === 'ai-semantic'))
-  assert.equal(unknownCandidateGroup.eligible, false, 'Accepted AI semantics do not bypass the local isolation gate')
-  assert.ok(unknownCandidateGroup.equivalenceClasses.every(value => !value.eligible))
+  assert.ok(verified.aiCandidatePairs.semantic.some(pair => [pair.leftId, pair.rightId].sort().join() === 'u1,u2' &&
+    pair.relation === 'same_work_different_edition'))
+  assert.equal(unknownCandidateGroup, undefined, 'Local chapters 3 and 4 rule out the proposed AI edition pair')
+  assert.ok(candidateGroup.equivalenceClasses.every(value => !value.eligible))
 
   const autoQueue = await evaluate('window.auditApi.ai.discoverAndQueue({force:true})')
   assert.equal(autoQueue.aiState.status, 'completed')
@@ -786,7 +795,8 @@ const run = async () => {
     const win=BrowserWindow.getAllWindows().find(item=>item.webContents.getURL().includes('ai-inspector.html'))
     return win && await win.webContents.executeJavaScript('Boolean(document.querySelector(".raw-viewer")?.value)') ? win : null
   },'reopened AI inspector')
-  assert.match(await inspect('document.querySelector(".raw-viewer").value'),/messages/)
+  const reopenedEvents = (await inspect('document.querySelector(".raw-viewer").value')).trim().split('\n').map(line => JSON.parse(line))
+  assert.ok(reopenedEvents.some(event => event.runId === autoQueue.runId && event.batch?.batchId === traced.batchId))
   inspector.destroy()
   requestDelay = 0
   const oldId = audit.id
@@ -848,7 +858,7 @@ const run = async () => {
     seriesMembers: moon.members.map(book => book.id), candidateGroupId: candidateGroup.id, encryptedCredential: true,
     preservedReview: true, cancelled: true, reopened: true, diagnosticState, diagnosticText, modelLists, formatErrors, frontendOrigin,
     oauthCalls, oauthLoginAndInference: true, nativeLoginMigration: true, usageQuota: true, reasoningEfforts, publicationEvidence: true,
-    unknownSemanticResult: unknownInterpretation.analysisBooks, localIsolationGate: unknownCandidateGroup.eligible, runtimeLogSummary, traceValidation,
+    unknownSemanticResult: unknownInterpretation.analysisBooks, localIsolationGate: candidateGroup.eligible, runtimeLogSummary, traceValidation,
     credentialMutationsBlockedWhileRunning: true, compatibleProtocolChecks, requests: calls, broadcasts: broadcasts.length }, null, 2))
   console.log('ELECTRON_AI_SMOKE_OK')
   closeServers(); app.quit()
