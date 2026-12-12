@@ -397,6 +397,7 @@
       "directRelations": "Direct relations and content evidence (click to compare pages)",
       "contentRelation_unknown": "Pages not yet verified",
       "contentRelation_no-exact-pages": "No byte-identical pages found",
+      "suspectedCoverage": "Possible coverage; manual review required",
       "contentRelation_equal-pages": "Same page set",
       "contentRelation_left_contains_right": "Left pages contain right",
       "contentRelation_right_contains_left": "Right pages contain left",

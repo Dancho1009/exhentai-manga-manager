@@ -31,7 +31,9 @@ module.exports = async ({ chromium, executablePath, baseUrl, imageDataUrl, scree
       return { id: 'group-' + index, kind: index === 0 ? 'coverage-review' : 'version-review', reviewShape: index === 0 ? 'coverage-cluster' : 'whole-book', eligible: true, actionable: true, items, evidenceRevision: 'revision-' + index,
         suggestedKeepId: 'a' + index, reasons: [{ code: 'source', memberIds: items.map(item => item.id) }],
         relations: index === 0 ? [{ leftId: 'a0', rightId: 'b0', declaredRelation: 'left_contains_right', contentRelation: 'overlap',
-          category: 'coverage', verified: true, matchedPages: 2, leftPages: 3, rightPages: 3, leftUniquePages: 1, rightUniquePages: 1 }] : [],
+          category: 'coverage', verified: true, matchedPages: 2, leftPages: 3, rightPages: 3, leftUniquePages: 1, rightUniquePages: 1 },
+          { leftId: 'a0', rightId: 'c0', declaredRelation: 'left_contains_right', contentRelation: 'no-exact-pages',
+            category: 'coverage', verified: true, matchedPages: 0, leftPages: 3, rightPages: 3, leftUniquePages: 3, rightUniquePages: 3 }] : [],
         verification: { status: 'verified', checkedAt: '2026-10-08T10:00:00Z' }, equivalenceClasses: [{ id: 'class-' + index, memberIds: ['a' + index, 'b' + index], suggestedKeepId: 'a' + index, eligible: true, kind: 'strict-content', keepReasons: ['readable-content', 'marked'] }] }
     })
     let report = JSON.parse(sessionStorage.getItem('dedupe-report') || 'null') || { reportId: 'dedupe:browser', dedupeVersion: 2, dedupeRulesVersion: rulesVersion, schemaVersion: 4, executable: true, groups,
@@ -133,6 +135,13 @@ module.exports = async ({ chromium, executablePath, baseUrl, imageDataUrl, scree
     assert.ok((await panel.locator('.queue-item').first().innerText()).includes('覆盖组合组'))
     assert.equal(await panel.locator('.comparison-area > .comparison-scroll .muted').count(), 0)
     assert.ok((await panel.locator('.relations-list').innerText()).includes('双方独有页 1 / 1'))
+    assert.equal(await panel.locator('.relation-row').count(), 2)
+    assert.ok(!(await panel.locator('.relation-row').first().innerText()).includes('疑似覆盖'))
+    assert.ok((await panel.locator('.relation-row').nth(1).innerText()).includes('疑似覆盖，待人工核对'))
+    assert.ok(!(await panel.locator('.relation-row').nth(1).innerText()).includes('包含 →'))
+    await panel.locator('.relation-row').nth(1).click()
+    await page.waitForFunction(() => window.fixtureCalls.some(call => call.type === 'comparison' && call.request.leftId === 'a0' && call.request.rightId === 'c0'))
+    await overview()
     await panel.locator('.relation-row').first().click()
     await page.waitForFunction(() => window.fixtureCalls.some(call => call.type === 'comparison' && call.request.leftId === 'a0' && call.request.rightId === 'b0'))
     await overview()

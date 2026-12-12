@@ -397,6 +397,7 @@
       "directRelations": "直接關係與內容證據（點擊查看頁面）",
       "contentRelation_unknown": "頁面尚未核驗",
       "contentRelation_no-exact-pages": "未找到位元組完全相同的頁面",
+      "suspectedCoverage": "疑似覆蓋，待人工核對",
       "contentRelation_equal-pages": "頁面集合相同",
       "contentRelation_left_contains_right": "左側頁面包含右側",
       "contentRelation_right_contains_left": "右側頁面包含左側",

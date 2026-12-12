@@ -65,7 +65,7 @@
                 <div v-if="selectedGroup.relations?.length" class="relations-list"><strong>{{ label('directRelations') }}</strong>
                   <button v-for="relation in selectedGroup.relations" :key="relation.leftId + ':' + relation.rightId" class="relation-row" @click="compareRelation(relation)">
                     <span>{{ memberTitle(relation.leftId) }} ↔ {{ memberTitle(relation.rightId) }}</span>
-                    <small>{{ label('coverage_' + relation.declaredRelation) }} · {{ label('contentRelation_' + relation.contentRelation) }}</small>
+                    <small>{{ relation.contentRelation === 'no-exact-pages' ? label('suspectedCoverage') : label('coverage_' + relation.declaredRelation) }} · {{ label('contentRelation_' + relation.contentRelation) }}</small>
                     <small v-if="relation.verified">{{ label('coveragePages', { matched: relation.matchedPages, left: relation.leftPages, right: relation.rightPages }) }} · {{ label('relationUnique', { left: relation.leftUniquePages, right: relation.rightUniquePages }) }}</small>
                     <small v-if="relation.metadataConflict">{{ label('coverageMetadataConflict') }}</small>
                   </button>
