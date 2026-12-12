@@ -1,10 +1,10 @@
 const { parseTags } = require('./utils.js')
-const { parseTitleParts, normalizeTitle } = require('./dedupe_title.js')
+const { parseTitleParts, parseBookSemantics, normalizeTitle, isCompiledWork } = require('./dedupe_title.js')
 const { bookCoverageRelation } = require('./part_coverage.js')
 const { isDeepStrictEqual } = require('node:util')
 
 const AI_PROMPT_VERSION = 6
-const AI_CLASSIFY_VERSION = 7
+const AI_CLASSIFY_VERSION = 8
 const AI_VALIDATION_REASONS = Object.freeze(['INVALID_STRUCTURE', 'INVALID_VALUE', 'UNKNOWN_BOOK', 'EVIDENCE_MISMATCH',
   'ORDINAL_EVIDENCE_MISSING', 'PUBLICATION_EVIDENCE_MISSING', 'INVALID_DATE', 'RELATION_EVIDENCE_MISSING',
   'RELATION_CONFLICT', 'UNREQUESTED_RELATION'])
@@ -70,7 +70,7 @@ Classify exactly every requested pair once; preserve its leftId/rightId and retu
 Apply this decision order:
 1. localEvidence.archiveEqual or contentProofEqual=true is positive local content evidence. Never override an equal archive or content proof with a title-based negative claim; use a same-work relation and mention contradictory metadata. False means different measured data, null means untested; neither alone proves unrelated works. sourceIdentityEqual alone does not prove content equality; source status only describes metadata reliability. actualPageCount is a weak clue: page counts alone never prove identity, edition or a different chapter.
 2. Compare publication containers separately from stories. Two whole issues of the SAME publication with DIFFERENT explicit issues/dates are same_publication_different_issue, never a narrative series. Different publication identities are unrelated or unknown, not a different-issue relation. The same publication and SAME issue can be same_work_same_part or same_work_different_edition. A whole magazine versus one contained story is a scope mismatch; choose unknown unless a supported work-part containment relationship is explicit.
-3. Resolve work identity and part/coverage before edition. Matching author, series, franchise or magazine alone is insufficient. Different parts are never same_work_same_part. Same narrative work with explicitly DISJOINT chapters, volumes or textual parts (前編/後編, 上巻/下巻) is same_series_different_part. For the same work with known coverage, use same_work_left_contains_right or same_work_right_contains_left when one requested member contains the other's chapters; use same_work_partial_overlap when coverage intersects without containment. These relation names refer to the supplied leftId/rightId. Neither containment nor partial overlap is an equivalent edition. One unnumbered and one numbered entry is unknown unless other supplied evidence resolves the part; never equate missing with chapter 1.
+3. Resolve work identity and part/coverage before edition. Matching author, series, franchise or magazine alone is insufficient. Different parts are never same_work_same_part. namedPart is local read-only context: matching axes with different slots explicitly identify different parts, including heart-count slots that retain the actual heart count as a string. A matching core title alone cannot make these parts duplicates or make either contain the other. Missing namedPart or different axes leave this comparison unknown; never guess numeric chapters from textual or heart-count parts. Same narrative work with explicitly DISJOINT chapters, volumes or textual parts (前編/後編, 上巻/下巻) is same_series_different_part. For the same work with known coverage, use same_work_left_contains_right or same_work_right_contains_left when one requested member contains the other's chapters; use same_work_partial_overlap when coverage intersects without containment. These relation names refer to the supplied leftId/rightId. Neither containment nor partial overlap is an equivalent edition. One unnumbered and one numbered entry is unknown unless other supplied evidence resolves the part; never equate missing with chapter 1. bookRole distinguishes compiled works, whole issues and single-or-unmarked records. If one member is compiled and its page count (actualPageCount ?? declaredPageCount ?? pageCount) is at least 2x the other member's single chapter, do not return same_work_same_part. Use containment or overlap only when work identity and covered parts are explicit; otherwise return unknown. The page ratio alone never proves containment.
 4. Same work and SAME part/scope with affirmative language, translator, censorship, color, scan, release or edition differences is same_work_different_edition. Equivalent tags (Digital/DL版, Chinese/中国翻訳) are not differences. A missing tag alone does not establish the opposite version. Preview/incomplete versus full release is a scope uncertainty, not automatically an equivalent edition.
 5. Same work and SAME part/scope without an established edition difference is same_work_same_part. Two unnumbered entries can match a supported standalone work; a common broad series name with unresolved part is unknown. Different embedded magazine issues do not decide story parts: "作品 第3話 (杂志 Vol.16)" and "作品 第3話 (杂志 Vol.19)" may be the same part. "作品 第3話" and "作品 第4話" are different parts. Magazine issue numbers never become work ordinals.
 6. Use unrelated for supported different works; use unknown for insufficient or contradictory identity/part evidence. Do not invent aliases, parts or page facts. A/B and B/C relationships do not prove A/C duplication. same_work_same_part and same_work_different_edition only nominate later local duplicate verification; containment and overlap are reported separately after local content inspection. Series, publication, unrelated and unknown do not enter duplicate review.`
@@ -144,6 +144,8 @@ const buildRelationRequest = ({ task, books, pairs = [] }) => {
     const tags = parseTags(book.tags), semantic = book.semantic || {}
     const parts = [book.title, book.title_jpn].filter(Boolean).map(value => parseTitleParts(value))
     const publications = Array.isArray(semantic.publications) ? semantic.publications : parts.flatMap(part => part.publications)
+    const wholeIssue = Object.hasOwn(book.aiSemantic || {}, 'publication') ? book.aiSemantic.publication?.kind === 'whole-issue'
+      : publications.some(item => item.kind === 'whole-issue')
     return {
       id, title: text(book.title), title_jpn: text(book.title_jpn),
       familyTitle: text(semantic.familyTitle) || parts.find(part => part.familyTitle)?.familyTitle || null,
@@ -159,6 +161,14 @@ const buildRelationRequest = ({ task, books, pairs = [] }) => {
         kind: value.kind, name: text(value.name), issue: text(value.issue) || null, date: text(value.date) || null, rawText: text(value.rawText)
       })), versions: strings(semantic.versions),
       actualPageCount: Number.isInteger(book.actualPageCount) && book.actualPageCount >= 0 ? book.actualPageCount : null,
+      ...(task !== 'normalize' ? {
+        namedPart: wholeIssue ? null : Object.hasOwn(semantic, 'namedPart') ? semantic.namedPart || null
+          : parseBookSemantics({ raw: { filepath: '' }, effective: book }).namedPart,
+        declaredPageCount: Number.isInteger(book.declaredPageCount) && book.declaredPageCount >= 0 ? book.declaredPageCount : null,
+        pageCount: Number.isInteger(book.pageCount) && book.pageCount >= 0 ? book.pageCount : null,
+        editionTags: strings([...(tags.other || []), ...(tags.parody || [])]),
+        bookRole: wholeIssue ? 'whole-issue' : isCompiledWork(book, { wholeIssue }) ? 'compiled' : 'single-or-unmarked'
+      } : {}),
       ...(task !== 'normalize' && object(book.aiSemantic) ? { aiHints: priorAiHints(book.aiSemantic) } : {})
     }
   })
@@ -296,6 +306,11 @@ const validateClassificationResult = (value, payload) => {
     const scopeRelation = { left_contains_right: 'same_work_left_contains_right',
       right_contains_left: 'same_work_right_contains_left', overlap: 'same_work_partial_overlap' }[scope]
     const contentEqual = pair.localEvidence?.archiveEqual === true || pair.localEvidence?.contentProofEqual === true
+    if (bookCoverageRelation({ namedPart: left.namedPart }, { namedPart: right.namedPart }) === 'disjoint' &&
+      (modelRelation.relation.startsWith('same_work_') || modelRelation.relation === 'unknown')) {
+      addWarning('Locally parsed named work parts are disjoint; human review is required.')
+      if (!contentEqual) modelRelation.relation = 'unknown'
+    }
     if (scopeRelation && !contentEqual && ['same_work_same_part', 'same_work_different_edition',
       'same_work_left_contains_right', 'same_work_right_contains_left', 'same_work_partial_overlap'].includes(modelRelation.relation) &&
       modelRelation.relation !== scopeRelation) {

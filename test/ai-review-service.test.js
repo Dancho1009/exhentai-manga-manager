@@ -10,7 +10,7 @@ const { AiReviewService } = require('../modules/audit/ai_review_service.js')
 const { loadAiBooks, bookSnapshotKey, legacyBookSnapshotKey } = require('../modules/audit/ai_snapshot.js')
 const { LibraryTaskCoordinator } = require('../modules/audit/task_coordinator.js')
 const { DEFAULT_AI_CONFIG, createAiService } = require('../modules/ai_service.js')
-const { AI_PROMPT_VERSION, buildRelationRequest } = require('../modules/audit/ai_relation_contract.js')
+const { AI_PROMPT_VERSION, AI_CLASSIFY_VERSION, buildRelationRequest } = require('../modules/audit/ai_relation_contract.js')
 const { DEDUPE_RULES_VERSION } = require('../modules/audit/dedupe_title.js')
 const { createAiLogger } = require('../modules/ai_logger.js')
 const { AiTraceStore } = require('../modules/ai_trace_store.js')
@@ -566,7 +566,7 @@ for (const task of ['discovery', 'dedupe']) {
 }
 
 for (const compatibleReasoningProtocol of ['openai', 'deepseek']) {
-  test(`fixed pre-change Chat pair cache directly serves legacy ${compatibleReasoningProtocol} configuration through Responses and back`, async t => {
+  test(`fixed v7 Chat pair cache is invalidated for legacy ${compatibleReasoningProtocol} and current v${AI_CLASSIFY_VERSION} cache survives protocol switches`, async t => {
     // Captured from the unmodified AiReviewService on 2026-11-08 using these
     // fixture books, localhost/v1, test-model, json_schema and classify v7.
     const legacyProfile = '03b8fb5d490c24cb8bb63cdb87d3d9b8b057bbca'
@@ -581,43 +581,36 @@ for (const compatibleReasoningProtocol of ['openai', 'deepseek']) {
 
     const state = await run(fixture.service)
     assert.equal(state.status, 'completed')
-    assert.equal(state.requests, 0)
-    assert.equal(state.classificationCached, 1)
-    assert.equal(fixture.calls.length, 0)
+    assert.equal(state.requests, 1, 'The fixed v7 conclusion must be classified once under the current contract')
+    assert.equal(state.classificationCached, 0)
+    assert.equal(fixture.calls.length, 1)
     const manifest = JSON.parse(await fs.readFile(path.join(fixture.root, 'audit', 'ai', 'runs', `${state.runId}.json`), 'utf8'))
-    assert.equal(manifest.profile, legacyProfile)
+    assert.notEqual(manifest.profile, legacyProfile)
     const [result] = await fixture.service.getResults({ task: 'dedupe' })
-    assert.equal(result.fromCache, true)
+    assert.equal(result.fromCache, false)
     assert.notEqual(result.inputFingerprint, legacyPairKey)
-    assert.deepEqual(result.relations, legacyResult.value.relations)
+    assert.equal(result.inputFingerprint, stableId('ai-relations-v3', AI_CLASSIFY_VERSION, fixture.calls[0].payload))
+    assert.deepEqual(result.relations, [{ leftId: 'a', rightId: 'b', relation: 'unrelated', reason: 'Fixture semantic relationship.' }])
+    const refreshedCache = await AuditCache.open(fixture.auditStorePath)
+    assert.deepEqual(await refreshedCache.getAiResult(legacyPairKey), legacyResult, 'The historical v7 fixture is retained unchanged')
+    assert.deepEqual((await refreshedCache.getAiResult(result.inputFingerprint)).value.relations, result.relations)
+    await refreshedCache.close()
 
-    fixture.config.compatibleReasoningProtocol = 'responses'
-    const responses = await run(fixture.service)
-    assert.equal(responses.status, 'completed')
-    assert.equal(responses.requests, 0)
-    assert.equal(responses.classificationCached, 1)
-    assert.equal(fixture.calls.length, 0)
-    const responsesManifest = JSON.parse(await fs.readFile(path.join(fixture.root, 'audit', 'ai', 'runs', `${responses.runId}.json`), 'utf8'))
-    assert.notEqual(responsesManifest.profile, legacyProfile)
-    const [responsesResult] = await fixture.service.getResults({ task: 'dedupe' })
-    assert.equal(responsesResult.inputFingerprint, result.inputFingerprint)
-    assert.equal(responsesResult.fromCache, true)
-    assert.deepEqual(responsesResult.relations, legacyResult.value.relations)
-    const repeatResponses = await run(fixture.service)
-    assert.equal(repeatResponses.requests, 0)
-    assert.equal(repeatResponses.classificationCached, 1)
-    assert.equal(fixture.calls.length, 0)
-
-    fixture.config.compatibleReasoningProtocol = 'chat_completions'
-    const restoredChat = await run(fixture.service)
-    assert.equal(restoredChat.status, 'completed')
-    assert.equal(restoredChat.requests, 0)
-    assert.equal(restoredChat.classificationCached, 1)
-    assert.equal(fixture.calls.length, 0)
-    const [restoredResult] = await fixture.service.getResults({ task: 'dedupe' })
-    assert.equal(restoredResult.fromCache, true)
-    assert.equal(restoredResult.inputFingerprint, result.inputFingerprint)
-    assert.deepEqual(restoredResult.relations, legacyResult.value.relations)
+    for (const protocol of ['responses', 'responses', 'chat_completions', 'deepseek', 'openai']) {
+      fixture.config.compatibleReasoningProtocol = protocol
+      const replay = await run(fixture.service)
+      assert.equal(replay.status, 'completed', protocol)
+      assert.equal(replay.requests, 0, protocol)
+      assert.equal(replay.classificationCached, 1, protocol)
+      assert.equal(fixture.calls.length, 1, 'Protocol switches reuse the current-version conclusion without another AI call')
+      const replayManifest = JSON.parse(await fs.readFile(path.join(fixture.root, 'audit', 'ai', 'runs', `${replay.runId}.json`), 'utf8'))
+      if (protocol === 'responses') assert.notEqual(replayManifest.profile, manifest.profile)
+      else assert.equal(replayManifest.profile, manifest.profile)
+      const [replayedResult] = await fixture.service.getResults({ task: 'dedupe' })
+      assert.equal(replayedResult.inputFingerprint, result.inputFingerprint, protocol)
+      assert.equal(replayedResult.fromCache, true, protocol)
+      assert.deepEqual(replayedResult.relations, result.relations, protocol)
+    }
   })
 }
 
