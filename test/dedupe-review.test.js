@@ -1155,7 +1155,8 @@ test('scoped verification refreshes every pair sharing a member and leaves disco
   assert.deepEqual(scoped.groupIds.sort(), ['ab', 'bc', 'cd'])
   assert.deepEqual(scoped.bookIds.sort(), ['a', 'b', 'c', 'd'])
   const candidates = await AuditWorkspaceManager.prototype.startDedupe.call(manager,
-    { candidatePairs: [{ leftId: 'a', rightId: 'b' }] })
+    { candidatePairs: [{ leftId: 'a', rightId: 'b', relation: 'same_work_different_edition' }] })
+  assert.deepEqual(candidates.candidatePairs, [{ leftId: 'a', rightId: 'b', relation: 'same_work_different_edition' }])
   assert.deepEqual(candidates.bookIds.sort(), ['a', 'b', 'c', 'd'])
   assert.equal(candidates.scope, 'candidates')
 })

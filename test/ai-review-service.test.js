@@ -1171,7 +1171,7 @@ test('AI discovery exports only fresh same-work advice from all six relationship
     { leftId: 'b', rightId: 'c', relation: 'same_work_same_part' }, { leftId: 'b', rightId: 'd', relation: 'same_work_different_edition' }
   ])
   const sameWork = byRelation.get('same_work_same_part')
-  assert.deepEqual(await fixture.service.getCandidatePairs([sameWork.id]), [{ leftId: 'b', rightId: 'c' }])
+  assert.deepEqual(await fixture.service.getCandidatePairs([sameWork.id]), [{ leftId: 'b', rightId: 'c', relation: 'same_work_same_part' }])
   const changedBook = (await fixture.loadBooks()).find(book => book.id === 'b')
   await fixture.Metadata.update({ title: 'Evidence changed after discovery' }, { where: { sourceKey: changedBook.metadataKey } })
   await assert.rejects(fixture.service.getCandidatePairs([sameWork.id]), /AI_RESULT_STALE/)
@@ -1493,7 +1493,7 @@ test('unfamiliar AI semantics survive normalization, candidate recall, classific
   assert.equal(result.status, 'completed')
   assert.ok(result.books.every(book => book.aiSemantic.chapter.start === 3))
   assert.deepEqual(result.books[0].aiSemantic.publication, publication)
-  assert.deepEqual(await fixture.service.getCandidatePairs([result.id]), [{ leftId: 'a', rightId: 'b' }])
+  assert.deepEqual(await fixture.service.getCandidatePairs([result.id]), [{ leftId: 'a', rightId: 'b', relation: 'same_work_same_part' }])
   const second = await run(fixture.service, { task: 'discovery' })
   assert.equal(second.requests, 0)
   assert.equal(second.cached, 3)

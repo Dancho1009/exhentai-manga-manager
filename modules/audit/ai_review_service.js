@@ -717,7 +717,7 @@ class AiReviewService extends EventEmitter {
       const results = (await this.getResults({ task: 'discovery' })).filter(result => requested.has(result.id))
       if (results.length !== requested.size || results.some(result => result.stale || result.status !== 'completed')) throw new Error('AI_RESULT_STALE')
       const pairs = results.flatMap(result => result.relations.filter(relation => ['same_work_same_part', 'same_work_different_edition'].includes(relation.relation)))
-        .map(({ leftId, rightId }) => ({ leftId, rightId }))
+        .map(({ leftId, rightId, relation }) => ({ leftId, rightId, relation }))
       if (!pairs.length) throw new Error('AI_CANDIDATES_MISSING')
       this.trace('candidates:finish', { task: 'verify-candidates', pairCount: pairs.length, status: 'completed' })
       return pairs

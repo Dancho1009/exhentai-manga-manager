@@ -216,7 +216,7 @@ class AuditWorkspaceManager extends EventEmitter {
 
   async startDedupe(options) {
     if (options.candidatePairs?.length) {
-      const candidatePairs = options.candidatePairs.map(({ leftId, rightId }) => ({ leftId: String(leftId), rightId: String(rightId) }))
+      const candidatePairs = options.candidatePairs.map(({ leftId, rightId, relation }) => ({ leftId: String(leftId), rightId: String(rightId), relation }))
       const bookIds = new Set(candidatePairs.flatMap(pair => [pair.leftId, pair.rightId]))
       const previous = await this.getReport('dedupe')
       const baseReport = previous && previous.dedupeVersion === 2 && !previous.stale && !previous.outdatedRules && !previous.legacy ? previous : null
