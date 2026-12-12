@@ -643,6 +643,29 @@ test('unchanged decisions survive shared-page grouping revisions', async t => {
   assert.deepEqual(await loadDedupeDecisions(fixture.auditStorePath, changed), {})
 })
 
+test('unchanged R8 through R11 decisions retain portable paths and AI relation evidence during migration', async t => {
+  const fixture = await fixtureFor(t, [{ id: 'a', title: 'Work', entries: { '01.jpg': 'original' } },
+    { id: 'b', title: 'Work [Digital]', entries: { '01.jpg': 'translation' } }])
+  const report = await scan(fixture, { scanMode: 'full', semanticPairs: [{ leftId: 'a', rightId: 'b', relation: 'same_work_different_edition' }] })
+  const group = report.groups[0]
+  for (const version of [8, 9, 10, 11]) {
+    const previousRevision = stableId(version, group.items.map(item => [item.id, item.libraryKey || 'default', item.relativePath || item.filepath,
+      item.archiveSha256, item.contentProof, item.folderFingerprint, item.size, item.mtimeMs, item.sourceEvidence.fingerprint,
+      item.metadataFingerprint, item.nestedBookIds.slice().sort()]),
+    group.relations.map(({ leftId, rightId, declaredRelation, contentRelation, aiRelation, versionEvidenceUncertain, aiRelations, matchedPages, leftPages, rightPages, sources }) =>
+      [leftId, rightId, declaredRelation, contentRelation, aiRelation, versionEvidenceUncertain, aiRelations, matchedPages, leftPages, rightPages, sources]))
+    await saveDedupeDecisions(fixture.auditStorePath, { [group.id]: { ...decisionFor(group, {}), evidenceRevision: previousRevision } })
+    const migrated = await loadDedupeDecisions(fixture.auditStorePath, report)
+    assert.equal(migrated[group.id]?.evidenceRevision, group.evidenceRevision, `R${version}`)
+    for (const relations of [group.relations.map(relation => ({ ...relation, aiRelation: 'same_work_same_part' })),
+      group.relations.map(relation => ({ ...relation, matchedPages: relation.matchedPages + 1 }))]) {
+      assert.deepEqual(await loadDedupeDecisions(fixture.auditStorePath, { ...report, groups: [{ ...group, relations }] }), {})
+    }
+    const changedItems = group.items.map(item => item.id === 'b' ? { ...item, relativePath: 'changed.zip' } : item)
+    assert.deepEqual(await loadDedupeDecisions(fixture.auditStorePath, { ...report, groups: [{ ...group, items: changedItems }] }), {})
+  }
+})
+
 test('unchanged two-book coverage choices migrate to pair IDs, while split multi-book choices do not', async t => {
   const fixture = await fixtureFor(t, [
     { id: 'short', title: 'Story Ch.2', hash: null, url: '', entries: { '01.jpg': 'one', '02.jpg': 'two' } },
