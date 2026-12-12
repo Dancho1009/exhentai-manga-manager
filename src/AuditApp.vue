@@ -648,6 +648,7 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+:global(body) { margin: 0; }
 .audit-shell {
   box-sizing: border-box;
   display: flex;
